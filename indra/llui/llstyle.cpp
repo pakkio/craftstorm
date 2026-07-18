@@ -86,6 +86,7 @@ const LLFontGL* LLStyle::getDefaultFont()
 void LLStyle::setLinkHREF(const std::string& href)
 {
     mLink = href;
+    mIsLink = !href.empty();
 }
 
 bool LLStyle::isLink() const

@@ -17,11 +17,11 @@
     </floater.string>
     <panel
      follows="left|top|right|bottom"
-     height="522"
+     height="500"
      layout="topleft"
      left="10"
      name="script panel"
-     top="62"
+     top="84"
      width="497" />
     <icon
      follows="top|right"
@@ -47,6 +47,20 @@
      tool_tip="Inventory location: [PATH]"
      top="21">
         Inventory location: [PATH]
+    </text>
+    <text
+     type="string"
+     length="1"
+     follows="left|top|right"
+     width="490"
+     use_ellipses="true"
+     font="SansSerif"
+     height="18"
+     layout="topleft"
+     left="13"
+     name="uuid_txt"
+     top_pad="4">
+        UUID: [UUID]
     </text>
     <text
      type="string"

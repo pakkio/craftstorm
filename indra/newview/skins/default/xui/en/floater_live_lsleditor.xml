@@ -59,12 +59,26 @@
    top="21">
      Source object: [SOURCE_OBJECT]
   </text>
+  <text
+   type="string"
+   length="1"
+   follows="left|top|right"
+   width="490"
+   use_ellipses="true"
+   font="SansSerif"
+   height="15"
+   layout="topleft"
+   left="13"
+   name="uuid_txt"
+   top_pad="4">
+     UUID: [UUID]
+  </text>
   <panel
     bevel_style="none"
      
     border_style="line"
     follows="left|top|right|bottom"
-    height="499"
+    height="480"
     layout="topleft"
     left="10"
     name="script ed panel"

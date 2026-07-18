@@ -72,6 +72,25 @@ private:
 
 std::optional<LLUUID> FSLSLPreprocessor::findInventoryByName(std::string_view name)
 {
+    std::string name_str(name);
+    if (LLUUID::validate(name_str))
+    {
+        LLUUID query_uuid(name_str);
+        if (gInventory.getItem(query_uuid))
+        {
+            return query_uuid;
+        }
+
+        LLInventoryModel::cat_array_t cats;
+        LLInventoryModel::item_array_t items;
+        LLAssetIDAndTypeMatches matches(query_uuid, LLAssetType::AT_LSL_TEXT);
+        gInventory.collectDescendentsIf(gInventory.getRootFolderID(), cats, items, true, matches);
+        if (!items.empty())
+        {
+            return items.front()->getUUID();
+        }
+    }
+
     LLInventoryModel::cat_array_t cats;
     LLInventoryModel::item_array_t items;
     ScriptMatches namematches(name);

@@ -33,6 +33,8 @@
 #include "llviewercontrol.h"
 
 #include "llpreviewscript.h"
+#include "lluicolortable.h"
+#include "llfontregistry.h"
 
 // <FS:Ansariel> FIRE-23047: Increase width of line number column
 //const S32 UI_TEXTEDITOR_LINE_NUMBER_MARGIN = 32;
@@ -49,13 +51,20 @@ LLScriptEditor::Params::Params()
 LLScriptEditor::LLScriptEditor(const Params& p)
 :   LLTextEditor(p)
 ,   mShowLineNumbers(p.show_line_numbers),
-    mUseDefaultFontSize(p.default_font_size)
+    mUseDefaultFontSize(p.default_font_size),
+    mIncludeObjectID(LLUUID::null)
 {
     if (mShowLineNumbers)
     {
         mHPad += UI_TEXTEDITOR_LINE_NUMBER_MARGIN;
         updateRects();
     }
+}
+
+void LLScriptEditor::setIncludeContext(const LLUUID& object_id)
+{
+    mIncludeObjectID = object_id;
+    updateSegments();
 }
 
 bool LLScriptEditor::postBuild()
@@ -216,6 +225,114 @@ void LLScriptEditor::updateSegments()
         // HACK:  No non-ascii keywords for now
         segment_vec_t segment_list;
         mKeywords.findSegments(&segment_list, getWText(), *this, style);
+
+        // Firestorm extension: make the UUID in a ZEngine include clickable.
+        // The URL carries the current task object; the command handler resolves
+        // the UUID to the actual sibling task-inventory script item.
+        if (true)
+        {
+            const LLWString text = getWText();
+            for (S32 pos = 0; pos + 9 < static_cast<S32>(text.size()); ++pos)
+            {
+                static const char include_name[] = "#include";
+                bool include_match = true;
+                for (S32 offset = 0; offset < 8; ++offset)
+                {
+                    if (text[pos + offset] != static_cast<llwchar>(include_name[offset]))
+                    {
+                        include_match = false;
+                        break;
+                    }
+                }
+                if (!include_match)
+                    continue;
+
+                S32 cursor = pos + 8;
+                while (cursor < static_cast<S32>(text.size()) &&
+                       (text[cursor] == ' ' || text[cursor] == '\t'))
+                    ++cursor;
+                if (cursor >= static_cast<S32>(text.size()))
+                    continue;
+
+                const llwchar start_char = text[cursor];
+                if (start_char != '<' && start_char != '"')
+                    continue;
+
+                const llwchar end_char = (start_char == '<') ? '>' : '"';
+
+                const S32 uuid_start = cursor + 1;
+                const S32 uuid_end = uuid_start + 36;
+                if (uuid_end >= static_cast<S32>(text.size()) || text[uuid_end] != end_char)
+                    continue;
+
+                const std::string uuid = wstring_to_utf8str(text.substr(uuid_start, 36));
+                if (!LLUUID::validate(uuid))
+                    continue;
+                for (auto segment_it = segment_list.begin(); segment_it != segment_list.end(); ++segment_it)
+                {
+                    LLTextSegmentPtr source = *segment_it;
+                    if (source.isNull() || source->getStyle().isNull())
+                        continue;
+                    if (source->getEnd() <= uuid_start || source->getStart() >= uuid_end)
+                        continue;
+
+                    const S32 start = source->getStart();
+                    const S32 end_pos = source->getEnd();
+                    const S32 link_start = llmax(start, uuid_start);
+                    const S32 link_end = llmin(end_pos, uuid_end);
+                    if (link_start >= link_end)
+                        continue;
+
+                    LLStyleSP link_style = LLTextSegment::cloneStyle(*this, source->getStyle());
+                    link_style->setLinkHREF("secondlife:///app/fsinclude/" +
+                        uuid + "?taskid=" + mIncludeObjectID.asString());
+                    LLUIColor link_color = LLUIColorTable::instance().getColor("HTMLLinkColor");
+                    link_style->setColor(link_color);
+                    link_style->setReadOnlyColor(link_color);
+
+                    LLStyleSP hovered_style = LLTextSegment::cloneStyle(*this, link_style);
+                    const LLFontGL* current_font = hovered_style->getFont();
+                    if (current_font)
+                    {
+                        LLFontDescriptor desc = current_font->getFontDesc();
+                        desc.setStyle(desc.getStyle() | LLFontGL::UNDERLINE);
+                        const LLFontGL* underlined_font = LLFontGL::getFont(desc);
+                        if (underlined_font)
+                        {
+                            hovered_style->setFont(underlined_font);
+                        }
+                    }
+
+                    // Split this syntax segment around the UUID and replace it
+                    // with a normal hyperlink segment.
+                    std::vector<LLTextSegmentPtr> replacement;
+                    if (start < link_start)
+                    {
+                        LLTextSegmentPtr before = source->clone(*this);
+                        if (before.notNull())
+                        {
+                            before->setStart(start);
+                            before->setEnd(link_start);
+                            replacement.push_back(before);
+                        }
+                    }
+                    replacement.push_back(new LLOnHoverChangeableTextSegment(hovered_style, link_style, link_start, link_end, *this));
+                    if (link_end < end_pos)
+                    {
+                        LLTextSegmentPtr after = source->clone(*this);
+                        if (after.notNull())
+                        {
+                            after->setStart(link_end);
+                            after->setEnd(end_pos);
+                            replacement.push_back(after);
+                        }
+                    }
+                    segment_it = segment_list.erase(segment_it);
+                    segment_it = segment_list.insert(segment_it, replacement.begin(), replacement.end());
+                    std::advance(segment_it, static_cast<S32>(replacement.size()) - 1);
+                }
+            }
+        }
 
         clearSegments();
         for (segment_vec_t::iterator list_it = segment_list.begin(); list_it != segment_list.end(); ++list_it)

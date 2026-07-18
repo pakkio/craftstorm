@@ -269,6 +269,15 @@ private:
     std::string         mPostScript;
     // NaCl End
 
+    // Includes bar members
+    LLPanel*            mIncludesPanel;
+    LLLayoutStack*      mButtonBarStack;
+    std::vector<std::string> mCurrentIncludes;
+    U32                 mDrawCount;
+    void                updateIncludesBar(bool force = false);
+    void                onKeystroke();
+    void                onIncludeButtonClicked(const std::string& include_name);
+
     LLScriptEdContainer* mContainer; // parent view
 
 public:
@@ -282,6 +291,8 @@ class LLScriptEdContainer : public LLPreview
 
 public:
     LLScriptEdContainer(const LLSD& key);
+    const LLUUID& getItemUUID() const { return mItemUUID; }
+    const LLUUID& getObjectID() const { return mObjectUUID; }
 // [SL:KB] - Patch: Build-ScriptRecover | Checked: 2011-11-23 (Catznip-3.2.0) | Added: Catznip-3.2.0
     /*virtual*/ ~LLScriptEdContainer();
 
@@ -348,6 +359,9 @@ protected:
     static void onLoadComplete(const LLUUID& uuid,
                                LLAssetType::EType type,
                                void* user_data, S32 status, LLExtStat ext_status);
+    static void onLoadRawAssetComplete(const char* filename,
+                                       const LLUUID& uuid,
+                                       void* user_data, S32 status, LLExtStat ext_status);
 
 protected:
     static void* createScriptEdPanel(void* userdata);

@@ -52,6 +52,8 @@ public:
     virtual void    startOfLine();
 
     void    initKeywords();
+    // Makes #include <asset-uuid> references open the matching task script.
+    void    setIncludeContext(const LLUUID& object_id);
     void    loadKeywords();
     /* virtual */ void  clearSegments();
     LLKeywords::keyword_iterator_t keywordsBegin()  { return mKeywords.begin(); }
@@ -86,6 +88,7 @@ private:
     /*virtual*/ bool handleKeyHere(KEY key, MASK mask);
 
     LLKeywords  mKeywords;
+    LLUUID      mIncludeObjectID;
     bool        mShowLineNumbers;
     bool mUseDefaultFontSize;
 };

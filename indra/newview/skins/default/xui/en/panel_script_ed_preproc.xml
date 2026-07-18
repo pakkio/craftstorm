@@ -332,6 +332,15 @@
              image_name="Script_NotRunning"
              visible="true" />
         </layout_panel>
+        <layout_panel
+         auto_resize="false"
+         follows="left|top|right"
+         name="includes_buttons_panel"
+         layout="topleft"
+         width="497"
+         height="20"
+         visible="false">
+        </layout_panel>
     </layout_stack>
     <tab_container
      follows="all"

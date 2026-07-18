@@ -31,6 +31,7 @@
 #include "llassetstorage.h"
 #include "llbutton.h"
 #include "llcheckboxctrl.h"
+#include "llcommandhandler.h"
 #include "llcombobox.h"
 #include "lldir.h"
 #include "llexternaleditor.h"
@@ -39,6 +40,7 @@
 #include "llfloatersearchreplace.h"
 #include "llinventorydefines.h"
 #include "llinventorymodel.h"
+#include "llinventoryobserver.h"
 #include "llkeyboard.h"
 #include "lllineeditor.h"
 #include "llmd5.h"
@@ -54,6 +56,8 @@
 #include "llslider.h"
 #include "lltooldraganddrop.h"
 #include "llfilesystem.h"
+#include <regex>
+#include <sstream>
 
 #include "llagent.h"
 #include "llmenugl.h"
@@ -98,6 +102,128 @@
 #include "rlvlocks.h"
 // [/RLVa:KB]
 #include "fsscriptlibrary.h"
+
+class FSPrefetchItemObserver : public LLInventoryFetchItemsObserver
+{
+public:
+    FSPrefetchItemObserver(const LLUUID& item_id) : LLInventoryFetchItemsObserver(item_id) {}
+    virtual void done() override
+    {
+        gInventory.removeObserver(this);
+        delete this;
+    }
+};
+
+void create_new_item(const std::string& name,
+                   const LLUUID& parent_id,
+                   LLAssetType::EType asset_type,
+                   LLInventoryType::EType inv_type,
+                   U32 next_owner_perm,
+                   std::function<void(const LLUUID&)> created_cb);
+
+static void prefetch_inventory_item(const LLUUID& item_id)
+{
+    if (item_id.isNull() || gDisconnected) return;
+    
+    FSPrefetchItemObserver* fetcher = new FSPrefetchItemObserver(item_id);
+    fetcher->startFetch();
+    if (fetcher->isFinished())
+    {
+        fetcher->done();
+    }
+    else
+    {
+        gInventory.addObserver(fetcher);
+    }
+}
+
+// Opens an included ZEngine script when the UUID in #include <UUID> is clicked.
+class FSIncludeScriptHandler : public LLCommandHandler
+{
+public:
+    FSIncludeScriptHandler() : LLCommandHandler("fsinclude", UNTRUSTED_THROTTLE) {}
+
+    bool handle(const LLSD& params, const LLSD& query_map,
+                const std::string&, LLMediaCtrl*) override
+    {
+        if (params.size() == 0)
+            return true;
+
+        const LLUUID query_uuid(params[0].asString());
+        if (query_uuid.isNull())
+            return true;
+
+        const LLUUID object_id(query_map["taskid"].asString());
+        if (object_id.notNull())
+        {
+            LLViewerObject* object = gObjectList.findObject(object_id);
+            if (object)
+            {
+                // First try by asset ID
+                LLViewerInventoryItem* item = object->getInventoryItemByAsset(query_uuid);
+                // If not found, try by item ID
+                if (!item)
+                {
+                    item = dynamic_cast<LLViewerInventoryItem*>(object->getInventoryItem(query_uuid));
+                }
+
+                if (item)
+                {
+                    LLSD key;
+                    key["taskid"] = object_id;
+                    key["itemid"] = item->getUUID();
+                    LLLiveLSLEditor* preview = LLFloaterReg::showTypedInstance<LLLiveLSLEditor>("preview_scriptedit", key, TAKE_FOCUS_YES);
+                    if (preview)
+                    {
+                        preview->setObjectID(object_id);
+                    }
+                    return true;
+                }
+            }
+        }
+
+        // Try to find the item in the user's personal inventory or library
+        LLUUID item_id;
+        if (gInventory.getItem(query_uuid))
+        {
+            item_id = query_uuid;
+        }
+        else
+        {
+            // Try as asset ID in user inventory
+            LLInventoryModel::cat_array_t cats;
+            LLInventoryModel::item_array_t items;
+            LLAssetIDAndTypeMatches matches(query_uuid, LLAssetType::AT_LSL_TEXT);
+            gInventory.collectDescendentsIf(gInventory.getRootFolderID(), cats, items, true, matches);
+
+            if (items.empty())
+            {
+                gInventory.collectDescendentsIf(gInventory.getLibraryRootFolderID(), cats, items, true, matches);
+            }
+
+            if (!items.empty())
+            {
+                item_id = items.front()->getUUID();
+            }
+            else
+            {
+                // Trigger background prefetch in case it is a valid item ID not yet fetched!
+                prefetch_inventory_item(query_uuid);
+            }
+        }
+
+        // If not found in user inventory (or if it's a raw UUID fallback), open as LLPreviewLSL (read-only)
+        if (item_id.isNull())
+        {
+            item_id = query_uuid;
+        }
+
+        LLFloaterReg::showTypedInstance<LLPreviewLSL>("preview_script", LLSD(item_id), TAKE_FOCUS_YES);
+        return true;
+    }
+};
+
+static FSIncludeScriptHandler gFSIncludeScriptHandler;
 
 // NaCl - LSL Preprocessor
 #include "fslslpreproc.h"
@@ -453,7 +579,10 @@ LLScriptEdCore::LLScriptEdCore(
     // </FS:Ansariel>
     mHasScriptData(false),
     mScriptRemoved(false),
-    mSaveDialogShown(false)
+    mSaveDialogShown(false),
+    mIncludesPanel(NULL),
+    mButtonBarStack(NULL),
+    mDrawCount(0)
 {
     setFollowsAll();
     setBorderVisible(false);
@@ -603,7 +732,13 @@ bool LLScriptEdCore::postBuild()
     }
     // FIRE-16042: Warn when preproc is toggled.
     mTogglePreprocConnection = gSavedSettings.getControl("_NACL_LSLPreprocessor")->getSignal()->connect(boost::bind(&LLScriptEdCore::onToggleProc, this));
-    // NaCl End
+    mIncludesPanel = getChild<LLPanel>("includes_buttons_panel");
+    mButtonBarStack = getChild<LLLayoutStack>("script_editor_button_bar");
+    if (mEditor)
+    {
+        mEditor->setKeystrokeCallback(boost::bind(&LLScriptEdCore::onKeystroke, this));
+    }
+    updateIncludesBar(true);
 
     // <FS:Ansariel> FIRE-20818: User-selectable font and size for script editor
     mFontNameChangedCallbackConnection = gSavedSettings.getControl("FSScriptingFontName")->getSignal()->connect(boost::bind(&LLScriptEdCore::onFontChanged, this));
@@ -950,6 +1085,243 @@ void LLScriptEdCore::onPreprocTabChanged(const std::string& tab_name)
     childSetEnabled("Insert...", mCurrentEditor == mEditor);
 }
 
+void LLScriptEdCore::onKeystroke()
+{
+    updateIncludesBar();
+}
+
+void LLScriptEdCore::updateIncludesBar(bool force)
+{
+    if (!mIncludesPanel || !mButtonBarStack || !mEditor)
+    {
+        return;
+    }
+
+    std::string text = mEditor->getText();
+    std::vector<std::string> new_includes;
+
+    try
+    {
+        std::regex include_regex(R"(^[ \t]*#[ \t]*include[ \t]+["<]([^">]+)[">])");
+        std::smatch match;
+        std::stringstream ss(text);
+        std::string line;
+        while (std::getline(ss, line))
+        {
+            if (std::regex_search(line, match, include_regex))
+            {
+                if (match.size() > 1)
+                {
+                    std::string include_name = match[1].str();
+                    if (std::find(new_includes.begin(), new_includes.end(), include_name) == new_includes.end())
+                    {
+                        new_includes.push_back(include_name);
+                    }
+                }
+            }
+        }
+    }
+    catch (const std::regex_error& e)
+    {
+        LL_WARNS() << "Regex error in findIncludes: " << e.what() << LL_ENDL;
+    }
+
+    if (!force && new_includes == mCurrentIncludes)
+    {
+        return;
+    }
+
+    mCurrentIncludes = new_includes;
+
+    mIncludesPanel->deleteAllChildren();
+
+    bool has_includes = !new_includes.empty();
+    bool panel_was_visible = mIncludesPanel->getVisible();
+
+    if (has_includes)
+    {
+        mIncludesPanel->setVisible(true);
+
+        S32 x = 7;
+        S32 y = 1;
+        S32 btn_height = 18;
+        LLFontGL* font = LLFontGL::getFontSansSerifSmall();
+
+        for (const std::string& name : new_includes)
+        {
+            S32 text_width = font->getWidth(name);
+            S32 btn_width = text_width + 16;
+
+            if (btn_width < 40) btn_width = 40;
+
+            LLButton::Params p;
+            p.name(name);
+            p.label(name);
+            p.rect(LLRect(x, y + btn_height, x + btn_width, y));
+            p.click_callback.function(boost::bind(&LLScriptEdCore::onIncludeButtonClicked, this, name));
+            p.tool_tip("Open " + name);
+
+            LLButton* btn = LLUICtrlFactory::create<LLButton>(p);
+            if (btn)
+            {
+                mIncludesPanel->addChild(btn);
+                x += btn_width + 4;
+            }
+        }
+    }
+    else
+    {
+        mIncludesPanel->setVisible(false);
+    }
+
+    bool panel_is_visible = mIncludesPanel->getVisible();
+    if (panel_was_visible != panel_is_visible || force)
+    {
+        LLView* editor_container = mPreprocTab ? (LLView*)mPreprocTab : (LLView*)mEditor;
+        if (editor_container)
+        {
+            S32 old_bar_height = mButtonBarStack->getRect().getHeight();
+            S32 new_bar_height = panel_is_visible ? 40 : 20;
+            S32 delta = new_bar_height - old_bar_height;
+
+            if (delta != 0)
+            {
+                LLRect bar_rect = mButtonBarStack->getRect();
+                bar_rect.mBottom -= delta;
+                mButtonBarStack->setRect(bar_rect);
+
+                LLRect container_rect = editor_container->getRect();
+                container_rect.mTop -= delta;
+                editor_container->setRect(container_rect);
+
+                mButtonBarStack->reshape(bar_rect.getWidth(), bar_rect.getHeight(), true);
+                this->reshape(getRect().getWidth(), getRect().getHeight(), true);
+            }
+        }
+    }
+}
+
+void LLScriptEdCore::onIncludeButtonClicked(const std::string& include_name)
+{
+    if (include_name.empty())
+    {
+        return;
+    }
+
+    LLUUID parent_object_id = mContainer ? mContainer->getObjectID() : LLUUID::null;
+
+    // 1. If we are editing a script inside an object, try to find the include in the object's task inventory first!
+    if (parent_object_id.notNull())
+    {
+        LLViewerObject* object = gObjectList.findObject(parent_object_id);
+        if (object)
+        {
+            LLViewerInventoryItem* item = nullptr;
+            if (LLUUID::validate(include_name))
+            {
+                LLUUID asset_id(include_name);
+                // First try by asset ID
+                item = object->getInventoryItemByAsset(asset_id);
+                // If not found, try by item ID
+                if (!item)
+                {
+                    item = dynamic_cast<LLViewerInventoryItem*>(object->getInventoryItem(asset_id));
+                }
+            }
+            else
+            {
+                // Search by name in task inventory contents
+                LLInventoryObject::object_list_t contents;
+                object->getInventoryContents(contents);
+                for (const LLPointer<LLInventoryObject>& obj : contents)
+                {
+                    if (obj && obj->getName() == include_name && 
+                        (obj->getType() == LLAssetType::AT_SCRIPT || obj->getType() == LLAssetType::AT_LSL_TEXT))
+                    {
+                        item = dynamic_cast<LLViewerInventoryItem*>(obj.get());
+                        if (item)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (item)
+            {
+                // Found in task inventory! Open as LLLiveLSLEditor
+                LLSD key;
+                key["taskid"] = parent_object_id;
+                key["itemid"] = item->getUUID();
+                LLLiveLSLEditor* preview = LLFloaterReg::showTypedInstance<LLLiveLSLEditor>("preview_scriptedit", key, TAKE_FOCUS_YES);
+                if (preview)
+                {
+                    preview->setObjectID(parent_object_id);
+                }
+                return;
+            }
+        }
+    }
+
+    // 2. If not found in task inventory (or if it's not a task script), search in user's personal inventory
+    LLUUID item_id;
+    if (LLUUID::validate(include_name))
+    {
+        LLUUID query_uuid(include_name);
+        // Try as inventory item ID first
+        if (gInventory.getItem(query_uuid))
+        {
+            item_id = query_uuid;
+        }
+        else
+        {
+            // Try as asset ID in user inventory
+            LLInventoryModel::cat_array_t cats;
+            LLInventoryModel::item_array_t items;
+            LLAssetIDAndTypeMatches matches(query_uuid, LLAssetType::AT_LSL_TEXT);
+            gInventory.collectDescendentsIf(gInventory.getRootFolderID(), cats, items, true, matches);
+            if (items.empty())
+            {
+                gInventory.collectDescendentsIf(gInventory.getLibraryRootFolderID(), cats, items, true, matches);
+            }
+            if (!items.empty())
+            {
+                item_id = items.front()->getUUID();
+            }
+            else
+            {
+                // Trigger background prefetch in case it is a valid item ID not yet fetched!
+                prefetch_inventory_item(query_uuid);
+            }
+        }
+    }
+    else
+    {
+        // Search by name in user inventory
+        std::optional<LLUUID> found_id = FSLSLPreprocessor::findInventoryByName(include_name);
+        if (found_id.has_value())
+        {
+            item_id = found_id.value();
+        }
+    }
+
+    // 3. If found in user inventory (or if it's a raw UUID fallback), open as LLPreviewLSL
+    if (item_id.isNull() && LLUUID::validate(include_name))
+    {
+        item_id.set(include_name);
+    }
+
+    if (item_id.notNull())
+    {
+        LLFloaterReg::showTypedInstance<LLPreviewLSL>("preview_script", LLSD(item_id), TAKE_FOCUS_YES);
+    }
+    else
+    {
+        std::string msg = "Included script '" + include_name + "' not found in inventory.";
+        LLNotificationsUtil::add("GenericAlert", LLSD().with("MESSAGE", msg));
+    }
+}
+
 void LLScriptEdCore::performAction(const std::string& action)
 {
     if (action == "Revert All Changes")
@@ -1048,6 +1420,7 @@ void LLScriptEdCore::setScriptText(const std::string& text, bool is_valid)
         // NaCl End
         mEditor->setText(ntext);
         mHasScriptData = is_valid;
+        updateIncludesBar(true);
     }
 }
 
@@ -1115,6 +1488,7 @@ bool LLScriptEdCore::loadScriptText(const std::string& filename)
     // </FS:Zi>
     mEditor->setText(text);
     delete[] buffer;
+    updateIncludesBar(true);
 
     return true;
 }
@@ -1177,6 +1551,11 @@ bool LLScriptEdCore::hasChanged() const
 
 void LLScriptEdCore::draw()
 {
+    if (++mDrawCount % 30 == 0)
+    {
+        updateIncludesBar();
+    }
+
 // <FS:CR> Advanced Script Editor
     //bool script_changed   = hasChanged();
     //mSaveBtn->setEnabled(script_changed && !mScriptRemoved);
@@ -2309,6 +2688,22 @@ void LLPreviewLSL::draw()
         getChild<LLUICtrl>("path_txt")->setToolTipArg(LLStringExplicit("[PATH]"), LLStringExplicit(item_path));
         // </FS:Ansariel>
     }
+
+    std::string uuid_str;
+    if (item)
+    {
+        uuid_str = "Item UUID: " + item->getUUID().asString() + "   Asset UUID: " + item->getAssetUUID().asString();
+        
+        mScriptEd->setItemRemoved(false);
+        bool is_modifiable = gAgent.allowOperation(PERM_MODIFY, item->getPermissions(), GP_OBJECT_MANIPULATE);
+        mScriptEd->setEnableEditing(is_modifiable);
+    }
+    else
+    {
+        uuid_str = "Asset UUID: " + mItemUUID.asString();
+    }
+    getChild<LLUICtrl>("uuid_txt")->setValue(uuid_str);
+
     LLPreview::draw();
 }
 // virtual
@@ -2416,9 +2811,24 @@ void LLPreviewLSL::loadAsset()
     }
     else
     {
-        mScriptEd->setScriptText(std::string(HELLO_LSL), true);
-        mScriptEd->setEnableEditing(true);
-        mAssetStatus = PREVIEW_ASSET_LOADED;
+        if (mItemUUID.notNull())
+        {
+            mScriptEd->setScriptText(mScriptEd->getString("loading"), false);
+            mAssetStatus = PREVIEW_ASSET_LOADING;
+
+            LLUUID* new_uuid = new LLUUID(mItemUUID);
+            gAssetStorage->getAssetData(mItemUUID,
+                                        LLAssetType::AT_LSL_TEXT,
+                                        &LLPreviewLSL::onLoadRawAssetComplete,
+                                        (void*)new_uuid,
+                                        true);
+        }
+        else
+        {
+            mScriptEd->setScriptText(std::string(HELLO_LSL), true);
+            mScriptEd->setEnableEditing(true);
+            mAssetStatus = PREVIEW_ASSET_LOADED;
+        }
     }
 }
 
@@ -2621,6 +3031,25 @@ void LLPreviewLSL::saveIfNeeded(bool sync /*= true*/)
             LLViewerAssetUpload::EnqueueInventoryUpload(url, uploadInfo);
         }
     }
+    else
+    {
+        // Raw asset preview save - create a new inventory item and save to it!
+        LLUUID parent_id = gInventory.findCategoryUUIDForType(LLFolderType::FT_LSL_TEXT);
+        std::string script_name = "Imported Script (" + mItemUUID.asString().substr(0, 8) + ")";
+        LLUUID old_item_uuid = mItemUUID;
+
+        create_new_item(script_name, parent_id, LLAssetType::AT_LSL_TEXT, LLInventoryType::IT_LSL,
+            PERM_MOVE | PERM_TRANSFER | PERM_MODIFY,
+            [old_item_uuid](const LLUUID& new_item_uuid) {
+                LLPreviewLSL* preview = LLFloaterReg::findTypedInstance<LLPreviewLSL>("preview_script", LLSD(old_item_uuid));
+                if (preview)
+                {
+                    preview->mItemUUID = new_item_uuid;
+                    preview->saveIfNeeded(true);
+                    preview->mScriptEd->mErrorList->addCommentText("Saved to new inventory item: " + new_item_uuid.asString());
+                }
+            });
+    }
 }
 
 // static
@@ -2693,6 +3122,53 @@ void LLPreviewLSL::onLoadComplete(const LLUUID& asset_uuid, LLAssetType::EType t
     delete item_uuid;
 }
 
+// static
+void LLPreviewLSL::onLoadRawAssetComplete(const char* filename,
+                                         const LLUUID& uuid,
+                                         void* user_data,
+                                         S32 status,
+                                         LLExtStat ext_status)
+{
+    LLUUID* item_uuid = (LLUUID*)user_data;
+    LLPreviewLSL* preview = LLFloaterReg::findTypedInstance<LLPreviewLSL>("preview_script", *item_uuid);
+    if (preview)
+    {
+        if (0 == status && filename && filename[0])
+        {
+            LLFILE* file = LLFile::fopen(filename, "rb");
+            if (file)
+            {
+                fseek(file, 0L, SEEK_END);
+                size_t file_length = (size_t)ftell(file);
+                fseek(file, 0L, SEEK_SET);
+                std::vector<char> buffer(file_length + 1);
+                size_t nread = fread(&buffer[0], 1, file_length, file);
+                buffer[nread] = '\0';
+                fclose(file);
+
+                preview->mScriptEd->setScriptText(LLStringExplicit(&buffer[0]), true);
+                preview->mScriptEd->mEditor->makePristine();
+            }
+            else
+            {
+                preview->mScriptEd->setScriptText("Failed to read script file.", false);
+            }
+
+            preview->mScriptEd->setScriptName(uuid.asString());
+            preview->mScriptEd->setEnableEditing(true);
+            preview->getChildView("lock")->setVisible(false);
+            preview->mScriptEd->setAssetID(uuid);
+            preview->mAssetStatus = PREVIEW_ASSET_LOADED;
+        }
+        else
+        {
+            preview->mScriptEd->setScriptText("Failed to fetch script asset from server.", false);
+            preview->mAssetStatus = PREVIEW_ASSET_ERROR;
+        }
+    }
+    delete item_uuid;
+}
+
 
 /// ---------------------------------------------------------------------------
 /// LLLiveLSLEditor
@@ -2745,6 +3221,7 @@ bool LLLiveLSLEditor::postBuild()
     getChildView("mono")->setEnabled(true);
 
     mScriptEd->mEditor->makePristine();
+    mScriptEd->mEditor->setIncludeContext(mObjectUUID);
     mScriptEd->mEditor->setFocus(true);
 
 
@@ -3122,6 +3599,13 @@ void LLLiveLSLEditor::draw()
         // object may have fallen out of range.
         mHaveRunningInfo = false;
     }
+
+    std::string uuid_str = "Item UUID: " + mItemUUID.asString();
+    if (mItem.notNull())
+    {
+        uuid_str += "   Asset UUID: " + mItem->getAssetUUID().asString();
+    }
+    getChild<LLUICtrl>("uuid_txt")->setValue(uuid_str);
 
     LLPreview::draw();
 }

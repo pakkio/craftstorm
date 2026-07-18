@@ -186,6 +186,15 @@ void LLInventoryGalleryContextMenu::doToSelected(const LLSD& userdata)
             gViewerWindow->getWindow()->copyTextToClipboard(utf8str_to_wstring(buffer));
         }
     }
+    else if ("copy_folder_uuid" == action)
+    {
+        // Copy inventory item UUID (not asset UUID)
+        LLViewerInventoryItem* item = gInventory.getItem(mUUIDs.front());
+        if (item)
+        {
+            gViewerWindow->getWindow()->copyTextToClipboard(utf8str_to_wstring(item->getUUID().asString()));
+        }
+    }
     // <FS:MJR> [FIRE-36793] - Inventory Context Menu - Add "Copy Name"
     else if ("copy_name" == action)
     {
@@ -890,6 +899,12 @@ void LLInventoryGalleryContextMenu::updateMenuItemsVisibility(LLContextMenu* men
         {
             items.push_back(std::string("Properties"));
             items.push_back(std::string("Copy Asset UUID"));
+            // <FS> Add "Copy UUID" option for items to copy their inventory UUID
+            static LLCachedControl<bool> fs_show_copy_id(gSavedSettings, "InventoryExposeFolderID", false);
+            if (fs_show_copy_id)
+            {
+                items.push_back(std::string("Copy UUID"));
+            }
             items.push_back(std::string("Copy Separator"));
 
             bool is_asset_knowable = LLAssetType::lookupIsAssetIDKnowable(obj->getType());

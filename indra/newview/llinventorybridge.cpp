@@ -1013,6 +1013,17 @@ void LLInvFVBridge::getClipboardEntries(bool show_asset_id,
                 {
                     disabled_items.push_back(std::string("Copy Asset UUID"));
                 }
+
+                // <FS> Add "Copy UUID" option for items to copy their inventory UUID
+                static LLCachedControl<bool> fs_show_copy_id(gSavedSettings, "InventoryExposeFolderID", false);
+                if (fs_show_copy_id)
+                {
+                    items.push_back(std::string("Copy UUID"));
+                    if ((flags & FIRST_SELECTED_ITEM) == 0)
+                    {
+                        disabled_items.push_back(std::string("Copy UUID"));
+                    }
+                }
             }
 
             if(!single_folder_root)
@@ -2094,6 +2105,14 @@ void LLItemBridge::performAction(LLInventoryModel* model, std::string action)
     {
         std::string url = LLMarketplaceData::instance().getListingURL(mUUID);
         LLUrlAction::openURL(url);
+    }
+    else if ("copy_folder_uuid" == action)
+    {
+        // Copy inventory item UUID (not asset UUID)
+        LLViewerInventoryItem* item = static_cast<LLViewerInventoryItem*>(getItem());
+        if (!item) return;
+        gViewerWindow->getWindow()->copyTextToClipboard(utf8str_to_wstring(mUUID.asString()));
+        return;
     }
 }
 
@@ -4177,7 +4196,8 @@ void LLFolderBridge::performAction(LLInventoryModel* model, std::string action)
     else if ("copy_folder_uuid" == action)
     {
         LLInventoryCategory* cat = gInventory.getCategory(mUUID);
-        if (!cat) return;
+        LLViewerInventoryItem* item = gInventory.getItem(mUUID);
+        if (!cat && !item) return;
         gViewerWindow->getWindow()->copyTextToClipboard(utf8str_to_wstring(mUUID.asString()));
         return;
     }

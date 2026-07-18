@@ -119,7 +119,7 @@ if (WINDOWS)
           /Oi
           /Ot
           /fp:precise
-          /MP
+          /MP6
           /permissive-
       )
 

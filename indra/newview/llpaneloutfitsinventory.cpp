@@ -30,6 +30,7 @@
 
 #include "llagentwearables.h"
 #include "llappearancemgr.h"
+#include "lldate.h"
 #include "llfloatersidepanelcontainer.h"
 #include "llinventoryfunctions.h"
 #include "llinventorymodelbackgroundfetch.h"
@@ -51,6 +52,7 @@ static const std::string COF_TAB_NAME = "cof_tab";
 
 static const std::string SAVE_AS_BTN("save_as_btn");
 static const std::string SAVE_BTN("save_btn");
+static const std::string SNAPSHOT_BTN("snapshot_btn");
 
 static LLPanelInjector<LLPanelOutfitsInventory> t_inventory("panel_outfits_inventory");
 
@@ -115,6 +117,10 @@ bool LLPanelOutfitsInventory::postBuild()
 
     getChild<LLButton>(SAVE_BTN)->setCommitCallback(boost::bind(&LLPanelOutfitsInventory::saveOutfit, this, false));
     getChild<LLButton>(SAVE_AS_BTN)->setCommitCallback(boost::bind(&LLPanelOutfitsInventory::saveOutfit, this, true));
+    if (LLButton* snapshot_button = findChild<LLButton>(SNAPSHOT_BTN))
+    {
+        snapshot_button->setCommitCallback(boost::bind(&LLPanelOutfitsInventory::saveQuickSnapshot, this));
+    }
 
     // <FS:Ansariel> FIRE-17626: Attachment count in appearance floater
     mTempAttachmentUpdateTimer.start();
@@ -263,6 +269,14 @@ void LLPanelOutfitsInventory::onSave()
     LLNotificationsUtil::add("SaveOutfitAs", args, payload, boost::bind(&LLPanelOutfitsInventory::onSaveCommit, this, _1, _2));
 }
 
+void LLPanelOutfitsInventory::saveQuickSnapshot()
+{
+    const std::string snapshot_name = "Snapshot " +
+        LLDate::now().toLocalDateString("%Y-%m-%d %H-%M-%S");
+
+    LLAppearanceMgr::getInstance()->makeNewOutfitLinks(snapshot_name, false);
+}
+
 // <FS:Ansariel> FIRE-17626: Attachment count in appearance floater
 void LLPanelOutfitsInventory::draw()
 {
@@ -351,6 +365,10 @@ void LLPanelOutfitsInventory::updateListCommands()
     mWearBtn->setEnabled(wear_enabled);
     mWearBtn->setVisible(wear_visible);
     getChild<LLButton>(SAVE_BTN)->setEnabled(make_outfit_enabled);
+    if (LLButton* snapshot_button = findChild<LLButton>(SNAPSHOT_BTN))
+    {
+        snapshot_button->setEnabled(make_outfit_enabled);
+    }
     mWearBtn->setToolTip(getString((!isOutfitsGalleryPanelActive() && mMyOutfitsPanel->hasItemSelected()) ? "wear_items_tooltip" : "wear_outfit_tooltip"));
 }
 

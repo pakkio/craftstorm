@@ -26,21 +26,29 @@
       <text
         follows="top|left|right"
         font="SansSerif"
-        height="30"
+        height="220"
         layout="topleft"
         left="11"
         name="support_intro"
         top="16"
         width="434"
         wrap="true">
-For the latest information about Firestorm, visit 
-https://www.firestormviewer.org
+Craftstorm is a creator-focused fork of Firestorm, built for builders and scripters who want more visibility into what their content is doing in-world.
+
+What's new in this build:
+- Smart Performance Mode: auto-balances shadows, LOD, and avatar detail to hold your target FPS
+- Object Inspector: land impact, physics cost, materials, and permissions at a glance
+- Quick Snapshot: save your current outfit as a dated link set in one click
+- Clickable #include links in the LSL script editor for faster navigation
+- Built with AVX2 + Link-Time Optimization for modern CPUs
+
+For project information, visit the Craftstorm project page.
       </text>
       <text_editor
         parse_urls="true"
         follows="top|left"
         font="SansSerif"
-        height="468"
+        height="278"
         bg_readonly_color="Transparent"
         left="5"
         max_length="65536"
@@ -71,7 +79,7 @@ https://www.firestormviewer.org
         top="16"
         width="489"
         wrap="true">
-Firestorm would not be possible without the decision from Linden Lab to make their Second Life viewer source code available.
+Craftstorm would not be possible without the decision from Linden Lab to make their Second Life viewer source code available.
 
 Second Life is brought to you by the Lindens, 
 with open source contributions from:
@@ -93,7 +101,7 @@ Dummy Name replaced at run time
     <panel
       height="1250"
       border="true"
-      label="Firestorm Credits"
+      label="Craftstorm Fork Credits"
       help_topic="about_fscredits_tab"
       name="fs_credits_panel">
         <scroll_container
@@ -117,16 +125,16 @@ Dummy Name replaced at run time
              bottom="-1">
                 <text
                  follows="top|left|right"
-                 height="140"
+                 height="170"
                  layout="topleft"
                  left="5"
                  name="firestorm_intro"
                  top="0"
                  width="450"
                  wrap="true">
-Firestorm is a community development project to improve the SecondLife(tm) Viewer experience. We package contributions from various community developers along with code from Linden Lab and ourselves to bring you a quality, feature-rich viewer experience backed up by a large volunteer support team. Firestorm is brought to you by The Phoenix Firestorm Project, Inc., a non-profit organization.
+Craftstorm is a creator-focused fork of Firestorm. Built-in tools include Smart Performance Mode (adaptive shadows/LOD/avatar detail), an enhanced Object Inspector for land impact and physics cost, Quick Snapshot outfit saving, and clickable #include links in the LSL editor. We package these on top of contributions from community developers, Linden Lab, and upstream projects.
 
-The Firestorm Development Team:
+The Craftstorm Development Team:
                 </text>
                 <text
                  enabled="false"

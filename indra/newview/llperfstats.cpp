@@ -75,6 +75,80 @@ namespace LLPerfStats
     std::array<StatsRecorder::StatsSummaryArray,2> StatsRecorder::max{ {} };
     std::array<StatsRecorder::StatsSummaryArray,2> StatsRecorder::sum{ {} };
 
+    namespace
+    {
+        bool sSmartModeWasActive = false;
+        S32 sSmartShadowDetail = 0;
+        F32 sSmartVolumeLOD = 1.f;
+        F32 sSmartAvatarLOD = 1.f;
+        U32 sSmartLastQualityChange = 0;
+
+        void updateSmartQuality(U64 frame_time_raw, U64 target_frame_time_raw)
+        {
+            const bool smart_mode = gSavedSettings.getBOOL("FSSmartPerformanceMode");
+            if (!smart_mode)
+            {
+                if (sSmartModeWasActive)
+                {
+                    gSavedSettings.setS32("RenderShadowDetail", sSmartShadowDetail);
+                    gSavedSettings.setF32("RenderVolumeLODFactor", sSmartVolumeLOD);
+                    gSavedSettings.setF32("RenderAvatarLODFactor", sSmartAvatarLOD);
+                    sSmartModeWasActive = false;
+                }
+                return;
+            }
+
+            if (!sSmartModeWasActive)
+            {
+                sSmartShadowDetail = gSavedSettings.getS32("RenderShadowDetail");
+                sSmartVolumeLOD = gSavedSettings.getF32("RenderVolumeLODFactor");
+                sSmartAvatarLOD = gSavedSettings.getF32("RenderAvatarLODFactor");
+                sSmartModeWasActive = true;
+                sSmartLastQualityChange = gFrameCount;
+            }
+
+            if (gFrameCount - sSmartLastQualityChange < 180)
+            {
+                return;
+            }
+
+            const bool below_target = frame_time_raw > target_frame_time_raw * 1.12;
+            const bool has_headroom = frame_time_raw < target_frame_time_raw * 0.78;
+            if (below_target)
+            {
+                if (gSavedSettings.getS32("RenderShadowDetail") > 0)
+                {
+                    gSavedSettings.setS32("RenderShadowDetail", gSavedSettings.getS32("RenderShadowDetail") - 1);
+                }
+                else if (gSavedSettings.getF32("RenderVolumeLODFactor") > 0.5f)
+                {
+                    gSavedSettings.setF32("RenderVolumeLODFactor", std::max(0.5f, gSavedSettings.getF32("RenderVolumeLODFactor") - 0.25f));
+                }
+                else if (gSavedSettings.getF32("RenderAvatarLODFactor") > 0.5f)
+                {
+                    gSavedSettings.setF32("RenderAvatarLODFactor", std::max(0.5f, gSavedSettings.getF32("RenderAvatarLODFactor") - 0.25f));
+                }
+                sSmartLastQualityChange = gFrameCount;
+            }
+            else if (has_headroom)
+            {
+                if (gSavedSettings.getF32("RenderAvatarLODFactor") < sSmartAvatarLOD)
+                {
+                    gSavedSettings.setF32("RenderAvatarLODFactor", std::min(sSmartAvatarLOD, gSavedSettings.getF32("RenderAvatarLODFactor") + 0.25f));
+                }
+                else if (gSavedSettings.getF32("RenderVolumeLODFactor") < sSmartVolumeLOD)
+                {
+                    gSavedSettings.setF32("RenderVolumeLODFactor", std::min(sSmartVolumeLOD, gSavedSettings.getF32("RenderVolumeLODFactor") + 0.25f));
+                }
+                else if (gSavedSettings.getS32("RenderShadowDetail") < sSmartShadowDetail)
+                {
+                    gSavedSettings.setS32("RenderShadowDetail", gSavedSettings.getS32("RenderShadowDetail") + 1);
+                }
+                sSmartLastQualityChange = gFrameCount;
+            }
+        }
+    }
+
     void Tunables::applyUpdates()
     {
         assert_main_thread();
@@ -402,6 +476,7 @@ namespace LLPerfStats
 
         // The frametime budget we have based on the target FPS selected
         auto target_frame_time_raw = (U64)llround(LLPerfStats::cpu_hertz / (target_fps == 0 ? 1 : target_fps));
+        updateSmartQuality(tot_frame_time_raw, target_frame_time_raw);
         // LL_INFOS() << "Effective FPS(raw):" << tot_frame_time_raw << " Target:" << target_frame_time_raw << LL_ENDL;
         auto inferredFPS{1000/(U32)std::max(raw_to_ms(tot_frame_time_raw),1.0)};
         U32 settingsChangeFrequency{inferredFPS > 50?inferredFPS:50};

@@ -82,6 +82,7 @@ private:
     // PoundLife - End
     void onGetOwnerNameCallback();
     void onGetCreatorNameCallback();
+    std::string getSelectedObjectDetails();
 
     LLFloaterInspect(const LLSD& key);
     virtual ~LLFloaterInspect(void);

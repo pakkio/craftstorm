@@ -132,6 +132,25 @@
                    right="-1" />
           </layout_panel>
           <layout_panel
+               follows="bottom|left|right"
+               height="23"
+               layout="bottomleft"
+               left_pad="3"
+               mouse_opaque="false"
+               name="snapshot_btn_lp"
+               auto_resize="true"
+               width="156">
+              <button
+                   follows="bottom|left|right"
+                   height="23"
+                   label="Snapshot"
+                   layout="topleft"
+                   name="snapshot_btn"
+                   top="0"
+                   left="1"
+                   right="-1" />
+          </layout_panel>
+          <layout_panel
                      follows="bottom|left|right"
                      height="23"
                      layout="bottomleft"

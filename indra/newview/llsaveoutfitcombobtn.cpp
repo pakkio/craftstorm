@@ -27,6 +27,7 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llappearancemgr.h"
+#include "lldate.h"
 #include "llpaneloutfitsinventory.h"
 #include "llsidepanelappearance.h"
 #include "llsaveoutfitcombobtn.h"
@@ -44,6 +45,8 @@ LLSaveOutfitComboBtn::LLSaveOutfitComboBtn(LLPanel* parent, bool saveAsDefaultAc
             &LLSaveOutfitComboBtn::saveOutfit, this, false));
     save_registar.add("Outfit.SaveAs.Action", boost::bind(
             &LLSaveOutfitComboBtn::saveOutfit, this, true));
+    save_registar.add("Outfit.QuickSnapshot.Action", boost::bind(
+            &LLSaveOutfitComboBtn::saveQuickSnapshot, this));
 
     mParent->childSetAction(SAVE_BTN, boost::bind(&LLSaveOutfitComboBtn::saveOutfit, this, mSaveAsDefaultAction));
     mParent->childSetAction(SAVE_FLYOUT_BTN, boost::bind(&LLSaveOutfitComboBtn::showSaveMenu, this));
@@ -79,6 +82,16 @@ void LLSaveOutfitComboBtn::saveOutfit(bool as_new)
     }
 
     //*TODO how to get to know when base outfit is updated or new outfit is created?
+}
+
+void LLSaveOutfitComboBtn::saveQuickSnapshot()
+{
+    // The outfit folder is the durable snapshot: it contains links to the
+    // exact items in the Current Outfit Folder.
+    const std::string snapshot_name = "Snapshot " +
+        LLDate::now().toLocalDateString("%Y-%m-%d %H-%M-%S");
+
+    LLAppearanceMgr::getInstance()->makeNewOutfitLinks(snapshot_name, false);
 }
 
 void LLSaveOutfitComboBtn::setMenuItemEnabled(const std::string& item, bool enabled)

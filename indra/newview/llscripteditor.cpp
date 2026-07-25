@@ -231,7 +231,7 @@ void LLScriptEditor::updateSegments()
         // the UUID to the actual sibling task-inventory script item.
         if (true)
         {
-            const LLWString text = getWText();
+            const LLWString& text = getWText();
             for (S32 pos = 0; pos + 9 < static_cast<S32>(text.size()); ++pos)
             {
                 static const char include_name[] = "#include";

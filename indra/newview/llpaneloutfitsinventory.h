@@ -56,6 +56,7 @@ public:
 
     void onSearchEdit(const std::string& string);
     void onSave();
+    void saveQuickSnapshot();
     void saveOutfit(bool as_new = false);
 
     bool onSaveCommit(const LLSD& notification, const LLSD& response);

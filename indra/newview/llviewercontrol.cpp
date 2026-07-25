@@ -1173,6 +1173,18 @@ void handleAutoTuneFPSChanged(const LLSD& newValue)
     }
 }
 
+void handleSmartPerformanceModeChanged(const LLSD& newValue)
+{
+    const bool enabled = gSavedSettings.getBOOL("FSSmartPerformanceMode");
+    gSavedSettings.setBOOL("AutoTuneFPS", enabled);
+    gSavedSettings.setBOOL("AutoTuneImpostorByDistEnabled", enabled);
+    gSavedSettings.setBOOL("AutoTuneLock", enabled);
+    if (enabled)
+    {
+        gSavedSettings.setU32("TuningFPSStrategy", LLPerfStats::TUNE_SCENE_AND_AVATARS);
+    }
+}
+
 void handleRenderAvatarMaxARTChanged(const LLSD& newValue)
 {
     LLPerfStats::tunables.updateRenderCostLimitFromSettings();
@@ -1468,6 +1480,7 @@ void settings_setup_listeners()
 
     setting_setup_signal_listener(gSavedSettings, "TargetFPS", handleTargetFPSChanged);
     setting_setup_signal_listener(gSavedSettings, "AutoTuneFPS", handleAutoTuneFPSChanged);
+    setting_setup_signal_listener(gSavedSettings, "FSSmartPerformanceMode", handleSmartPerformanceModeChanged);
     setting_setup_signal_listener(gSavedSettings, "AutoTuneLock", handleAutoTuneLockChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderAvatarMaxART", handleRenderAvatarMaxARTChanged);
     setting_setup_signal_listener(gSavedSettings, "PerfStatsCaptureEnabled", handlePerformanceStatsEnabledChanged);
@@ -1629,4 +1642,3 @@ void test_cached_control()
 //There's no LLSD comparsion for LLCC yet. TEST_LLCC(LLSD, test_llsd);
 }
 #endif // TEST_CACHED_CONTROL
-

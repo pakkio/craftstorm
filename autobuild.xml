@@ -4206,6 +4206,39 @@ Copyright (c) 2012, 2014, 2015, 2016 nghttp2 contributors</string>
               <key>name</key>
               <string>ReleaseFS_AVX2</string>
             </map>
+            <key>ReleaseFS_open_AVX2_LTO</key>
+            <map>
+              <key>build</key>
+              <map>
+                <key>command</key>
+                <string>bash</string>
+                <key>options</key>
+                <array>
+                  <string>../scripts/configure_firestorm.sh</string>
+                  <string>--build</string>
+                  <string>--version</string>
+                  <string>--opensim</string>
+                  <string>--avx2</string>
+                  <string>--lto</string>
+                </array>
+              </map>
+              <key>configure</key>
+              <map>
+                <key>command</key>
+                <string>bash</string>
+                <key>options</key>
+                <array>
+                  <string>../scripts/configure_firestorm.sh</string>
+                  <string>--config</string>
+                  <string>--version</string>
+                  <string>--opensim</string>
+                  <string>--avx2</string>
+                  <string>--lto</string>
+                </array>
+              </map>
+              <key>name</key>
+              <string>ReleaseFS_open_AVX2_LTO</string>
+            </map>
             <key>ReleaseFS_open</key>
             <map>
               <key>build</key>
@@ -4243,11 +4276,11 @@ Copyright (c) 2012, 2014, 2015, 2016 nghttp2 contributors</string>
       <key>version_file</key>
       <string>newview/viewer_version.txt</string>
       <key>name</key>
-      <string>firestorm</string>
+      <string>craftstorm</string>
       <key>canonical_repo</key>
       <string>https://github.com/secondlife/viewer</string>
       <key>description</key>
-      <string>Firestorm Viewer</string>
+      <string>Craftstorm Viewer</string>
     </map>
   </map>
 </llsd>

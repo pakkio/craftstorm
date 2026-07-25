@@ -642,12 +642,16 @@ if [ $WANTS_BUILD -eq $TRUE ] ; then
         fi
     elif [ $TARGET_PLATFORM == "windows" ] ; then
         # VS2026+ now uses .slnx so determine which one exists
-        if [ -f "Firestorm.slnx" ]; then
+        if [ -f "Craftstorm.slnx" ]; then
+          SOLUTION="Craftstorm.slnx"
+        elif [ -f "Craftstorm.sln" ]; then
+          SOLUTION="Craftstorm.sln"
+        elif [ -f "Firestorm.slnx" ]; then
           SOLUTION="Firestorm.slnx"
         elif [ -f "Firestorm.sln" ]; then
           SOLUTION="Firestorm.sln"
         else
-          echo "Build failed! No Firestorm.slnx or Firestorm.sln found"
+          echo "Build failed! No Craftstorm.slnx/sln or Firestorm.slnx/sln found"
           exit 1
         fi
         msbuild.exe "$SOLUTION" -p:Configuration=${BTYPE} -flp:LogFile="logs\\FirestormBuild_win-${AUTOBUILD_ADDRSIZE}.log" \

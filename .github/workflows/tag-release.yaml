@@ -3,9 +3,11 @@ name: Tag a Build
 on:
   # schedule event triggers always run on the default branch
   # https://docs.github.com/en/actions/using-workflows/events-that-trigger-workflows#schedule
-  schedule:
-    # run "nightly" builds on default branch every mon/wed/fri
-    - cron: "21 2 * * 2,4,6"     # 2:21am UTC tues/thurs/sat == 7:21pm PDT mon/wed/fri -- see https://crontab.guru/#21_01_*_*_2,4,6
+  # NOTE: schedule trigger disabled on this fork -- it requires the upstream-only
+  # LL_TAG_RELEASE_TOKEN secret, which forks don't inherit, so it always failed.
+  # schedule:
+  #   # run "nightly" builds on default branch every mon/wed/fri
+  #   - cron: "21 2 * * 2,4,6"     # 2:21am UTC tues/thurs/sat == 7:21pm PDT mon/wed/fri -- see https://crontab.guru/#21_01_*_*_2,4,6
   workflow_dispatch:
     inputs:
       channel:

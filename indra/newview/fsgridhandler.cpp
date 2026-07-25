@@ -28,7 +28,9 @@
 
 #include "llviewerprecompiledheaders.h"
 
+#include "llappviewer.h"
 #include "llcommandhandler.h"
+#include "llcoros.h"
 #include "lllogininstance.h" // to check if logged in yet
 #include "llnotifications.h"
 #include "llnotificationsutil.h"
@@ -52,7 +54,13 @@
 #include "lfsimfeaturehandler.h" // <COLOSI opensim multi-currency support />
 #include "llmaterialtable.h"     // <FS:Beq> FIRE-31628 for access to static var
 
-void gridDownloadError(const LLSD& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState)
+// gridDownloadError/gridDownloadComplete are invoked as HTTP completion callbacks from
+// FSCoreHttpUtil::callbackHttpGetRaw, which runs them on a background HTTP coroutine, not
+// the main coroutine. Since they touch UI/global state (LLNotificationsUtil, grid manager
+// state, and indirectly the login panel's embedded media), they must not run there directly
+// or they can trip LLMutex's on_main_coro() safety assertion and crash. Dispatch to the main
+// coroutine before doing any real work.
+void gridDownloadErrorOnMainCoro(const LLSD& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState)
 {
     LLCore::HttpStatus status = LLCoreHttpUtil::HttpCoroutineAdapter::getStatusFromLLSD(aData);
 
@@ -101,7 +109,7 @@ void gridDownloadError(const LLSD& aData, LLGridManager* mOwner, GridEntry* mDat
     }
 }
 
-void gridDownloadComplete(const LLSD& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState)
+void gridDownloadCompleteOnMainCoro(const LLSD& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState)
 {
     // mOwner->decResponderCount();
     LLSD header = aData[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS][LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS_HEADERS];
@@ -146,7 +154,33 @@ void gridDownloadComplete(const LLSD& aData, LLGridManager* mOwner, GridEntry* m
     }
     else
     {
-        gridDownloadError(aData[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS], mOwner, mData, mState);
+        gridDownloadErrorOnMainCoro(aData[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS], mOwner, mData, mState);
+    }
+}
+
+void gridDownloadError(const LLSD& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState)
+{
+    if (LLCoros::on_main_coro())
+    {
+        gridDownloadErrorOnMainCoro(aData, mOwner, mData, mState);
+    }
+    else
+    {
+        LLAppViewer::instance()->postToMainCoro(
+            [aData, mOwner, mData, mState]() { gridDownloadErrorOnMainCoro(aData, mOwner, mData, mState); });
+    }
+}
+
+void gridDownloadComplete(const LLSD& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState)
+{
+    if (LLCoros::on_main_coro())
+    {
+        gridDownloadCompleteOnMainCoro(aData, mOwner, mData, mState);
+    }
+    else
+    {
+        LLAppViewer::instance()->postToMainCoro(
+            [aData, mOwner, mData, mState]() { gridDownloadCompleteOnMainCoro(aData, mOwner, mData, mState); });
     }
 }
 

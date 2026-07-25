@@ -195,6 +195,17 @@
    tool_tip="The viewer will continually adapt the settings to meet the target FPS until stopped even with the floater closed."
    width="64">
   </check_box>
+  <check_box
+   control_name="FSSmartPerformanceMode"
+   follows="top|left"
+   height="20"
+   label="Smart Performance Mode"
+   layout="topleft"
+   left="17"
+   top_pad="10"
+   name="smart_performance_mode"
+   tool_tip="Continuously adapts draw distance, avatars, shadows, and LOD to maintain the target FPS."
+   width="260" />
   <radio_group
    control_name="KeepAutoTuneLock"
    enabled_control="AutoTuneLock"

@@ -42,6 +42,7 @@ public:
 
     void showSaveMenu();
     void saveOutfit(bool as_new = false);
+    void saveQuickSnapshot();
     void setMenuItemEnabled(const std::string& item, bool enabled);
     void setSaveBtnEnabled(bool enabled);
 

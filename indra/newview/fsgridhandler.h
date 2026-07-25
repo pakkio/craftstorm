@@ -249,6 +249,8 @@ private:
 
     friend void gridDownloadComplete(LLSD const& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState);
     friend void gridDownloadError(LLSD const& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState);
+    friend void gridDownloadCompleteOnMainCoro(LLSD const& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState);
+    friend void gridDownloadErrorOnMainCoro(LLSD const& aData, LLGridManager* mOwner, GridEntry* mData, LLGridManager::AddState mState);
 
     void incResponderCount() { ++mResponderCount; }
     void decResponderCount() { --mResponderCount; }

@@ -251,6 +251,7 @@ void LLFloaterInspect::onSelectObject()
             getChildView("button creator")->setEnabled( ((idOwner != idCreator) && (!RlvUtil::isNearbyAgent(idCreator))) || (RlvActions::canShowName(RlvActions::SNC_DEFAULT, idCreator)) );
         }
     }
+    getChild<LLTextBase>("linksetstats_text")->setText(getSelectedObjectDetails());
 }
 // [/RLVa:KB]
 
@@ -631,7 +632,90 @@ void LLFloaterInspect::refresh()
     res_mgr.getIntegerString(format_res_string, complexity);
     args["COMPLEXITY"] = format_res_string;
     getChild<LLTextBase>("linksetstats_text")->setText(getString("stats_list", args));
+    getChild<LLTextBase>("linksetstats_text")->appendText("\n\n" + getSelectedObjectDetails(), false);
     // PoundLife - End
+}
+
+std::string LLFloaterInspect::getSelectedObjectDetails()
+{
+    const LLScrollListItem* selected = mObjectList->getFirstSelected();
+    if (!selected || !mObjectSelection)
+    {
+        return "Selected object:\n(none)";
+    }
+
+    LLViewerObject* object = nullptr;
+    LLSelectNode* selected_node = nullptr;
+    for (LLObjectSelection::valid_iterator iter = mObjectSelection->valid_begin();
+         iter != mObjectSelection->valid_end(); ++iter)
+    {
+        LLSelectNode* node = *iter;
+        if (node && node->getObject() && node->getObject()->getID() == selected->getUUID())
+        {
+            selected_node = node;
+            object = node->getObject();
+            break;
+        }
+    }
+
+    if (!object || !selected_node || !selected_node->mPermissions)
+    {
+        return "Selected object:\n(unavailable)";
+    }
+
+    auto permission_mask = [](U32 mask)
+    {
+        return llformat("%s%s%s%s",
+            (mask & PERM_COPY) ? "C" : "-",
+            (mask & PERM_MODIFY) ? "M" : "-",
+            (mask & PERM_TRANSFER) ? "T" : "-",
+            (mask & PERM_MOVE) ? "V" : "-");
+    };
+
+    std::string physics_shape = "Unknown";
+    switch (object->getPhysicsShapeType())
+    {
+        case LLViewerObject::PHYSICS_SHAPE_PRIM: physics_shape = "Prim"; break;
+        case LLViewerObject::PHYSICS_SHAPE_NONE: physics_shape = "None"; break;
+        case LLViewerObject::PHYSICS_SHAPE_CONVEX_HULL: physics_shape = "Convex hull"; break;
+        default: break;
+    }
+
+    U32 material_faces = 0;
+    for (U8 face = 0; face < object->getNumTEs(); ++face)
+    {
+        LLTextureEntry* texture_entry = object->getTE(face);
+        if (texture_entry && (texture_entry->getGLTFRenderMaterial() || texture_entry->getMaterialParams().notNull()))
+        {
+            ++material_faces;
+        }
+    }
+
+    const F32 land_impact = object->getLinksetCost() > 0.f ? object->getLinksetCost() : object->getObjectCost();
+    const F32 physics_cost = object->getLinksetPhysicsCost() > 0.f ? object->getLinksetPhysicsCost() : object->getPhysicsCost();
+    const U32 owner_mask = selected_node->mPermissions->getMaskOwner();
+    const U32 next_owner_mask = selected_node->mPermissions->getMaskNextOwner();
+    const char* update_type = "Unknown";
+    switch (object->getLastUpdateType())
+    {
+        case OUT_FULL: update_type = "Full"; break;
+        case OUT_TERSE_IMPROVED: update_type = "Terse"; break;
+        case OUT_FULL_COMPRESSED: update_type = "Compressed"; break;
+        case OUT_FULL_CACHED: update_type = "Cached"; break;
+        default: break;
+    }
+
+    return llformat("Selected object: %s\n"
+                    "Land impact: %.2f   Physics cost: %.2f\n"
+                    "Scripts: %s   Physics shape: %s\n"
+                    "Material faces: %u   Streaming cost: %.2f\n"
+                    "Permissions (owner): %s   (next owner): %s\n"
+                    "Last update: %s",
+                    selected_node->mName.c_str(), land_impact, physics_cost,
+                    object->flagScripted() ? "Yes" : "No", physics_shape.c_str(),
+                    material_faces, object->getStreamingCost(),
+                    permission_mask(owner_mask).c_str(), permission_mask(next_owner_mask).c_str(),
+                    update_type);
 }
 
 // PoundLife - Improved Object Inspect

@@ -16,24 +16,24 @@
   <color
 	 name="ScriptDialogFg"
 	 value=".05 .05 .05 1" />
-  <color
+	<color
 	 name="AccentColor"
-	 value="0.75 0.92 0.49 1.0" />
+	 value="0.30 0.88 0.82 1.0" />
 	<color
 	 name="EmphasisColor"
-	 value="0.56 0.36 0.25 1.0" />
+	 value="0.49 0.36 0.92 1.0" />
 	<color
 	 name="EmphasisColorLight"             
-	 value="0.86 0.66 0.55 1.0" />
+	 value="0.68 0.62 1.0 1.0" />
 	<color
 	 name="SchemeLightest"
-	 value="0.76 0.58 0.49 1.0" />
+	 value="0.55 0.95 0.90 1.0" />
 	<color
 	 name="SchemeLightest_35"
-	 value="0.76 0.58 0.49 0.35" />
+	 value="0.55 0.95 0.90 0.35" />
 	<color 
 	 name="SchemeDark"
-	 value="0.49 0.33 0.25 1.0" />
+	 value="0.20 0.15 0.38 1.0" />
 	<color
 	 name="EmphasisColor_13"
 	 value="0.950 0.412 0.173 0.13" />

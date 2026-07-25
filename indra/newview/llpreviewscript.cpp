@@ -1102,7 +1102,7 @@ void LLScriptEdCore::updateIncludesBar(bool force)
 
     try
     {
-        std::regex include_regex(R"(^[ \t]*#[ \t]*include[ \t]+["<]([^">]+)[">])");
+        static const std::regex include_regex(R"(^[ \t]*#[ \t]*include[ \t]+["<]([^">]+)[">])");
         std::smatch match;
         std::stringstream ss(text);
         std::string line;
@@ -2640,7 +2640,6 @@ bool LLPreviewLSL::postBuild()
 {
     const LLInventoryItem* item = getItem();
 
-    llassert(item);
     if (item)
     {
         getChild<LLUICtrl>("desc")->setValue(item->getDescription());

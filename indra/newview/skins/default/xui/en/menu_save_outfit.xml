@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <toggleable_menu
- height="201"
+ height="225"
  layout="topleft"
  mouse_opaque="false"
  name="save_outfit_menu"
@@ -18,5 +18,11 @@
         <menu_item_call.on_click 
          function="Outfit.SaveAs.Action"
          userdata="" />
+        </menu_item_call>
+    <menu_item_call
+     name="quick_snapshot"
+     label="Quick Snapshot">
+        <menu_item_call.on_click
+         function="Outfit.QuickSnapshot.Action" />
     </menu_item_call>
 </toggleable_menu>

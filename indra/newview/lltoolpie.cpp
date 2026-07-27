@@ -30,6 +30,7 @@
 
 #include "indra_constants.h"
 #include "llclickaction.h"
+#include "llfilesystem.h"
 #include "llparcel.h"
 
 #include "llagent.h"
@@ -1061,6 +1062,12 @@ static bool needs_tooltip(LLSelectNode* nodep)
     if (!nodep || !nodep->mValid)
         return false;
 
+    // Advanced tooltips include object metadata and inventory, so do not
+    // restrict them to objects with an interaction action.
+    static LLCachedControl<bool> advancedToolTip(gSavedSettings, "FSAdvancedTooltips");
+    if (advancedToolTip)
+        return true;
+
     LLViewerObject* object = nodep->getObject();
     LLViewerObject *parent = (LLViewerObject *)object->getParent();
     if (object->flagHandleTouch()
@@ -1414,6 +1421,8 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
                 tooltip_msg.append( nodep->mName );
             }
 
+            tooltip_msg.append("\n== Craftstorm ==");
+
             // <FS:Ansariel> Advanced object tooltips
             if (advancedToolTip)
             {
@@ -1521,6 +1530,55 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
                     {
                         tooltip_msg.append(LLTrans::getString("TooltipPrimEquivalentLoading"));
                     }
+                }
+
+                // List task inventory when it is available locally. The
+                // simulator sends item names and types, but not asset sizes;
+                // only report a size when the asset is already in the cache.
+                LLInventoryObject::object_list_t inventory;
+                hover_object->getInventoryContents(inventory);
+                if (!inventory.empty())
+                {
+                    const S32 max_inventory_items = 10;
+                    S32 displayed_items = 0;
+
+                    tooltip_msg.append("\nInventory:");
+                    for (LLInventoryObject::object_list_t::const_iterator it = inventory.begin();
+                         it != inventory.end() && displayed_items < max_inventory_items;
+                         ++it)
+                    {
+                        LLInventoryItem* item = dynamic_cast<LLInventoryItem*>(it->get());
+                        if (!item)
+                        {
+                            continue;
+                        }
+
+                        const LLAssetType::EType type = item->getActualType();
+                        const S32 size_bytes = LLFileSystem::getFileSize(item->getAssetUUID(), type);
+                        const std::string size = size_bytes > 0
+                            ? llformat("%.1f KB", size_bytes / 1024.f)
+                            : "not cached";
+                        tooltip_msg.append(llformat("\n  %s — %s, %s",
+                                                    item->getName().c_str(),
+                                                    LLAssetType::lookupHumanReadable(type),
+                                                    size.c_str()));
+                        ++displayed_items;
+                    }
+
+                    if (static_cast<S32>(inventory.size()) > displayed_items)
+                    {
+                        tooltip_msg.append(llformat("\n  … and %d more",
+                                                    static_cast<S32>(inventory.size()) - displayed_items));
+                    }
+                }
+                else if (hover_object->flagInventoryEmpty())
+                {
+                    tooltip_msg.append("\nInventory: empty");
+                }
+                else
+                {
+                    hover_object->requestInventory();
+                    tooltip_msg.append("\nInventory: loading…");
                 }
 
                 // Get position

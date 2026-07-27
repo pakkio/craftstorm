@@ -1422,6 +1422,18 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
             }
 
             tooltip_msg.append("\n== Craftstorm ==");
+            tooltip_msg.append("\nObject UUID: " + hover_object->getID().asString());
+
+            // Hold Ctrl to also show the UUID of the texture on the hovered face.
+            MASK hover_mask = gKeyboard ? gKeyboard->currentMask(true) : 0;
+            if (hover_mask & MASK_CONTROL)
+            {
+                const LLTextureEntry* hover_tep = hover_object->getTE(mHoverPick.mObjectFace);
+                if (hover_tep)
+                {
+                    tooltip_msg.append("\nTexture UUID: " + hover_tep->getID().asString());
+                }
+            }
 
             // <FS:Ansariel> Advanced object tooltips
             if (advancedToolTip)

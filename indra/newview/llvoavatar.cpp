@@ -9642,7 +9642,7 @@ void LLVOAvatar::updateRuthTimer(bool loading)
                          << " loaded=" << mBakedTextureDatas[i].mIsLoaded
                          << "]";
         }
-        LL_INFOS("Avatar") << avString()
+        LL_DEBUGS("Avatar") << avString()
                             << "GREYNESS rez_status=" << getRezzedStatus()
                             << " sb=" << isUsingServerBakes()
                             << " attach=" << getAttachmentCount() << "/" << mSimAttachments.size()

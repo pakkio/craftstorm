@@ -9617,6 +9617,40 @@ bool LLVOAvatar::updateIsFullyLoaded()
 
 void LLVOAvatar::updateRuthTimer(bool loading)
 {
+    // <FS> Greyness diagnostics: print a full per-baked-texture breakdown
+    // every 10s while this avatar is not fully rezzed, so we can see exactly
+    // which slot(s) never resolve without waiting for the 120s ruth timeout
+    // or enabling "Avatar" debug-tag logging. This runs before the isSelf()
+    // early-out below on purpose: self can render grey while still reporting
+    // a "textured" rez status, and that case is exactly what we need to see.
+    if (getRezzedStatus() < 4 && mCloudDiagTimer.getElapsedTimeF32() > 10.f)
+    {
+        mCloudDiagTimer.reset();
+        std::ostringstream baked_status;
+        for (S32 i = 0; i < getNumBakes(); ++i)
+        {
+            const ETextureIndex te = mBakedTextureDatas[i].mTextureIndex;
+            LLViewerTexture* tex = getImage(te, 0);
+            const LLAvatarAppearanceDictionary::TextureEntry* tex_dict =
+                LLAvatarAppearance::getDictionary()->getTexture(te);
+            baked_status << " [" << (tex_dict ? tex_dict->mName : "?")
+                         << " id=" << (tex ? tex->getID().asString().substr(0, 8) : "none")
+                         << " defined=" << isTextureDefined(te)
+                         << " hasGL=" << (tex && tex->hasGLTexture())
+                         << " missing=" << (tex && tex->isMissingAsset())
+                         << " discard=" << (tex ? tex->getDiscardLevel() : -2)
+                         << " loaded=" << mBakedTextureDatas[i].mIsLoaded
+                         << "]";
+        }
+        LL_INFOS("Avatar") << avString()
+                            << "GREYNESS rez_status=" << getRezzedStatus()
+                            << " sb=" << isUsingServerBakes()
+                            << " attach=" << getAttachmentCount() << "/" << mSimAttachments.size()
+                            << " cloud_secs=" << (S32)mRuthTimer.getElapsedTimeF32()
+                            << baked_status.str() << LL_ENDL;
+    }
+    // </FS>
+
     if (isSelf() || !loading)
     {
         return;

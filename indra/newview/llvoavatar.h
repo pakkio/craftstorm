@@ -454,6 +454,7 @@ private:
     LLColor4        mMutedAVColor;
     LLFrameTimer    mFullyLoadedTimer;
     LLFrameTimer    mRuthTimer;
+    LLFrameTimer    mCloudDiagTimer; // <FS> Greyness diagnostics throttle
 
     // variables to hold "slowness" status
     bool            mTooSlow{false};

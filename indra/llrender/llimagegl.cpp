@@ -594,25 +594,17 @@ void LLImageGL::cleanup()
 
 //----------------------------------------------------------------------------
 
-//this function is used to check the size of a texture image.
-//so dim should be a positive number
-static bool check_power_of_two(S32 dim)
-{
-    if(dim < 0)
-    {
-        return false ;
-    }
-    if(!dim)//0 is a power-of-two number
-    {
-        return true ;
-    }
-    return !(dim & (dim - 1)) ;
-}
-
 //static
 bool LLImageGL::checkSize(S32 width, S32 height)
 {
-    return check_power_of_two(width) && check_power_of_two(height);
+    // <FS> Greyness fix: OpenGL has supported non-power-of-two textures
+    // without restriction since GL 2.0, and this viewer always creates a
+    // GL 3.x+ core context, so the old POT-only restriction just caused
+    // legitimately-sized textures (common on OpenSim, which doesn't
+    // enforce POT uploads like SL does) to be silently rejected and left
+    // rendering as the default grey texture. Only reject truly invalid
+    // (non-positive) dimensions.
+    return width > 0 && height > 0;
 }
 
 bool LLImageGL::setSize(S32 width, S32 height, S32 ncomponents, S32 discard_level)

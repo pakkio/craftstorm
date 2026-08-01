@@ -1387,6 +1387,22 @@ bool LLTextureFetchWorker::doWork(S32 param)
             }
         }
 
+        // <FS> Fix texture pipeline deadlock when HTTP texture fetch is disabled.
+        // With ImagePipelineUseHTTP=FALSE on OpenSim, use_http_textures() is false,
+        // so the URL-acquisition block below is skipped entirely and mUrl stays
+        // empty. mCanUseHTTP however remains true, and the simulator (UDP) fallback
+        // further down is gated on !mCanUseHTTP -- so neither branch is taken and
+        // the worker parks in LOAD_FROM_NETWORK forever. Every object texture then
+        // sits unfetched and renders flat grey. Clear mCanUseHTTP here so the UDP
+        // path can take over, but only when it is actually available (mCanUseNET),
+        // so we never turn a stall into an abort.
+        if (!use_http_textures() && mCanUseHTTP && mCanUseNET && mUrl.empty())
+        {
+            LL_INFOS_ONCE(LOG_TXT) << "HTTP texture fetch disabled; falling back to simulator (UDP) texture fetch." << LL_ENDL;
+            mCanUseHTTP = false;
+        }
+        // </FS>
+
         // <FS:Ansariel> Force HTTP features on SL
         //static LLCachedControl<bool> use_http(gSavedSettings, "ImagePipelineUseHTTP", true);
 

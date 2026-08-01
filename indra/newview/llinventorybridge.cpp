@@ -2010,9 +2010,21 @@ void LLItemBridge::performAction(LLInventoryModel* model, std::string action)
         // Single item only
         LLViewerInventoryItem* item = static_cast<LLViewerInventoryItem*>(getItem());
         if(!item) return;
-        LLUUID asset_id = item->getProtectedAssetUUID();
+
+        // <FS> Craftstorm: for scripts, copy the inventory item UUID rather than
+        // the asset UUID. Saving a script mints a brand new asset, so an
+        // #include written with an asset UUID breaks on the next edit of the
+        // included script. The item UUID is stable across saves, and
+        // FSLSLPreprocessor::findInventoryByName() resolves it directly via
+        // gInventory.getItem(). Other asset types keep the asset UUID, which is
+        // what you want for textures, sounds and the like.
+        LLUUID copy_id = (item->getType() == LLAssetType::AT_LSL_TEXT)
+            ? item->getUUID()
+            : item->getProtectedAssetUUID();
+        // </FS>
+
         std::string buffer;
-        asset_id.toString(buffer);
+        copy_id.toString(buffer);
 
         gViewerWindow->getWindow()->copyTextToClipboard(utf8str_to_wstring(buffer));
         return;

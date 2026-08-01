@@ -310,6 +310,7 @@ If you feel this is an error, please contact support@secondlife.com</string>
 	<string name="TooltipPrimEquivalentLoading">, loading Land Impact...</string>
 	<string name="TooltipDistance">Distance: [DISTANCE] m</string>
 	<string name="TooltipPosition">Position: [POSITION]</string>
+	<string name="TooltipCreationDate">Created: [mth,datetime,slt] [day,datetime,slt] [year,datetime,slt] [hour,datetime,slt]:[min,datetime,slt] SLT</string>
 
     <string name="TooltipOutboxDragToWorld">You can't rez items from the Marketplace Listings folder</string>
     <string name="TooltipOutboxWorn">You can't put items you are wearing in the Marketplace Listings folder</string>

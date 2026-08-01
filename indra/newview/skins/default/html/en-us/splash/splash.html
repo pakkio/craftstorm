@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Craftstorm</title>
+<!--
+  Palette taken from the Craft-World site (craft-world.org):
+    #3498db primary blue   #5dade2 hover blue
+    #2c3e50 midnight navy  #34495e slate
+    #ecf0f1 light          #bdc3c7 silver
+-->
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #2c3e50;
+    font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    color: #ecf0f1;
+  }
+  /* slow drifting glow, navy -> slate with Craft blue highlights */
+  .bg {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(62% 55% at 20% 20%, rgba(52, 152, 219, 0.38), transparent 62%),
+      radial-gradient(52% 48% at 82% 32%, rgba(93, 173, 226, 0.24), transparent 62%),
+      radial-gradient(78% 62% at 50% 92%, rgba(52, 73, 94, 0.85), transparent 68%);
+    animation: drift 20s ease-in-out infinite alternate;
+  }
+  @keyframes drift {
+    from { transform: scale(1) translateY(0); }
+    to   { transform: scale(1.1) translateY(-12px); }
+  }
+  .wrap {
+    position: relative;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 0 24px;
+    box-sizing: border-box;
+  }
+  .wordmark {
+    font-size: clamp(48px, 11vw, 132px);
+    font-weight: 900;
+    letter-spacing: 0.07em;
+    line-height: 1.02;
+    margin: 0;
+    background: linear-gradient(90deg, #3498db, #5dade2, #ecf0f1);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    color: transparent;
+    text-shadow: 0 0 46px rgba(52, 152, 219, 0.35);
+  }
+  .rule {
+    width: min(560px, 72vw);
+    height: 3px;
+    margin: 18px auto 16px;
+    border-radius: 3px;
+    background: linear-gradient(90deg, transparent, #3498db, #5dade2, #3498db, transparent);
+  }
+  .tagline {
+    font-size: clamp(14px, 2.1vw, 22px);
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #5dade2;
+    margin: 0 0 22px;
+  }
+  .badge {
+    display: inline-block;
+    font-size: clamp(11px, 1.5vw, 15px);
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    padding: 7px 20px;
+    border-radius: 999px;
+    background: rgba(52, 152, 219, 0.14);
+    border: 1px solid #3498db;
+    color: #ecf0f1;
+  }
+  .badge .arrow { color: #5dade2; }
+  .foot {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 18px;
+    font-size: 12px;
+    letter-spacing: 0.05em;
+    color: #bdc3c7;
+    opacity: 0.75;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bg { animation: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="bg"></div>
+  <div class="wrap">
+    <h1 class="wordmark">CRAFTSTORM</h1>
+    <div class="rule"></div>
+    <p class="tagline">Craft&#8209;World&nbsp;Viewer</p>
+    <span class="badge">Firestorm&nbsp;<span class="arrow">&#10230;</span>&nbsp;Craftstorm</span>
+  </div>
+  <div class="foot">Craftstorm &#183; a Firestorm fork for OpenSim</div>
+</body>
+</html>

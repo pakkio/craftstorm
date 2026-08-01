@@ -30,6 +30,7 @@
 
 #include "indra_constants.h"
 #include "llclickaction.h"
+#include "llfilesystem.h"
 #include "llparcel.h"
 
 #include "llagent.h"
@@ -1061,6 +1062,12 @@ static bool needs_tooltip(LLSelectNode* nodep)
     if (!nodep || !nodep->mValid)
         return false;
 
+    // Advanced tooltips include object metadata and inventory, so do not
+    // restrict them to objects with an interaction action.
+    static LLCachedControl<bool> advancedToolTip(gSavedSettings, "FSAdvancedTooltips");
+    if (advancedToolTip)
+        return true;
+
     LLViewerObject* object = nodep->getObject();
     LLViewerObject *parent = (LLViewerObject *)object->getParent();
     if (object->flagHandleTouch()
@@ -1274,7 +1281,12 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
         return true;
     }
 
-    if ( hover_object->isAttachment() )
+    // <FS> Craftstorm: with advanced tooltips on, keep attachments worn by
+    // avatars and NPCs on the normal object tooltip path, so they report the
+    // same object info (name, owner, metadata, texture UUID, task inventory)
+    // as any other prim. Stock behaviour redirects to the wearer, which
+    // replaces all of that with the wearer's avatar tooltip.
+    if ( hover_object->isAttachment() && !advancedToolTip )
     {
         // get root of attachment then parent, which is avatar
         LLViewerObject* root_edit = hover_object->getRootEdit();
@@ -1414,9 +1426,20 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
                 tooltip_msg.append( nodep->mName );
             }
 
+            // <FS> Craftstorm: frame the advanced info block with a double rule
+            // so it reads as a distinct section under the object name.
+            static const std::string CS_RULE =
+                "\n\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90"
+                "\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90"
+                "\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90"
+                "\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90";
+
             // <FS:Ansariel> Advanced object tooltips
             if (advancedToolTip)
             {
+                tooltip_msg.append(CS_RULE);
+                tooltip_msg.append("\n Craftstorm");
+                tooltip_msg.append(CS_RULE);
                 // Set description
                 if (!nodep->mDescription.empty() && nodep->mDescription != DEFAULT_DESC)
                 {
@@ -1523,6 +1546,55 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
                     }
                 }
 
+                // List task inventory when it is available locally. The
+                // simulator sends item names and types, but not asset sizes;
+                // only report a size when the asset is already in the cache.
+                LLInventoryObject::object_list_t inventory;
+                hover_object->getInventoryContents(inventory);
+                if (!inventory.empty())
+                {
+                    const S32 max_inventory_items = 10;
+                    S32 displayed_items = 0;
+
+                    tooltip_msg.append("\nInventory:");
+                    for (LLInventoryObject::object_list_t::const_iterator it = inventory.begin();
+                         it != inventory.end() && displayed_items < max_inventory_items;
+                         ++it)
+                    {
+                        LLInventoryItem* item = dynamic_cast<LLInventoryItem*>(it->get());
+                        if (!item)
+                        {
+                            continue;
+                        }
+
+                        const LLAssetType::EType type = item->getActualType();
+                        const S32 size_bytes = LLFileSystem::getFileSize(item->getAssetUUID(), type);
+                        const std::string size = size_bytes > 0
+                            ? llformat("%.1f KB", size_bytes / 1024.f)
+                            : "not cached";
+                        tooltip_msg.append(llformat("\n  %s — %s, %s",
+                                                    item->getName().c_str(),
+                                                    LLAssetType::lookupHumanReadable(type),
+                                                    size.c_str()));
+                        ++displayed_items;
+                    }
+
+                    if (static_cast<S32>(inventory.size()) > displayed_items)
+                    {
+                        tooltip_msg.append(llformat("\n  … and %d more",
+                                                    static_cast<S32>(inventory.size()) - displayed_items));
+                    }
+                }
+                else if (hover_object->flagInventoryEmpty())
+                {
+                    tooltip_msg.append("\nInventory: empty");
+                }
+                else
+                {
+                    hover_object->requestInventory();
+                    tooltip_msg.append("\nInventory: loading…");
+                }
+
                 // Get position
                 LLViewerRegion* region = gAgent.getRegion();
                 if (region)
@@ -1542,6 +1614,21 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
                     args["DISTANCE"] = llformat("%.02f", distance);
                     tooltip_msg.append("\n" + LLTrans::getString("TooltipDistance", args));
                 }
+
+                // <FS> Craftstorm: object creation date. The simulator only
+                // supplies this with ObjectProperties, so it stays absent until
+                // those arrive; mCreationDate is microseconds since epoch.
+                if (nodep->mCreationDate != 0)
+                {
+                    std::string created = LLTrans::getString("TooltipCreationDate");
+                    LLSD date_args;
+                    date_args["datetime"] = (S32)(nodep->mCreationDate / 1000000);
+                    LLStringUtil::format(created, date_args);
+                    tooltip_msg.append("\n" + created);
+                }
+                // </FS>
+
+                tooltip_msg.append(CS_RULE); // <FS/> Craftstorm: close the framed block
             }
             // </FS:Ansariel> Advanced object tooltips
 

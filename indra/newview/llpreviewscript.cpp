@@ -137,7 +137,7 @@ static void prefetch_inventory_item(const LLUUID& item_id)
     }
 }
 
-// Opens an included ZEngine script when the UUID in #include <UUID> is clicked.
+// Opens an included ZEngine script when #include <UUID> is clicked.
 class FSIncludeScriptHandler : public LLCommandHandler
 {
 public:
@@ -2692,14 +2692,25 @@ void LLPreviewLSL::draw()
     if (item)
     {
         uuid_str = "Item UUID: " + item->getUUID().asString() + "   Asset UUID: " + item->getAssetUUID().asString();
-        
+
         mScriptEd->setItemRemoved(false);
-        bool is_modifiable = gAgent.allowOperation(PERM_MODIFY, item->getPermissions(), GP_OBJECT_MANIPULATE);
-        mScriptEd->setEnableEditing(is_modifiable);
+        // <FS> Craftstorm: keep editing enabled even when the local permission
+        // check says no-modify. Scripts reached through an #include link are
+        // frequently opened before permissions have been fetched, which left
+        // Save greyed out with no way to recover. The simulator still enforces
+        // permissions on save, so this only removes a client-side block.
+        mScriptEd->setEnableEditing(true);
+        // </FS>
     }
     else
     {
-        uuid_str = "Asset UUID: " + mItemUUID.asString();
+        // <FS> Craftstorm: mItemUUID is the inventory *item* id, not the asset
+        // id -- it was previously mislabelled here, which is misleading when
+        // deciding what to paste into an #include directive (the item id is the
+        // stable one; asset ids change on every save).
+        uuid_str = "Item UUID: " + mItemUUID.asString() + "   (inventory item not resolved)";
+        mScriptEd->setEnableEditing(true);
+        // </FS>
     }
     getChild<LLUICtrl>("uuid_txt")->setValue(uuid_str);
 

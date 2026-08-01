@@ -2148,7 +2148,16 @@ void LLVOAvatarSelf::invalidateComposite( LLTexLayerSet* layerset, bool upload_r
     layer_set->invalidateMorphMasks();
 
     // <FS:Ansariel> [Legacy Bake]
-    if( upload_result  && (getRegion() && !getRegion()->getCentralBakeVersion()))
+    // <FS> Craftstorm: also upload when this avatar is in legacy bake mode, even
+    // if the region advertises central (server-side) baking. Some OpenSim grids
+    // claim central bake support while still delivering appearance data that
+    // resolves to legacy baking (appearance version 0). In that state the client
+    // skipped the upload because the region said it would bake, and the server
+    // never baked because the avatar was version 0 -- so nothing baked at all and
+    // the avatar stayed a permanent cloud. Whoever owns the bake must actually do
+    // it: if we are not using server bakes, we upload.
+    if( upload_result  && getRegion()
+        && (!getRegion()->getCentralBakeVersion() || !isUsingServerBakes()))
     {
         llassert(isSelf());
 

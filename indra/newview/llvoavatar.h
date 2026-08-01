@@ -455,6 +455,8 @@ private:
     LLFrameTimer    mFullyLoadedTimer;
     LLFrameTimer    mRuthTimer;
     LLFrameTimer    mCloudDiagTimer; // <FS> Greyness diagnostics throttle
+    S32             mAutoRebakeAttempts{0};      // <FS> stuck-cloud rebake retries
+    LLFrameTimer    mAutoRebakeTimer;            // <FS> spacing between those retries
 
     // variables to hold "slowness" status
     bool            mTooSlow{false};

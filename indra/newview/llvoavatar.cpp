@@ -9615,6 +9615,11 @@ bool LLVOAvatar::updateIsFullyLoaded()
     return processFullyLoadedChange(loading);
 }
 
+// <FS/> Craftstorm: how long a self avatar may sit un-baked before we force a
+// rebake, and how many times we retry before giving up.
+static const F32 AUTO_REBAKE_DELAY_SECONDS = 30.f;
+static const S32 AUTO_REBAKE_MAX_ATTEMPTS  = 3;
+
 void LLVOAvatar::updateRuthTimer(bool loading)
 {
     // <FS> Greyness diagnostics: print a full per-baked-texture breakdown
@@ -9648,6 +9653,67 @@ void LLVOAvatar::updateRuthTimer(bool loading)
                             << " attach=" << getAttachmentCount() << "/" << mSimAttachments.size()
                             << " cloud_secs=" << (S32)mRuthTimer.getElapsedTimeF32()
                             << baked_status.str() << LL_ENDL;
+    }
+    // </FS>
+
+    // <FS> Craftstorm: one-shot automatic rebake for a stuck self avatar.
+    // On some OpenSim grids the login-time bake never runs: the wearables are
+    // applied but every baked slot is left at IMG_DEFAULT_AVATAR, so the avatar
+    // stays a cloud forever with no bake ever attempted. The existing automatic
+    // rebakes do not cover this (llvoavatarself.cpp only forces one when BOM
+    // support changes between grids, or on region crossing), leaving
+    // Advanced > Force Appearance Update as the only way out. If we are still
+    // un-baked well past the point where baking should have happened, trigger
+    // it ourselves -- once, so a grid that simply cannot bake is not hammered.
+    if (isSelf() && loading
+        && mAutoRebakeAttempts < AUTO_REBAKE_MAX_ATTEMPTS
+        && mRuthTimer.getElapsedTimeF32() > AUTO_REBAKE_DELAY_SECONDS
+        && (mAutoRebakeAttempts == 0
+            || mAutoRebakeTimer.getElapsedTimeF32() > AUTO_REBAKE_DELAY_SECONDS)
+        && isAgentAvatarValid())
+    {
+        bool any_baked_defined = false;
+        for (S32 i = 0; i < getNumBakes() && !any_baked_defined; ++i)
+        {
+            if (isTextureDefined(mBakedTextureDatas[i].mTextureIndex))
+            {
+                any_baked_defined = true;
+            }
+        }
+
+        if (!any_baked_defined)
+        {
+            ++mAutoRebakeAttempts;
+            mAutoRebakeTimer.reset();
+
+            // <FS> Craftstorm: report why a bake cannot complete. doUpload()
+            // needs the region's UploadBakedTexture capability, and the layer
+            // set will not upload until its local texture data is final.
+            const std::string upload_cap = gAgent.getRegionCapability("UploadBakedTexture");
+            std::ostringstream layer_state;
+            for (S32 li = 0; li < getNumBakes(); ++li)
+            {
+                LLViewerTexLayerSet* ls = getTexLayerSet(li);
+                layer_state << " [" << li
+                            << (ls ? "" : " NO-LAYERSET")
+                            << (ls ? (ls->isLocalTextureDataFinal() ? " final" : " NOT-final") : "")
+                            << (ls ? (ls->isVisible() ? " vis" : " NOT-vis") : "")
+                            << "]";
+            }
+
+            LL_INFOS("Avatar") << avString() << "still un-baked after "
+                               << (S32)mRuthTimer.getElapsedTimeF32()
+                               << "s with no baked textures defined; forcing a rebake"
+                               << " (attempt " << mAutoRebakeAttempts
+                               << " of " << AUTO_REBAKE_MAX_ATTEMPTS << ")."
+                               << " UploadBakedTexture cap="
+                               << (upload_cap.empty() ? "MISSING" : upload_cap)
+                               << " layersets:" << layer_state.str()
+                               << LL_ENDL;
+            // </FS>
+
+            gAgentAvatarp->forceBakeAllTextures(true);
+        }
     }
     // </FS>
 
@@ -10762,6 +10828,27 @@ void LLVOAvatar::parseAppearanceMessage(LLMessageSystem* mesgsys, LLAppearanceMe
         mesgsys->getU8Fast(_PREHASH_AppearanceData, _PREHASH_AppearanceVersion, av_u8, 0);
         contents.mAppearanceVersion = av_u8;
         //LL_DEBUGS("Avatar") << "appversion set by AppearanceData field: " << contents.mAppearanceVersion << LL_ENDL;
+
+        // <FS> Craftstorm: tolerate simulators that send a bogus AppearanceVersion.
+        // This field is a protocol version: 0 = legacy baking, 1 = server-side
+        // baking. Some OpenSim simulators instead write the COF version here,
+        // even though CofVersion has its own field just below. That made
+        // resolve_appearance_version() see a field/param mismatch and discard the
+        // entire appearance message, so no bakes ever arrived and the avatar
+        // stayed a permanent cloud -- and because each re-bake bumps the COF
+        // version, every retry was discarded too. Treat an out-of-range value as
+        // "not sent" so we fall back to the visual param (or the legacy default)
+        // rather than throwing the message away.
+        if (contents.mAppearanceVersion > 1)
+        {
+            LL_WARNS_ONCE("Avatar") << "Simulator sent out-of-range AppearanceVersion "
+                                    << contents.mAppearanceVersion
+                                    << " (expected 0 or 1); ignoring the field and using"
+                                       " the appearance version visual param instead." << LL_ENDL;
+            contents.mAppearanceVersion = -1;
+        }
+        // </FS>
+
         mesgsys->getS32Fast(_PREHASH_AppearanceData, _PREHASH_CofVersion, contents.mCOFVersion, 0);
         // For future use:
         //mesgsys->getU32Fast(_PREHASH_AppearanceData, _PREHASH_Flags, appearance_flags, 0);

@@ -44,9 +44,9 @@
                  width="670" />
                 <layout_panel
                  auto_resize="false"
-                 height="255"
+                 height="330"
                  layout="topleft"
-                 min_height="255"
+                 min_height="330"
                  name="panel4"
                  width="670">
                     <icon
@@ -56,11 +56,11 @@
                      layout="topleft"
                      left="0"
                      top="0"
-                     height="255"
+                     height="330"
                      width="670" />
                     <layout_stack
                      follows="left|right|top|bottom"
-                     height="255"
+                     height="330"
                      layout="topleft"
                      left="0"
                      orientation="vertical"
@@ -70,11 +70,54 @@
                      width="670">
                       <layout_panel
                        auto_resize="false"
-                       height="30"
+                       height="105"
                        layout="topleft"
-                       min_height="30"
+                       min_height="105"
                        name="panel_top_spacer"
                        width="670">
+                        <!-- Craftstorm fork branding -->
+                        <text
+                         follows="left|right|top"
+                         layout="topleft"
+                         font="SansSerifHuge"
+                         font_shadow="hard"
+                         halign="left"
+                         height="46"
+                         left="45"
+                         top="18"
+                         right="-45"
+                         name="craftstorm_wordmark"
+                         text_color="EmphasisColor">
+                          CRAFTSTORM
+                        </text>
+                        <text
+                         follows="left|right|top"
+                         layout="topleft"
+                         font="SansSerifLarge"
+                         font_shadow="none"
+                         halign="left"
+                         height="20"
+                         left="47"
+                         top_pad="2"
+                         right="-45"
+                         name="craftstorm_tagline"
+                         text_color="AccentColor">
+                          Craft-World Viewer
+                        </text>
+                        <text
+                         follows="left|right|top"
+                         layout="topleft"
+                         font="SansSerif"
+                         font_shadow="none"
+                         halign="left"
+                         height="16"
+                         left="47"
+                         top_pad="1"
+                         right="-45"
+                         name="craftstorm_fork_note"
+                         text_color="LoginProgressBoxTextColor">
+                          a Firestorm fork
+                        </text>
                       </layout_panel>
                       <layout_panel
                        auto_resize="false"

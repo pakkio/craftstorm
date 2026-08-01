@@ -2,6 +2,22 @@
   <array>
     <map>
       <key>name</key>
+      <string>Craftstorm</string>
+      <key>folder</key>
+      <string>craftstorm</string>
+      <key>themes</key>
+      <array>
+        <map>
+          <key>name</key>
+          <string>Storm</string>
+          <key>folder</key>
+          <string/>
+        </map>
+      </array>
+    </map>
+
+    <map>
+      <key>name</key>
       <string>AnsaStorm</string>
       <key>folder</key>
       <string>ansastorm</string>

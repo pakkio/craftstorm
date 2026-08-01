@@ -226,7 +226,7 @@ void LLScriptEditor::updateSegments()
         segment_vec_t segment_list;
         mKeywords.findSegments(&segment_list, getWText(), *this, style);
 
-        // Firestorm extension: make the UUID in a ZEngine include clickable.
+        // Firestorm extension: make the complete ZEngine include clickable.
         // The URL carries the current task object; the command handler resolves
         // the UUID to the actual sibling task-inventory script item.
         if (true)
@@ -273,13 +273,14 @@ void LLScriptEditor::updateSegments()
                     LLTextSegmentPtr source = *segment_it;
                     if (source.isNull() || source->getStyle().isNull())
                         continue;
-                    if (source->getEnd() <= uuid_start || source->getStart() >= uuid_end)
+                    const S32 include_end = uuid_end + 1;
+                    if (source->getEnd() <= pos || source->getStart() >= include_end)
                         continue;
 
                     const S32 start = source->getStart();
                     const S32 end_pos = source->getEnd();
-                    const S32 link_start = llmax(start, uuid_start);
-                    const S32 link_end = llmin(end_pos, uuid_end);
+                    const S32 link_start = llmax(start, pos);
+                    const S32 link_end = llmin(end_pos, include_end);
                     if (link_start >= link_end)
                         continue;
 
@@ -303,7 +304,7 @@ void LLScriptEditor::updateSegments()
                         }
                     }
 
-                    // Split this syntax segment around the UUID and replace it
+                    // Split this syntax segment around the complete include and replace it
                     // with a normal hyperlink segment.
                     std::vector<LLTextSegmentPtr> replacement;
                     if (start < link_start)

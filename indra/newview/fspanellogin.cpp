@@ -29,6 +29,8 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "fspanellogin.h"
+#include "lldir.h"      // <FS/> Craftstorm local splash page lookup
+#include "llfile.h"     // <FS/> Craftstorm local splash page lookup
 #include "lllayoutstack.h"
 
 #include "indra_constants.h"        // for key and mask constants
@@ -877,6 +879,34 @@ void FSPanelLogin::setAlwaysRefresh(bool refresh)
 void FSPanelLogin::loadLoginPage()
 {
     if (!sInstance) return;
+
+    // <FS> Craftstorm: show the bundled local splash page instead of the grid's
+    // login page. Kept behind a setting so it can be turned off to get the
+    // grid's own login content (news, blogs, destinations) back.
+    if (gSavedSettings.getBOOL("CraftstormLocalSplash"))
+    {
+        const std::string delim = gDirUtilp->getDirDelimiter();
+        std::string splash_file = gDirUtilp->getDefaultSkinDir()
+            + delim + "html" + delim + "en-us" + delim + "splash" + delim + "splash.html";
+
+        if (LLFile::isfile(splash_file))
+        {
+            std::string splash_url = "file:///" + splash_file;
+            LLStringUtil::replaceChar(splash_url, '\\', '/');
+            LLStringUtil::replaceString(splash_url, " ", "%20");
+            LLMediaCtrl* splash_browser = sInstance->getChild<LLMediaCtrl>("login_html");
+            if (splash_browser->getCurrentNavUrl() != splash_url)
+            {
+                LL_INFOS("AppInit") << "Loading Craftstorm local splash: " << splash_url << LL_ENDL;
+                splash_browser->navigateTo(splash_url, HTTP_CONTENT_TEXT_HTML);
+            }
+            return;
+        }
+
+        LL_WARNS("AppInit") << "Craftstorm splash page not found at " << splash_file
+                            << ", falling back to grid login page." << LL_ENDL;
+    }
+    // </FS>
 
     LLURI login_page = LLURI(LLGridManager::getInstance()->getLoginPage());
     LLSD params(login_page.queryMap());

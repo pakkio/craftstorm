@@ -52,7 +52,7 @@ public:
     virtual void    startOfLine();
 
     void    initKeywords();
-    // Makes #include <asset-uuid> references open the matching task script.
+    // Makes complete #include <asset-uuid> references open the matching task script.
     void    setIncludeContext(const LLUUID& object_id);
     void    loadKeywords();
     /* virtual */ void  clearSegments();

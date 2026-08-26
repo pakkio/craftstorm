@@ -1,29 +1,36 @@
 import * as THREE from './vendor/three.module.js';
 
-// --- coordinate mapping between OpenSim (X east, Y north, Z up) and
-// three.js (X right, Y up, Z toward viewer). Keep both directions of this
-// mapping consistent with each other; exact handedness doesn't matter for
-// a minimal viewer, only that reading and writing agree.
+// Bump this string on every real edit -- lets us confirm from the console
+// whether a loaded page is actually running the latest app.js or a stale
+// cached/in-memory copy from before a fix.
+console.log('[craftstorm] app.js build: real-avatar-mesh-orient-fix-2');
+window.addEventListener('error', (e) => {
+  console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
+});
+
 function simToThree(p) { return new THREE.Vector3(p[0], p[2], -p[1]); }
+function threeToSim(v) { return [v.x, -v.z, v.y]; }
 
 // --------------------------------------------------------------------
-// Scene setup
+// Scene setup — closer to viewer renderer
 // --------------------------------------------------------------------
 const wrap = document.getElementById('canvas-wrap');
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x9fc7e8);
-scene.fog = new THREE.Fog(0x9fc7e8, 40, 220);
+scene.background = new THREE.Color(0x87b9e8);
+// lighter fog so distant prims/avatars stay visible (was too dense after upgrade)
+scene.fog = new THREE.FogExp2(0x9fc7e8, 0.0035);
 
-const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 1000);
-// Placeholder height until the sim tells us our real spawn point (via
-// self_pos, moments after login) -- regions here spawn avatars around
-// 15-25m up, so starting near ground level would put the camera's face
-// pressed up against the ground plane for that first stretch.
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 2000);
 camera.position.set(0, 20, 0);
 
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
 wrap.appendChild(renderer.domElement);
 
 window.addEventListener('resize', () => {
@@ -32,162 +39,560 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x445544, 1.0));
-const sun = new THREE.DirectionalLight(0xffffff, 1.2);
-sun.position.set(100, 150, 50);
+// Lights — hemisphere + sun with shadows
+scene.add(new THREE.HemisphereLight(0xdfefff, 0x4a5a3a, 0.9));
+const sun = new THREE.DirectionalLight(0xfff8e8, 1.4);
+sun.position.set(120, 180, 80);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 0.5;
+sun.shadow.camera.far = 600;
+sun.shadow.camera.left = -300;
+sun.shadow.camera.right = 300;
+sun.shadow.camera.top = 300;
+sun.shadow.camera.bottom = -300;
+sun.shadow.bias = -0.0005;
 scene.add(sun);
+scene.add(new THREE.AmbientLight(0xffffff, 0.35));
 
-// Real terrain (heightmap + painted ground textures) is out of scope for
-// this minimal viewer -- there's no live heightmap feed implemented -- so
-// this is a flat placeholder. It's given a tiled procedural texture rather
-// than a flat fill so it doesn't read as an untextured, featureless wall
-// of green filling the view.
+// Ground / water — flat placeholder but with better materials
 function makeGroundTexture() {
   const c = document.createElement('canvas');
-  c.width = c.height = 256;
+  c.width = c.height = 512;
   const ctx = c.getContext('2d');
-  ctx.fillStyle = '#4a7c3f';
-  ctx.fillRect(0, 0, 256, 256);
-  ctx.fillStyle = '#43703a';
-  for (let i = 0; i < 400; i++) {
-    const x = Math.random() * 256, y = Math.random() * 256;
-    ctx.fillRect(x, y, 2, 2);
+  ctx.fillStyle = '#5a8d4a';
+  ctx.fillRect(0, 0, 512, 512);
+  // add noise + detail
+  for (let i = 0; i < 8000; i++) {
+    const x = Math.random() * 512, y = Math.random() * 512;
+    const v = Math.random() > 0.5 ? '#4f7f43' : '#6a9d5a';
+    ctx.fillStyle = v;
+    ctx.fillRect(x, y, 1.5, 1.5);
   }
-  ctx.strokeStyle = 'rgba(0,0,0,0.15)';
-  ctx.strokeRect(0, 0, 256, 256);
+  ctx.strokeStyle = 'rgba(0,0,0,0.08)';
+  for (let i = 0; i < 512; i += 32) {
+    ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, 512); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(512, i); ctx.stroke();
+  }
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(200, 200);
+  tex.repeat.set(250, 250);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
   return tex;
 }
 
 const ground = new THREE.Mesh(
-  new THREE.PlaneGeometry(2000, 2000),
-  new THREE.MeshLambertMaterial({ map: makeGroundTexture() })
+  new THREE.PlaneGeometry(512, 512),
+  new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.DoubleSide })
 );
 ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
 scene.add(ground);
 
 const water = new THREE.Mesh(
-  new THREE.PlaneGeometry(2000, 2000),
-  new THREE.MeshStandardMaterial({ color: 0x2f6fa3, transparent: true, opacity: 0.75, roughness: 0.3 })
+  new THREE.PlaneGeometry(6000, 6000),
+  // depthWrite:false so this large, roughly-terrain-height plane blends on
+  // top of the real terrain mesh instead of z-fighting it wherever the two
+  // are close in height (visible as flickering transparent stripes)
+  new THREE.MeshStandardMaterial({ color: 0x2a7bb3, transparent: true, depthWrite: false, opacity: 0.78, roughness: 0.22, metalness: 0.08, side: THREE.DoubleSide })
 );
 water.rotation.x = -Math.PI / 2;
 scene.add(water);
 
-// There's no live heightmap feed, so "the ground" is a flat placeholder at
-// a single height. That height matters a lot for how the scene reads: get
-// it wrong and the ground renders far below (or above) everything else,
-// which looks like objects floating in an empty sky. Best source is the
-// sim's real water height (from RegionHandshake); until that arrives, fall
-// back to just under our own spawn point.
-let worldFloorY = 20;
+// add distant sky dome rim to make sea horizon visible
+const skyRim = new THREE.Mesh(new THREE.CylinderGeometry(3000, 3000, 400, 32, 1, true),
+  new THREE.MeshBasicMaterial({ color: 0x87b9e8, side: THREE.DoubleSide, transparent: true, opacity: 0.35 }));
+skyRim.position.y = -50; scene.add(skyRim);
+
+let worldFloorY = 18; // fallback terrain guess, used only until real terrain patches arrive
+let waterHeight = 18; // sea level — comes from the region handshake, independent of terrain
 let haveRealWaterHeight = false;
 function repositionGroundWater() {
-  water.position.y = worldFloorY;
-  ground.position.y = worldFloorY - 0.3;
+  // flat placeholder island, ~0.8m above sea; used only before real terrain data arrives
+  water.position.y = waterHeight;
+  if (ground.parent) ground.position.y = worldFloorY + 0.8;
+  skyRim.position.y = waterHeight - 60;
+  if (window.debugCube) window.debugCube.position.y = worldFloorY + 2.5;
 }
 repositionGroundWater();
 
-// Our own avatar is driven client-side every frame from playerPos/yawEuler
-// (immediate response to input) rather than from the server's delayed
-// ObjectUpdate echo of it, so it's a separate mesh from the objectMeshes
-// map used for other avatars/prims.
+// --------------------------------------------------------------------
+// Real terrain — decoded from LayerData patches forwarded by the bridge
+// (see bridge.py's DCT patch decoder). Each patch covers a size×size
+// meter square of the region; patches stream in over time, each building
+// its own small mesh so terrain of any region size renders progressively
+// without needing to know the full region extent up front. Once the
+// first real patch arrives, the flat placeholder `ground` is removed.
+// --------------------------------------------------------------------
+let terrainPatchSize = 16;
+const terrainPatches = new Map();   // "pi,pj" -> {pi,pj,size,heights}
+const terrainMeshes = new Map();    // "pi,pj" -> THREE.Mesh
+const terrainGroup = new THREE.Group();
+scene.add(terrainGroup);
+const terrainMaterial = new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.DoubleSide });
+
+function buildTerrainPatchGeometry(pi, pj, size, heights) {
+  // (size-1) quads stretched to span exactly `size` meters so neighboring
+  // patches meet edge-to-edge with no seam gap.
+  const step = size / (size - 1);
+  const positions = new Float32Array(size * size * 3);
+  for (let iy = 0; iy < size; iy++) {
+    for (let ix = 0; ix < size; ix++) {
+      const n = iy * size + ix;
+      const simX = pi * size + ix * step;
+      const simY = pj * size + iy * step;
+      positions[n * 3 + 0] = simX;
+      positions[n * 3 + 1] = heights[n];
+      positions[n * 3 + 2] = -simY;
+    }
+  }
+  const indices = [];
+  for (let iy = 0; iy < size - 1; iy++) {
+    for (let ix = 0; ix < size - 1; ix++) {
+      const a = iy * size + ix;
+      const b = iy * size + ix + 1;
+      const c = (iy + 1) * size + ix;
+      const d = (iy + 1) * size + ix + 1;
+      indices.push(a, b, c, b, d, c);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function applyTerrainPatch(msg) {
+  const key = `${msg.pi},${msg.pj}`;
+  terrainPatchSize = msg.size;
+  terrainPatches.set(key, { pi: msg.pi, pj: msg.pj, size: msg.size, heights: msg.heights });
+
+  if (ground.parent) {
+    // first real terrain data — the flat placeholder has done its job
+    scene.remove(ground);
+  }
+
+  let mesh = terrainMeshes.get(key);
+  const geo = buildTerrainPatchGeometry(msg.pi, msg.pj, msg.size, msg.heights);
+  if (mesh) {
+    mesh.geometry.dispose();
+    mesh.geometry = geo;
+  } else {
+    mesh = new THREE.Mesh(geo, terrainMaterial);
+    mesh.receiveShadow = true;
+    terrainMeshes.set(key, mesh);
+    terrainGroup.add(mesh);
+  }
+}
+
+function sampleHeightsBilinear(heights, size, fx, fy) {
+  const x0 = Math.max(0, Math.min(size - 1, Math.floor(fx)));
+  const y0 = Math.max(0, Math.min(size - 1, Math.floor(fy)));
+  const x1 = Math.min(size - 1, x0 + 1);
+  const y1 = Math.min(size - 1, y0 + 1);
+  const tx = fx - x0, ty = fy - y0;
+  const h00 = heights[y0 * size + x0], h10 = heights[y0 * size + x1];
+  const h01 = heights[y1 * size + x0], h11 = heights[y1 * size + x1];
+  const h0 = h00 + (h10 - h00) * tx;
+  const h1 = h01 + (h11 - h01) * tx;
+  return h0 + (h1 - h0) * ty;
+}
+
+// simX/simY are region-local sim coordinates (see simToThree). Falls back
+// to the flat-placeholder guess wherever real terrain hasn't loaded yet.
+function terrainHeightAt(simX, simY) {
+  if (terrainPatches.size === 0) return worldFloorY;
+  const pi = Math.floor(simX / terrainPatchSize);
+  const pj = Math.floor(simY / terrainPatchSize);
+  const patch = terrainPatches.get(`${pi},${pj}`);
+  if (!patch) return worldFloorY;
+  const localX = simX - pi * terrainPatchSize;
+  const localY = simY - pj * terrainPatchSize;
+  const fx = (localX / terrainPatchSize) * (patch.size - 1);
+  const fy = (localY / terrainPatchSize) * (patch.size - 1);
+  return sampleHeightsBilinear(patch.heights, patch.size, fx, fy);
+}
+
+// debug test island & prims to verify renderer even without bridge objects
+(() => {
+  const testCube = new THREE.Mesh(new THREE.BoxGeometry(2,2,2), new THREE.MeshStandardMaterial({ color: 0xff4444 }));
+  testCube.position.set(5, worldFloorY+2, -5);
+  testCube.castShadow = true; testCube.receiveShadow = true;
+  testCube.name = 'debugCube';
+  scene.add(testCube);
+  window.debugCube = testCube;
+})();
+
 const playerPos = new THREE.Vector3(0, 20, 0);
 
 // --------------------------------------------------------------------
-// Object / avatar rendering
+// Texture handling — per-face + baked avatars
 // --------------------------------------------------------------------
-const objectMeshes = new Map(); // localId -> THREE.Object3D
-const objectState = new Map();  // localId -> {fullId, pcode, isAvatar, textureId}
-const boxMat = () => new THREE.MeshStandardMaterial({ color: 0xcccccc });
-
 const textureLoader = new THREE.TextureLoader();
-const textureCache = new Map(); // textureId -> THREE.Texture
+const textureCache = new Map();
 function loadTexture(textureId) {
+  if (!textureId || textureId === '00000000-0000-0000-0000-000000000000') return null;
   let tex = textureCache.get(textureId);
-  if (!tex) {
-    tex = textureLoader.load(`/texture/${textureId}`);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    textureCache.set(textureId, tex);
-  }
+  if (tex) return tex;
+  tex = textureLoader.load(`/texture/${textureId}`,
+    (t) => { t.colorSpace = THREE.SRGBColorSpace; t.needsUpdate = true; },
+    undefined,
+    () => { tex.image = null; }
+  );
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 4;
+  textureCache.set(textureId, tex);
   return tex;
 }
 
-function makeAvatarMesh(skinColor) {
+// --------------------------------------------------------------------
+// Skin detail texture — subtle procedural blotches + pore noise so
+// skin reads as organic rather than flat-shaded plastic. Generated
+// once and shared (tiled) across every avatar's skin materials.
+// --------------------------------------------------------------------
+let _skinDetailTex = null, _skinRoughTex = null;
+function getSkinDetailTextures() {
+  if (_skinDetailTex) return { map: _skinDetailTex, roughnessMap: _skinRoughTex };
+  const size = 256;
+
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, size, size);
+  for (let i = 0; i < 900; i++) {
+    const x = Math.random() * size, y = Math.random() * size;
+    const r = 1 + Math.random() * 2.5;
+    ctx.fillStyle = `rgba(200,190,185,${0.04 + Math.random() * 0.07})`;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  const img = ctx.getImageData(0, 0, size, size);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const n = (Math.random() - 0.5) * 12;
+    img.data[i] = Math.min(255, Math.max(0, img.data[i] + n));
+    img.data[i + 1] = Math.min(255, Math.max(0, img.data[i + 1] + n));
+    img.data[i + 2] = Math.min(255, Math.max(0, img.data[i + 2] + n));
+  }
+  ctx.putImageData(img, 0, 0);
+  const map = new THREE.CanvasTexture(c);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(3, 3);
+  map.colorSpace = THREE.SRGBColorSpace;
+
+  const c2 = document.createElement('canvas'); c2.width = c2.height = size;
+  const ctx2 = c2.getContext('2d');
+  ctx2.fillStyle = '#999999'; ctx2.fillRect(0, 0, size, size);
+  for (let i = 0; i < 500; i++) {
+    const x = Math.random() * size, y = Math.random() * size;
+    const r = 3 + Math.random() * 10;
+    const v = 130 + Math.random() * 90;
+    ctx2.fillStyle = `rgba(${v},${v},${v},0.12)`;
+    ctx2.beginPath(); ctx2.arc(x, y, r, 0, Math.PI * 2); ctx2.fill();
+  }
+  const rough = new THREE.CanvasTexture(c2);
+  rough.wrapS = rough.wrapT = THREE.RepeatWrapping;
+  rough.repeat.set(3, 3);
+
+  _skinDetailTex = map; _skinRoughTex = rough;
+  return { map, roughnessMap: rough };
+}
+
+// --------------------------------------------------------------------
+// Avatar — the REAL official SL/OpenSim body meshes, extracted offline
+// from character/avatar_{head,upper_body,lower_body}.llm (see
+// tools note below) so baked skin/clothing textures from the server
+// land on the exact UVs they were composited for, instead of a
+// procedural approximation. Geometry is fetched once and shared across
+// every avatar instance (see loadAvatarPartGeometry); only materials
+// (skin tint / baked texture) are per-instance.
+//
+// Mesh vertex coordinates from the .llm files are already in absolute
+// avatar bind-pose space (verified: the head mesh's own bounding box is
+// centered right at the skeleton's mHead joint height), so the three
+// parts just slot together with no extra per-part offset needed.
+// Axis convention matches simToThree: sim Z-up (x,y,z) -> three (x,z,-y).
+// --------------------------------------------------------------------
+const avatarPartCache = new Map(); // 'head'|'upper_body'|'lower_body' -> Promise<THREE.BufferGeometry>
+function loadAvatarPartGeometry(part) {
+  let p = avatarPartCache.get(part);
+  if (p) return p;
+  p = fetch(`/avatar_data/${part}.json`)
+    .then((r) => r.json())
+    .then((data) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(data.position), 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(data.normal), 3));
+      geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(data.uv), 2));
+      geo.setIndex(data.index);
+      geo.userData.shared = true; // dispose-guards below must never free this
+      return geo;
+    });
+  avatarPartCache.set(part, p);
+  return p;
+}
+
+function makeAvatarMesh(skinColor, sex = 'U') {
   const group = new THREE.Group();
-  // Separate materials per part (not shared) so a baked head/body texture
-  // on one avatar never bleeds onto another, or onto its own other part.
-  const headMat = new THREE.MeshStandardMaterial({ color: skinColor });
-  const bodyMat = new THREE.MeshStandardMaterial({ color: skinColor });
-  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.9, 4, 8), bodyMat);
-  body.position.y = 0.65;
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 10), headMat);
-  head.position.y = 1.35;
-  group.add(body, head);
-  group.userData.headMesh = head;
-  group.userData.bodyMesh = body;
+  sex = (sex || 'U').toUpperCase();
+  if (!['M','F','U'].includes(sex)) sex = 'U';
+
+  const skin = new THREE.Color(skinColor);
+  const { map: skinMap, roughnessMap: skinRough } = getSkinDetailTextures();
+  const skinParams = {
+    color: skin, map: skinMap, roughnessMap: skinRough,
+    roughness: 0.6, metalness: 0.0,
+    // render both sides defensively regardless of the real mesh's winding
+    side: THREE.DoubleSide,
+  };
+  const headMat = new THREE.MeshStandardMaterial(skinParams);
+  const upperMat = new THREE.MeshStandardMaterial(skinParams);
+  const lowerMat = new THREE.MeshStandardMaterial(skinParams);
+  const hairMat = new THREE.MeshStandardMaterial({ color: sex==='F' ? 0x5a3a1a : sex==='M' ? 0x3a2a1a : 0x4a3520, roughness: 0.8 });
+  const eyeWhiteMat = new THREE.MeshStandardMaterial({ color: 0xfafafa, roughness: 0.3 });
+  const irisMat = new THREE.MeshStandardMaterial({ color: 0x4a7a96, roughness: 0.3 });
+  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.2 });
+
+  // Rigid three-part hierarchy: lowerGroup is the fixed "planted" part;
+  // upperGroup (with headGroup nested inside it) can bob/lean a little
+  // for a walking illusion. No per-limb articulation without a real
+  // skeleton/skin-weight system, which is a bigger follow-up.
+  const lowerGroup = new THREE.Group();
+  const upperGroup = new THREE.Group();
+  const headGroup = new THREE.Group();
+  upperGroup.add(headGroup);
+  // The real mesh's "forward" (face direction) lands on the remapped local
+  // +X axis (confirmed from avatar_skeleton.xml: the nose/face sit at
+  // increasing sim-X), but this app's movement/camera code treats -Z as
+  // forward at yaw=0. Rotate the body 90 deg here, once, so the avatar
+  // faces the same way the camera/movement direction does.
+  const bodyGroup = new THREE.Group();
+  bodyGroup.rotation.y = Math.PI / 2;
+  bodyGroup.add(lowerGroup, upperGroup);
+  group.add(bodyGroup);
+
+  Promise.all([
+    loadAvatarPartGeometry('head'),
+    loadAvatarPartGeometry('upper_body'),
+    loadAvatarPartGeometry('lower_body'),
+  ]).then(([headGeo, upperGeo, lowerGeo]) => {
+    const headMesh = new THREE.Mesh(headGeo, headMat);
+    headMesh.castShadow = true; headMesh.receiveShadow = true;
+    headGroup.add(headMesh);
+    const upperMesh = new THREE.Mesh(upperGeo, upperMat);
+    upperMesh.castShadow = true; upperMesh.receiveShadow = true;
+    upperGroup.add(upperMesh);
+    const lowerMesh = new THREE.Mesh(lowerGeo, lowerMat);
+    lowerMesh.castShadow = true; lowerMesh.receiveShadow = true;
+    lowerGroup.add(lowerMesh);
+  }).catch((err) => console.error('[avatar] failed to load real body mesh', err));
+
+  // Real hair/eye meshes aren't extracted yet -- keep a simple procedural
+  // hair cap + eyeballs positioned from the skeleton's known joint offsets
+  // (see avatar_data/joints.json / mEyeLeft/mEyeRight in avatar_skeleton.xml).
+  const hairGeo = new THREE.SphereGeometry(0.105, 20, 14, 0, Math.PI*2, 0, Math.PI*0.6);
+  const hair = new THREE.Mesh(hairGeo, hairMat);
+  hair.position.set(-0.02, 1.79, 0.0);
+  hair.castShadow = true;
+  headGroup.add(hair);
+
+  const eyeWhiteGeo = new THREE.SphereGeometry(0.014, 10, 8);
+  const irisGeo = new THREE.SphereGeometry(0.007, 8, 6);
+  const pupilGeo = new THREE.SphereGeometry(0.0035, 6, 4);
+  function makeEye(z) {
+    const g = new THREE.Group(); g.position.set(0.073, 1.762, z);
+    const white = new THREE.Mesh(eyeWhiteGeo, eyeWhiteMat); white.castShadow = true; g.add(white);
+    const iris = new THREE.Mesh(irisGeo, irisMat); iris.position.x = 0.010; g.add(iris);
+    const pupil = new THREE.Mesh(pupilGeo, pupilMat); pupil.position.x = 0.013; g.add(pupil);
+    return g;
+  }
+  const eyeL = makeEye(-0.036);
+  const eyeR = makeEye(0.036);
+  headGroup.add(eyeL, eyeR);
+
+  group.userData = {
+    isRealAvatar: true,
+    headMat, upperMat, lowerMat, hairMat,
+    headGroup, upperGroup, lowerGroup, hair,
+    sex,
+  };
   return group;
 }
 
-// Real baked avatar appearance (head/upper/lower composite textures) comes
-// from a separate AvatarAppearance message, not from the ObjectUpdate the
-// avatar's position/rotation arrive on -- so texture data and mesh
-// creation can each arrive first, in either order. Cache both sides by
-// avatar (full) UUID and apply whenever both are available.
-const avatarMeshByFullId = new Map();
-const avatarTexByFullId = new Map();
-
 function applyBakedTextures(mesh, tex) {
+  if (!mesh.userData.isRealAvatar) return;
+  const { headMat, upperMat, lowerMat } = mesh.userData;
   if (tex.head) {
-    mesh.userData.headMesh.material.map = loadTexture(tex.head);
-    mesh.userData.headMesh.material.needsUpdate = true;
+    const t = loadTexture(tex.head);
+    if (t) { headMat.map = t; headMat.needsUpdate = true; }
   }
   if (tex.upper) {
-    mesh.userData.bodyMesh.material.map = loadTexture(tex.upper);
-    mesh.userData.bodyMesh.material.needsUpdate = true;
+    const t = loadTexture(tex.upper);
+    if (t) { upperMat.map = t; upperMat.needsUpdate = true; }
+  }
+  if (tex.lower) {
+    const t = loadTexture(tex.lower);
+    if (t) { lowerMat.map = t; lowerMat.needsUpdate = true; }
   }
 }
 
-const selfAvatarMesh = makeAvatarMesh(0x4a90d9);
+const avatarMeshByFullId = new Map();
+const avatarTexByFullId = new Map();
+
+// sex selection persisted — chooser in login form
+function getSelectedSex() {
+  const el = document.getElementById('sex');
+  const v = el ? el.value : localStorage.getItem('craftstorm_sex');
+  return (v && ['M','F','U'].includes(v)) ? v : 'U';
+}
+let selectedSex = localStorage.getItem('craftstorm_sex') || 'U';
+const sexEl = document.getElementById('sex');
+let selfAvatarMesh = makeAvatarMesh(0x4a90d9, selectedSex);
 scene.add(selfAvatarMesh);
+window.selfAvatarMesh = selfAvatarMesh; // expose for console
+window.scene = scene;
+if (sexEl) {
+  sexEl.value = selectedSex;
+  sexEl.addEventListener('change', () => {
+    selectedSex = sexEl.value;
+    localStorage.setItem('craftstorm_sex', selectedSex);
+    const pos = selfAvatarMesh.position.clone();
+    const rot = selfAvatarMesh.rotation.clone();
+    scene.remove(selfAvatarMesh);
+    // body-part geometries are shared across all avatar instances (see
+    // loadAvatarPartGeometry) -- only dispose per-instance geometry/materials
+    selfAvatarMesh.traverse(n=>{ if(n.geometry && !n.geometry.userData.shared) n.geometry.dispose(); if(n.material){ if(Array.isArray(n.material)) n.material.forEach(m=>m.dispose()); else n.material.dispose(); }});
+    selfAvatarMesh = makeAvatarMesh(0x4a90d9, selectedSex);
+    selfAvatarMesh.position.copy(pos);
+    selfAvatarMesh.rotation.y = rot.y;
+    scene.add(selfAvatarMesh);
+    window.selfAvatarMesh = selfAvatarMesh;
+    // re-apply baked textures if we had them (self avatar)
+    const cached = avatarTexByFullId.get('self');
+    if (cached) applyBakedTextures(selfAvatarMesh, cached);
+  });
+}
+
+// --------------------------------------------------------------------
+// Object / prim rendering — box/sphere/cylinder + per-face textures + particles
+// --------------------------------------------------------------------
+const objectMeshes = new Map(); // localId -> THREE.Object3D
+const objectState = new Map();  // localId -> {fullId, pcode, isAvatar, textureId, textureIds, particle, shape}
+const particleSystems = new Map(); // localId -> ParticleSystem
+const pendingTextures = new Map();
+window.objectMeshes = objectMeshes; window.objectState = objectState; window.particleSystems = particleSystems;
+
+let _objCount = 0, _avatarCount = 0;
+function updateHudStats() {
+  const el = document.getElementById('hud-stats');
+  if (el) el.textContent = `Objs: ${_objCount} | Avatars: ${_avatarCount} | Particles: ${particleSystems.size} | Sex: ${selectedSex}`;
+}
+
+function makePrimMaterial(faceTextureId, defaultTextureId) {
+  const tid = faceTextureId || defaultTextureId;
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.02, side: THREE.DoubleSide });
+  if (tid) {
+    const t = loadTexture(tid);
+    if (t) { mat.map = t; mat.needsUpdate = true; mat.transparent = true; mat.alphaTest = 0.05; }
+  } else {
+    mat.color.set(0xcccccc);
+  }
+  return mat;
+}
+
+function makePrimGeometry(shape, scale) {
+  const sx = Math.max(scale[0], 0.05), sy = Math.max(scale[2], 0.05), sz = Math.max(scale[1], 0.05);
+  // shape hint from bridge: 0=box,1=cylinder,2=prism,3=sphere,4=torus etc simplified
+  switch (shape) {
+    case 'cylinder': {
+      const geo = new THREE.CylinderGeometry(0.5, 0.5, 1, 16);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    case 'sphere': {
+      const geo = new THREE.SphereGeometry(0.5, 16, 12);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    case 'prism': {
+      const geo = new THREE.CylinderGeometry(0.5, 0.5, 1, 3);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    default: {
+      return new THREE.BoxGeometry(sx, sy, sz);
+    }
+  }
+}
 
 function upsertObject(msg) {
   if (msg.isSelf) {
-    // There's no live heightmap feed, so the sim's own terrain-following
-    // simulation of our avatar's height is the best "where's the ground
-    // here" signal available -- but only while we're not flying, since
-    // while flying that same field reports our altitude, not the terrain.
     if (!flying) {
-      worldFloorY = simToThree(msg.pos).y;
+      // sim pos.z is the agent's terrain-following height; use it to keep the
+      // flat placeholder island roughly under the avatar until real terrain
+      // patches arrive (applyTerrainPatch removes the placeholder once they do).
+      worldFloorY = simToThree(msg.pos).y - 0.8;
       repositionGroundWater();
     }
-    return; // still don't render our own body; that's selfAvatarMesh
+    return;
   }
-
   const isAvatar = !!msg.isAvatar;
   let mesh = objectMeshes.get(msg.localId);
   if (!mesh) {
-    mesh = isAvatar ? makeAvatarMesh(0xe0a878) : new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), boxMat());
-    objectMeshes.set(msg.localId, mesh);
     if (isAvatar) {
+      // other avatars: use androgynous by default (baked textures will differentiate M/F)
+      mesh = makeAvatarMesh(0xe0a878, 'U');
       avatarMeshByFullId.set(msg.fullId, mesh);
       const cachedTex = avatarTexByFullId.get(msg.fullId);
       if (cachedTex) applyBakedTextures(mesh, cachedTex);
+    } else {
+      const shape = msg.shape || 'box';
+      const scale = msg.scale || [1,1,1];
+      const geom = makePrimGeometry(shape, scale);
+      // handle per-face textures: create 6 materials for box
+      const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
+      let materials;
+      if (shape === 'box' && texIds.length > 1) {
+        materials = [0,1,2,3,4,5].map(i => makePrimMaterial(texIds[i] || texIds[0], null));
+      } else {
+        const mat = makePrimMaterial(texIds[0] || msg.textureId, null);
+        materials = mat;
+      }
+      mesh = new THREE.Mesh(geom, materials);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+    }
+    objectMeshes.set(msg.localId, mesh);
+  } else if (!isAvatar && msg.scale) {
+    // update scale via geometry recreate if shape changed or scale large delta
+    const shape = msg.shape || 'box';
+    const prevScale = mesh.userData._scaleKey;
+    const newKey = `${shape}:${msg.scale[0].toFixed(3)},${msg.scale[1].toFixed(3)},${msg.scale[2].toFixed(3)}`;
+    if (prevScale !== newKey) {
+      const geom = makePrimGeometry(shape, msg.scale);
+      mesh.geometry.dispose();
+      mesh.geometry = geom;
+      mesh.userData._scaleKey = newKey;
+    }
+    // update textures if changed
+    if (msg.textureIds || msg.textureId) {
+      const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
+      if (Array.isArray(mesh.material)) {
+        mesh.material.forEach((m, i) => {
+          const tid = texIds[i] || texIds[0];
+          if (tid) {
+            const t = loadTexture(tid);
+            if (t) { m.map = t; m.needsUpdate = true; m.transparent = true; }
+          }
+        });
+      } else if (texIds[0]) {
+        const t = loadTexture(texIds[0]);
+        if (t) { mesh.material.map = t; mesh.material.transparent = true; mesh.material.needsUpdate = true; }
+      }
     }
   }
-  if (!isAvatar && msg.scale) {
-    mesh.scale.set(Math.max(msg.scale[0], 0.05), Math.max(msg.scale[2], 0.05), Math.max(msg.scale[1], 0.05));
-  }
 
-  // Linked child prims and seated avatars carry pos/rot relative to their
-  // ParentID, not absolute -- reparenting the mesh in the three.js scene
-  // graph gets that composition (including rotation) for free, since
-  // simToThree() is a fixed axis permutation that commutes with it. If the
-  // parent's mesh doesn't exist yet, fall back to the scene root; the next
-  // update for this object (terse updates arrive ~10/s) will self-correct
-  // once the parent has been created.
+  // Parenting for linked sets / seated avatars
   const desiredParent = msg.parentId ? (objectMeshes.get(msg.parentId) || scene) : scene;
   if (mesh.parent !== desiredParent) desiredParent.add(mesh);
 
@@ -197,15 +602,22 @@ function upsertObject(msg) {
     mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
   }
 
-  const prev = objectState.get(msg.localId);
-  if (!isAvatar && msg.textureId && msg.textureId !== prev?.textureId) {
-    mesh.material.map = loadTexture(msg.textureId);
-    // Many SL/OpenSim textures carry a real alpha channel (cutouts, glow
-    // sprites, etc.) -- render it rather than let it opaque-black-fill.
-    mesh.material.transparent = true;
-    mesh.material.needsUpdate = true;
+  // Particles attachment
+  if (!isAvatar && msg.particle) {
+    ensureParticleSystem(msg.localId, mesh, msg.particle);
+  } else if (particleSystems.has(msg.localId) && !msg.particle) {
+    // keep existing system briefly if removed? remove after 2s
+    // Do not immediately kill — particles fade out
   }
-  objectState.set(msg.localId, { fullId: msg.fullId, pcode: msg.pcode, isAvatar, textureId: msg.textureId });
+
+  const prev = objectState.get(msg.localId);
+  objectState.set(msg.localId, { fullId: msg.fullId, pcode: msg.pcode, isAvatar, textureId: msg.textureId, textureIds: msg.textureIds, shape: msg.shape, particle: msg.particle });
+  // update hud counts
+  _objCount = [...objectState.values()].filter(v=>!v.isAvatar).length;
+  _avatarCount = [...objectState.values()].filter(v=>v.isAvatar).length;
+  updateHudStats();
+  // debug first object
+  if (objectState.size <= 3) console.log('[obj] upsert', msg.localId, msg);
 }
 
 function applyAvatarTextures(msg) {
@@ -217,13 +629,133 @@ function applyAvatarTextures(msg) {
 function killObject(localId) {
   const mesh = objectMeshes.get(localId);
   if (mesh) {
-    if (mesh.parent) mesh.parent.remove(mesh); // may be a parent mesh, not always scene
-    mesh.traverse((n) => { if (n.geometry) n.geometry.dispose(); });
+    if (mesh.parent) mesh.parent.remove(mesh);
+    // avatar body-part geometries are shared across instances -- never free them here
+    mesh.traverse((n) => { if (n.geometry && !n.geometry.userData.shared) n.geometry.dispose(); if (n.material) { if (Array.isArray(n.material)) n.material.forEach(m=>m.dispose()); else n.material.dispose(); } });
     objectMeshes.delete(localId);
   }
   const st = objectState.get(localId);
   if (st?.fullId) avatarMeshByFullId.delete(st.fullId);
   objectState.delete(localId);
+  const ps = particleSystems.get(localId);
+  if (ps) { scene.remove(ps.points); particleSystems.delete(localId); }
+  _objCount = [...objectState.values()].filter(v=>!v.isAvatar).length;
+  _avatarCount = [...objectState.values()].filter(v=>v.isAvatar).length;
+  updateHudStats();
+}
+
+// --------------------------------------------------------------------
+// Particles — Points based, driven by decoded PSBlock
+// --------------------------------------------------------------------
+class SimpleParticles {
+  constructor(parent, params) {
+    this.parent = parent;
+    this.params = params || {};
+    this.textureId = params.textureId;
+    const count = Math.min(params.maxParticles || 32, 120);
+    this.count = count;
+    const geo = new THREE.BufferGeometry();
+    const pos = new Float32Array(count * 3);
+    const vel = new Float32Array(count * 3);
+    const age = new Float32Array(count);
+    const size = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      pos[i*3]=0; pos[i*3+1]=0; pos[i*3+2]=0;
+      vel[i*3] = (Math.random()-0.5)* (params.burstSpeedMax || 1.5);
+      vel[i*3+1] = Math.random()* (params.burstSpeedMax || 1.5) + 0.5;
+      vel[i*3+2] = (Math.random()-0.5)* (params.burstSpeedMax || 1.5);
+      age[i] = Math.random()* (params.maxAge || 2);
+      size[i] = (params.startScale && params.startScale[0]) || 0.12;
+    }
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('size', new THREE.BufferAttribute(size, 1));
+    this.geo = geo;
+    this.vel = vel;
+    this.age = age;
+    this.pos = pos;
+    const tex = params.textureId ? loadTexture(params.textureId) : null;
+    const mat = new THREE.PointsMaterial({
+      size: 0.25,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      map: tex || null,
+      vertexColors: false,
+      sizeAttenuation: true,
+    });
+    if (tex) mat.needsUpdate = true;
+    // color via material color; animate via opacity
+    const sc = params.startColor || [1,1,1];
+    mat.color.setRGB(sc[0], sc[1], sc[2]);
+    this.mat = mat;
+    this.points = new THREE.Points(geo, mat);
+    this.points.frustumCulled = false;
+    this.time = 0;
+    parent.add(this.points);
+    this.accel = params.accel || [0,0,0.15];
+    this.burstRate = params.burstRate || 0.06;
+    this._accum = 0;
+  }
+  update(dt) {
+    this.time += dt;
+    this._accum += dt;
+    const pos = this.pos, vel = this.vel, age = this.age;
+    const accel = this.accel;
+    const maxAge = this.params.maxAge || 2.5;
+    for (let i=0;i<this.count;i++) {
+      age[i] += dt;
+      if (age[i] > maxAge) {
+        age[i]=0;
+        pos[i*3]= (Math.random()-0.5)*(this.params.burstRadius||0.25);
+        pos[i*3+1]= (Math.random()-0.5)*0.2;
+        pos[i*3+2]= (Math.random()-0.5)*(this.params.burstRadius||0.25);
+        vel[i*3] = (Math.random()-0.5)*(this.params.burstSpeedMax||1.2);
+        vel[i*3+1] = Math.random()*(this.params.burstSpeedMax||1.2)+0.2;
+        vel[i*3+2] = (Math.random()-0.5)*(this.params.burstSpeedMax||1.2);
+      } else {
+        vel[i*3+1] += accel[1]*dt*0.5;
+        vel[i*3] += (Math.random()-0.5)*0.02;
+        pos[i*3] += vel[i*3]*dt;
+        pos[i*3+1] += vel[i*3+1]*dt;
+        pos[i*3+2] += vel[i*3+2]*dt;
+        vel[i*3]   += accel[0]*dt;
+        vel[i*3+2] += accel[2]*dt;
+      }
+    }
+    this.geo.attributes.position.needsUpdate = true;
+    // fade with age
+    const t = (Math.sin(this.time*2)+1)/2;
+    this.mat.opacity = 0.55 + t*0.25;
+  }
+}
+
+function ensureParticleSystem(localId, parentMesh, params) {
+  let ps = particleSystems.get(localId);
+  if (ps) {
+    // update params if changed
+    return ps;
+  }
+  // params from bridge: already decoded to friendly JSON
+  const p = {
+    textureId: params.textureId || params.partImageId,
+    maxAge: params.maxAge || params.partMaxAge || 2,
+    burstRate: params.burstRate || 0.07,
+    burstSpeedMax: params.burstSpeedMax || 1.4,
+    burstRadius: params.burstRadius || 0.2,
+    startScale: params.startScale || [0.15,0.15],
+    accel: params.accel || [0, 0.35, 0],
+    startColor: params.startColor || [1,0.6,0.2],
+  };
+  ps = new SimpleParticles(parentMesh, p);
+  particleSystems.set(localId, ps);
+  return ps;
+}
+
+// legacy: if bridge sends generic particle flag without details, make a simple fountain
+function ensureGenericParticles(localId, parentMesh) {
+  if (particleSystems.has(localId)) return;
+  particleSystems.set(localId, new SimpleParticles(parentMesh, { maxAge: 2, burstSpeedMax: 1.5, startScale:[0.2,0.2], startColor:[0.9,0.7,0.3]}));
 }
 
 // --------------------------------------------------------------------
@@ -261,26 +793,35 @@ function handleBridgeMessage(msg) {
       const p = simToThree(msg.pos);
       playerPos.copy(p);
       if (!haveRealWaterHeight) {
-        // best guess until RegionHandshake's real water height arrives
-        worldFloorY = p.y - 2;
+        // before the region handshake arrives, use the agent's own terrain
+        // height as a rough guess for the flat placeholder ground
+        worldFloorY = p.y - 0.8 - 2;
         repositionGroundWater();
       }
       break;
     }
     case 'region':
+      waterHeight = msg.waterHeight;
       worldFloorY = msg.waterHeight;
       haveRealWaterHeight = true;
       repositionGroundWater();
       addChatLine('System', `Region "${msg.simName}", water height ${msg.waterHeight.toFixed(1)}m.`);
       break;
     case 'object':
+      // console.log once per 20 objects to avoid spam
+      if (objectState.size < 5 || objectState.size % 20 === 0) console.log('[bridge object]', msg);
       upsertObject(msg);
       break;
     case 'avatar_tex':
+      console.log('[bridge avatar_tex]', msg);
       applyAvatarTextures(msg);
       break;
     case 'kill':
+      console.log('[bridge kill]', msg);
       killObject(msg.localId);
+      break;
+    case 'terrain_patch':
+      applyTerrainPatch(msg);
       break;
     case 'chat':
       addChatLine(msg.from, msg.message);
@@ -299,9 +840,6 @@ function setLoginStatus(text) { loginStatus.textContent = text; }
 loginForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (ws) {
-    // A retry after a failed login (bad password, unreachable grid, etc.)
-    // would otherwise orphan the previous socket -- and, once one login
-    // succeeds, its UDP circuit on the bridge -- rather than replacing it.
     try { ws.close(); } catch { /* already closed */ }
     ws = null;
   }
@@ -329,7 +867,7 @@ function onLoggedIn(msg) {
   document.getElementById('chatbar').style.display = 'flex';
   document.getElementById('toolbar').style.display = 'flex';
   document.getElementById('crosshair').style.display = 'block';
-  addChatLine('System', `Logged in as ${msg.firstName} ${msg.lastName}. Click the 3D view to look around.`);
+  addChatLine('System', `Logged in as ${msg.firstName} ${msg.lastName}. Click the 3D view to look around. Double-click or T to touch, G to sit.`);
 }
 
 // --------------------------------------------------------------------
@@ -362,7 +900,7 @@ chatInput.addEventListener('keydown', (e) => {
 // --------------------------------------------------------------------
 const CTRL_AT_POS = 0x1, CTRL_AT_NEG = 0x2;
 const CTRL_UP_POS = 0x10, CTRL_UP_NEG = 0x20, CTRL_FLY = 0x2000;
-const TURN_RATE = 2.2; // rad/s, for A/D and arrow-key steering
+const TURN_RATE = 2.2;
 
 const keyState = { w: false, a: false, s: false, d: false, space: false, shift: false, pgdn: false };
 let flying = false;
@@ -375,7 +913,22 @@ function setFlying(on) {
 }
 
 renderer.domElement.addEventListener('click', () => {
-  if (loggedIn) renderer.domElement.requestPointerLock();
+  if (loggedIn && document.pointerLockElement !== renderer.domElement) renderer.domElement.requestPointerLock();
+});
+// double-click to touch pointed object without needing T
+renderer.domElement.addEventListener('dblclick', (e) => {
+  if (selectedLocalId != null) {
+    send({ type: 'touch', localId: selectedLocalId });
+    addChatLine('System', `Touched ${selectedLocalId}`);
+    e.preventDefault();
+  }
+});
+// right-click also touches
+renderer.domElement.addEventListener('contextmenu', (e) => {
+  if (selectedLocalId != null && loggedIn) {
+    send({ type: 'touch', localId: selectedLocalId });
+    e.preventDefault();
+  }
 });
 
 document.addEventListener('mousemove', (e) => {
@@ -394,17 +947,12 @@ window.addEventListener('keydown', (e) => {
     case 'KeyA': case 'ArrowLeft': keyState.a = true; e.preventDefault(); break;
     case 'KeyD': case 'ArrowRight': keyState.d = true; e.preventDefault(); break;
     case 'Space': case 'PageUp': keyState.space = true; if (!flying) setFlying(true); e.preventDefault(); break;
-    // Shift only descends while already flying (see PageDown below); it
-    // must not itself launch you into the air the way Space/PageUp do --
-    // any shifted keypress elsewhere in the app would otherwise take off.
     case 'ShiftLeft': case 'ShiftRight': keyState.shift = true; e.preventDefault(); break;
-    // PageDown is context-sensitive: descend while up in the air, but land
-    // (stop flying) once you're already down at ground/water level -- it's
-    // the "undo" of PageUp, not just a synonym for holding Shift.
     case 'PageDown': keyState.pgdn = true; e.preventDefault(); break;
     case 'KeyF': setFlying(!flying); break;
     case 'KeyT': if (selectedLocalId != null) send({ type: 'touch', localId: selectedLocalId }); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
+    case 'KeyE': if (selectedLocalId != null) send({ type: 'touch', localId: selectedLocalId }); break;
     case 'Escape': send({ type: 'stand' }); document.exitPointerLock(); break;
   }
 });
@@ -419,40 +967,88 @@ window.addEventListener('keyup', (e) => {
     case 'PageDown': keyState.pgdn = false; break;
   }
 });
-// Alt-tabbing (or any other focus loss) while a movement key is held would
-// otherwise leave it stuck "down" forever -- both locally and on the sim,
-// since AgentUpdate keeps reporting the held control flag every 100ms.
 window.addEventListener('blur', () => {
   keyState.w = keyState.a = keyState.s = keyState.d = false;
   keyState.space = keyState.shift = keyState.pgdn = false;
 });
 document.getElementById('stand-btn').addEventListener('click', () => send({ type: 'stand' }));
+// toolbar touch/sit buttons (added dynamically if not exist)
+let touchBtn = document.getElementById('touch-btn');
+if (!touchBtn) {
+  touchBtn = document.createElement('button');
+  touchBtn.id = 'touch-btn';
+  touchBtn.className = 'tbtn';
+  touchBtn.textContent = 'Touch';
+  touchBtn.addEventListener('click', () => { if (selectedLocalId!=null) send({ type:'touch', localId:selectedLocalId}); });
+  document.getElementById('toolbar').prepend(touchBtn);
+}
+let sitBtn = document.getElementById('sit-btn');
+if (!sitBtn) {
+  sitBtn = document.createElement('button');
+  sitBtn.id = 'sit-btn';
+  sitBtn.className = 'tbtn';
+  sitBtn.textContent = 'Sit';
+  sitBtn.addEventListener('click', () => { if (selectedFullId) send({ type:'sit', fullId:selectedFullId}); });
+  document.getElementById('toolbar').prepend(sitBtn);
+}
 
-// object picking for touch/sit
+// object picking for touch/sit — center of screen + optional mouse position when not locked
 const raycaster = new THREE.Raycaster();
 let selectedLocalId = null, selectedFullId = null;
-const TOUCH_RANGE = 32; // meters, roughly matching typical SL/OpenSim touch range
+const TOUCH_RANGE = 40;
 const targetHint = document.getElementById('target-hint');
+let mouseUV = new THREE.Vector2(0,0);
+let useMousePick = false;
+renderer.domElement.addEventListener('mousemove', (e) => {
+  if (document.pointerLockElement !== renderer.domElement) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    mouseUV.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    mouseUV.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    useMousePick = true;
+  } else {
+    useMousePick = false;
+  }
+});
+renderer.domElement.addEventListener('click', (e) => {
+  // when not locked, clicking an object directly touches it
+  if (document.pointerLockElement !== renderer.domElement && selectedLocalId!=null && loggedIn) {
+    // only touch if click was on canvas and not UI
+    const rect = renderer.domElement.getBoundingClientRect();
+    const x = ((e.clientX - rect.left)/rect.width)*2-1;
+    const y = -((e.clientY - rect.top)/rect.height)*2+1;
+    // quick ray test at click position
+    raycaster.setFromCamera(new THREE.Vector2(x,y), camera);
+    raycaster.far = TOUCH_RANGE;
+    const meshes = [...objectMeshes.values()];
+    const hits = raycaster.intersectObjects(meshes, true);
+    if (hits.length && hits[0].distance < TOUCH_RANGE) {
+      send({ type: 'touch', localId: selectedLocalId });
+    }
+  }
+});
 
 function pickObject() {
-  raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+  const uv = useMousePick && document.pointerLockElement !== renderer.domElement ? mouseUV : new THREE.Vector2(0,0);
+  raycaster.setFromCamera(uv, camera);
   raycaster.far = TOUCH_RANGE;
-  const meshes = [...objectMeshes.entries()];
-  // recursive:true because avatars are Groups (body+head submeshes), not
-  // a single raycastable Mesh
-  const hit = raycaster.intersectObjects(meshes.map(([, m]) => m), true);
-  const topLevel = new Set(meshes.map(([, m]) => m));
+  const entries = [...objectMeshes.entries()];
+  const hit = raycaster.intersectObjects(entries.map(([, m]) => m), true);
+  const topLevel = new Set(entries.map(([, m]) => m));
   if (hit.length) {
     let obj = hit[0].object;
     while (obj && !topLevel.has(obj)) obj = obj.parent;
     if (obj) {
-      for (const [localId, m] of meshes) {
+      for (const [localId, m] of entries) {
         if (m === obj) {
           selectedLocalId = localId;
           const st = objectState.get(localId);
           selectedFullId = st ? st.fullId : null;
-          targetHint.textContent = 'T touch · G sit';
+          const dist = hit[0].distance.toFixed(1);
+          const name = st?.isAvatar ? 'Avatar' : 'Object';
+          targetHint.textContent = `${name} ${dist}m — Click/DblClick/E/T touch · G sit`;
           targetHint.style.display = 'block';
+          if (touchBtn) touchBtn.disabled = false;
+          if (sitBtn) sitBtn.disabled = false;
           return;
         }
       }
@@ -461,66 +1057,106 @@ function pickObject() {
   selectedLocalId = null;
   selectedFullId = null;
   targetHint.style.display = 'none';
+  if (touchBtn) touchBtn.disabled = true;
+  if (sitBtn) sitBtn.disabled = true;
 }
 
 // --------------------------------------------------------------------
-// Movement + third-person camera + render loop. The avatar is driven
-// client-side (immediate response to input); the AgentUpdate control
-// flags sent to the sim each tick separately drive the *authoritative*
-// avatar on the grid, which is what other viewers/scripts see.
+// Movement + third-person camera + render loop + animations
 // --------------------------------------------------------------------
-const MOVE_SPEED = 4.0;   // m/s
-const EYE_HEIGHT = 1.5;   // camera look-at target, above playerPos (feet)
-const CAM_DISTANCE = 4.5; // third-person boom length
-const NEAR_FLOOR_EPS = 0.05; // how close to worldFloorY counts as "landed" for PageDown
+const MOVE_SPEED = 4.0;
+const EYE_HEIGHT = 1.62;
+const CAM_DISTANCE = 4.8;
+const NEAR_FLOOR_EPS = 0.05;
 const clock = new THREE.Clock();
 let sendTimer = 0;
+let walkPhase = 0;
+let isMoving = false;
 
 function animate() {
   requestAnimationFrame(animate);
-  const dt = clock.getDelta();
+  const dt = Math.min(clock.getDelta(), 0.05);
 
   if (loggedIn) {
     if (keyState.a) yawEuler += TURN_RATE * dt;
     if (keyState.d) yawEuler -= TURN_RATE * dt;
+    // Keep yaw wrapped to (-PI, PI]. It's sent to the bridge as the z
+    // component of a compressed quaternion (see bridge.py send_agent_update),
+    // which reconstructs w = sqrt(1-x^2-y^2-z^2) — always non-negative. If
+    // yaw (accumulated from mouse-look + turning, unbounded otherwise) ever
+    // drifts past +-PI, cos(yaw/2) goes negative and the sim reconstructs
+    // the wrong rotation, silently desyncing server-side movement direction
+    // from what's shown locally.
+    yawEuler = ((yawEuler + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
 
-    // Walking stays level regardless of camera pitch; flying follows
-    // wherever you're looking, pitch included, like SL/Firestorm's fly mode.
     const forward = flying
       ? new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitchEuler, yawEuler, 0, 'YXZ'))
       : new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(0, yawEuler, 0));
     const move = new THREE.Vector3();
     if (keyState.w) move.add(forward);
     if (keyState.s) move.sub(forward);
-    if (move.lengthSq() > 0) move.normalize().multiplyScalar(MOVE_SPEED * dt);
+    isMoving = move.lengthSq() > 0;
+    if (isMoving) {
+      move.normalize().multiplyScalar(MOVE_SPEED * dt);
+      walkPhase += dt * (flying ? 4 : 8);
+    }
     playerPos.add(move);
 
+    const groundY = terrainHeightAt(playerPos.x, -playerPos.z);
     if (flying && keyState.pgdn) {
-      if (playerPos.y <= worldFloorY + NEAR_FLOOR_EPS) {
-        setFlying(false); // already down at ground/water level: land instead of digging in
+      if (playerPos.y <= groundY + NEAR_FLOOR_EPS) {
+        setFlying(false);
       } else {
         playerPos.y -= MOVE_SPEED * dt;
       }
     }
-
     if (flying) {
       if (keyState.space) playerPos.y += MOVE_SPEED * dt;
       if (keyState.shift) playerPos.y -= MOVE_SPEED * dt;
     } else {
-      playerPos.y = worldFloorY;
+      // follow real terrain height under the avatar as it moves (WASD)
+      playerPos.y = groundY;
     }
 
     selfAvatarMesh.position.copy(playerPos);
     selfAvatarMesh.rotation.y = yawEuler;
+    // The real body mesh is a rigid lower/upper split with no per-limb
+    // skeleton, so "walking" is approximated as a torso bob/lean on the
+    // upper body (legs stay planted) rather than swinging individual limbs.
+    if (selfAvatarMesh.userData.isRealAvatar) {
+      const ud = selfAvatarMesh.userData;
+      if (isMoving && !flying) {
+        const s = Math.sin(walkPhase);
+        ud.upperGroup.rotation.x = s * 0.05;
+        ud.upperGroup.position.y = Math.abs(Math.sin(walkPhase * 2)) * 0.02;
+      } else if (flying) {
+        ud.upperGroup.rotation.x = 0.35;
+        ud.upperGroup.position.y = 0;
+      } else {
+        // idle breathing
+        const b = Math.sin(clock.elapsedTime * 1.2) * 0.01;
+        ud.upperGroup.rotation.x *= 0.9;
+        ud.upperGroup.position.y = b;
+      }
+    }
+
+    // animate other avatars similarly if moving (approx by position delta)
+    for (const [lid, mesh] of objectMeshes) {
+      const st = objectState.get(lid);
+      if (st?.isAvatar && mesh.userData.isRealAvatar) {
+        mesh.userData.upperGroup.position.y = Math.sin(clock.elapsedTime*1.1 + lid*0.5)*0.01;
+      }
+    }
 
     const lookTarget = playerPos.clone();
     lookTarget.y += EYE_HEIGHT;
     const camOffset = new THREE.Vector3(0, 0, CAM_DISTANCE).applyEuler(new THREE.Euler(pitchEuler, yawEuler, 0, 'YXZ'));
     camera.position.copy(lookTarget).add(camOffset);
-    camera.position.y = Math.max(camera.position.y, worldFloorY + 0.3);
+    camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
     camera.lookAt(lookTarget);
 
     pickObject();
+    for (const ps of particleSystems.values()) ps.update(dt);
 
     sendTimer += dt;
     if (sendTimer > 0.1) {
@@ -535,6 +1171,8 @@ function animate() {
       }
       send({ type: 'move', keys, yaw: yawEuler });
     }
+  } else {
+    for (const ps of particleSystems.values()) ps.update(dt);
   }
 
   renderer.render(scene, camera);

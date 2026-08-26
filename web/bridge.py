@@ -25,6 +25,7 @@ import hashlib
 import http.client
 import io
 import json
+import math
 import mimetypes
 import os
 import socket
@@ -34,6 +35,19 @@ import xml.etree.ElementTree as ET
 import xml.sax.saxutils as saxutils
 
 from PIL import Image
+import time
+import datetime
+
+def _log(msg):
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    # also ensure file if running under nohup > /tmp/bridge.log
+    try:
+        with open("/tmp/bridge.log", "a") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = 8080  # single port for both the static page and the WebSocket,
@@ -82,6 +96,7 @@ MSG = {
     "RegionHandshake": (FREQ_LOW, 148),
     "RegionHandshakeReply": (FREQ_LOW, 149),
     "AvatarAppearance": (FREQ_LOW, 158),
+    "LayerData": (FREQ_HIGH, 11),
 }
 NUM_TO_NAME = {}
 for _name, (_freq, _num) in MSG.items():
@@ -119,6 +134,185 @@ def uuid_to_bytes(s):
 
 def bytes_to_uuid(b):
     return str(uuidlib.UUID(bytes=b))
+
+
+# --------------------------------------------------------------------------
+# Terrain (LayerData) decoding -- port of indra/llmessage/patch_code.cpp +
+# patch_idct.cpp (the DCT patch coder used for LayerData "L"/"M" packets).
+# LLBitPack packs bits MSB-first within each byte; a field wider than 8 bits
+# is written/read in <=8-bit chunks that land in successive bytes of a
+# little-endian word (see LLBitPack::bitUnpack in llbitpack.h), which is why
+# _read_field below reassembles multi-byte fields byte-chunk-by-byte rather
+# than as one big-endian value.
+# --------------------------------------------------------------------------
+END_OF_PATCHES = 97
+LAND_LAYER_CODE = ord('L')
+AURORA_LAND_LAYER_CODE = ord('M')  # large (var-region) patches, 32x32
+OO_SQRT2 = 0.70710678118654752440
+
+
+class _BitReader:
+    __slots__ = ("data", "bitpos", "nbits")
+
+    def __init__(self, data):
+        self.data = data
+        self.bitpos = 0
+        self.nbits = len(data) * 8
+
+    def read_bit(self):
+        if self.bitpos >= self.nbits:
+            return 0
+        byte = self.data[self.bitpos >> 3]
+        bit = 7 - (self.bitpos & 7)
+        self.bitpos += 1
+        return (byte >> bit) & 1
+
+    def read_bits(self, n):
+        v = 0
+        for _ in range(n):
+            v = (v << 1) | self.read_bit()
+        return v
+
+    def read_field(self, total_bits):
+        """Port of LLBitPack::bitUnpack for fields >8 bits: read in <=8-bit
+        chunks, each chunk landing in the next byte of a little-endian word."""
+        nbytes = (total_bits + 7) // 8
+        val = 0
+        remaining = total_bits
+        for i in range(nbytes):
+            chunk = 8 if remaining > 8 else remaining
+            val |= self.read_bits(chunk) << (8 * i)
+            remaining -= chunk
+        return val
+
+
+_PATCH_TABLE_CACHE = {}  # patch_size -> (zigzag, dequantize, icos)
+
+
+def _build_zigzag(size):
+    matrix = [0] * (size * size)
+    i = j = count = 0
+    b_diag = False
+    b_right = True
+    while i < size and j < size:
+        matrix[j * size + i] = count
+        count += 1
+        if not b_diag:
+            if b_right:
+                if i < size - 1:
+                    i += 1
+                else:
+                    j += 1
+                b_right = False
+                b_diag = True
+            else:
+                if j < size - 1:
+                    j += 1
+                else:
+                    i += 1
+                b_right = True
+                b_diag = True
+        else:
+            if b_right:
+                i += 1
+                j -= 1
+                if i == size - 1 or j == 0:
+                    b_diag = False
+            else:
+                i -= 1
+                j += 1
+                if i == 0 or j == size - 1:
+                    b_diag = False
+    return matrix
+
+
+def _build_dequantize(size):
+    dq = [0.0] * (size * size)
+    for j in range(size):
+        for i in range(size):
+            dq[j * size + i] = 1.0 + 2.0 * (i + j)
+    return dq
+
+
+def _build_icos(size):
+    icos = [0.0] * (size * size)
+    oosob = math.pi * 0.5 / size
+    for u in range(size):
+        for n in range(size):
+            icos[u * size + n] = math.cos((2 * n + 1) * u * oosob)
+    return icos
+
+
+def _get_patch_tables(size):
+    tables = _PATCH_TABLE_CACHE.get(size)
+    if tables is None:
+        tables = (_build_zigzag(size), _build_dequantize(size), _build_icos(size))
+        _PATCH_TABLE_CACHE[size] = tables
+    return tables
+
+
+def _decode_patch_header(reader, b_large_patch):
+    quant_wbits = reader.read_field(8)
+    if quant_wbits == END_OF_PATCHES:
+        return None
+    dc_bits = reader.read_field(32)
+    dc_offset = struct.unpack("<f", dc_bits.to_bytes(4, "little"))[0]
+    rng = reader.read_field(16)
+    if b_large_patch:
+        patchids = reader.read_field(32)
+        pi, pj = patchids >> 16, patchids & 0xFFFF
+    else:
+        patchids = reader.read_field(10)
+        pi, pj = patchids >> 5, patchids & 0x1F
+    wbits = (quant_wbits & 0xF) + 2
+    return {"quant_wbits": quant_wbits, "dc_offset": dc_offset, "range": rng, "pi": pi, "pj": pj, "wbits": wbits}
+
+
+def _decode_patch_coeffs(reader, size, wbits):
+    n = size * size
+    coeffs = [0] * n
+    i = 0
+    while i < n:
+        if reader.read_bit():
+            if reader.read_bit():
+                negative = reader.read_bit()
+                val = reader.read_field(wbits)
+                coeffs[i] = -val if negative else val
+            else:
+                return coeffs  # end-of-block: remaining coefficients are 0
+        i += 1
+    return coeffs
+
+
+def _idct_patch(coeffs, size, decopy, dequant, icos):
+    block = [coeffs[decopy[n]] * dequant[n] for n in range(size * size)]
+    temp = [0.0] * (size * size)
+    for col in range(size):
+        base = block[col]
+        for n in range(size):
+            total = OO_SQRT2 * base
+            for u in range(1, size):
+                total += block[u * size + col] * icos[u * size + n]
+            temp[n * size + col] = total
+    oosob = 2.0 / size
+    out = [0.0] * (size * size)
+    for line in range(size):
+        row = line * size
+        base = temp[row]
+        for n in range(size):
+            total = OO_SQRT2 * base
+            for u in range(1, size):
+                total += temp[row + u] * icos[u * size + n]
+            out[row + n] = total * oosob
+    return out
+
+
+def _finalize_heights(block, ph):
+    prequant = (ph["quant_wbits"] >> 4) + 2
+    quantize = 1 << prequant
+    mult = (1.0 / quantize) * ph["range"]
+    addval = mult * (1 << (prequant - 1)) + ph["dc_offset"]
+    return [v * mult + addval for v in block]
 
 
 # --------------------------------------------------------------------------
@@ -256,15 +450,19 @@ class Session:
         return (child[0].text or "").strip()
 
     async def do_login(self, login_uri, first, last, passwd):
+        _log(f"login attempt {first} {last} @ {login_uri} from browser")
         loop = asyncio.get_event_loop()
         try:
             result = await loop.run_in_executor(None, self.xmlrpc_login, login_uri, first, last, passwd)
         except Exception as e:
+            _log(f"login failed (xmlrpc) {first} {last} @ {login_uri}: {e}")
             await self.to_browser({"type": "error", "message": f"could not reach {login_uri}: {e}"})
             return
         if result.get("login") != "true":
+            _log(f"login rejected {first} {last}: {result.get('message','login failed')}")
             await self.to_browser({"type": "error", "message": result.get("message", "login failed")})
             return
+        _log(f"login ok {result.get('first_name')} {result.get('last_name')} -> {result.get('sim_ip')}:{result.get('sim_port')} region {result.get('where')} agent {result.get('agent_id')}")
 
         self.agent_id = result["agent_id"]
         self.session_id = result["session_id"]
@@ -330,26 +528,31 @@ class Session:
             try:
                 url, retry_after = await loop.run_in_executor(None, self._negotiate_caps_blocking, seed_cap)
             except Exception as e:
-                print(f"[bridge] CAPS negotiation failed: {e}")
+                _log(f"CAPS negotiation failed: {e}")
                 return
             if url:
                 self.get_texture_url = url
-                print(f"[bridge] GetTexture capability: {url}")
+                _log(f"GetTexture capability: {url}")
                 return
             if retry_after is None:
+                _log("CAPS negotiation: sim answered 200 but no GetTexture")
                 return  # sim answered 200 but didn't offer GetTexture; nothing to retry
+            _log(f"CAPS 503 retry after {retry_after}s (attempt {_attempt+1}/6)")
             await asyncio.sleep(retry_after)
-        print("[bridge] CAPS negotiation gave up after repeated retries")
+        _log("CAPS negotiation gave up after repeated retries")
 
     async def _handshake(self):
+        _log(f"handshake UseCircuitCode->{self.sim_host} circuit {self.circuit_code}")
         body = struct.pack("<I", self.circuit_code) + uuid_to_bytes(self.session_id) + uuid_to_bytes(self.agent_id)
         await self.send("UseCircuitCode", body, reliable=True)
         await asyncio.sleep(0.2)
         body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id) + struct.pack("<I", self.circuit_code)
         await self.send("CompleteAgentMovement", body, reliable=True)
+        _log("handshake CompleteAgentMovement sent")
 
     # ---------------- outgoing browser -> sim ----------------
     async def send_chat(self, message, channel=0):
+        _log(f"chat out ch={channel} '{message[:80]}' agent {self.agent_id[:8] if self.agent_id else '?'}")
         body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
         body += variable_field(message.encode("utf-8") + b"\x00", 2)
         body += struct.pack("<B", CHAT_TYPE_NORMAL)
@@ -391,6 +594,7 @@ class Session:
             pass
 
     async def send_touch(self, local_id):
+        _log(f"touch localId={local_id} agent {self.agent_id[:8] if self.agent_id else '?'}")
         agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
         grab_body = agent + struct.pack("<I", local_id) + struct.pack("<fff", 0, 0, 0)
         grab_body += struct.pack("<B", 0)  # 0 SurfaceInfo blocks
@@ -399,20 +603,25 @@ class Session:
         degrab_body = agent + struct.pack("<I", local_id)
         degrab_body += struct.pack("<B", 0)
         await self.send("ObjectDeGrab", degrab_body, reliable=True)
+        _log(f"touch done localId={local_id}")
 
     async def send_sit(self, target_full_id):
+        _log(f"sit request target {target_full_id}")
         agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
         body = agent + uuid_to_bytes(target_full_id) + struct.pack("<fff", 0, 0, 0)
         await self.send("AgentRequestSit", body, reliable=True)
         await asyncio.sleep(0.1)
         await self.send("AgentSit", agent, reliable=True)
+        _log("sit AgentSit sent")
 
     async def send_stand(self):
+        _log(f"stand agent {self.agent_id[:8] if self.agent_id else '?'}")
         self.keys |= CTRL_STAND_UP
         await self.send_agent_update()
         self.keys &= ~CTRL_STAND_UP
 
     async def logout(self):
+        _log(f"logout agent {self.agent_id[:8] if self.agent_id else '?'} alive={self.alive}")
         self.alive = False
         if self._send_task:
             self._send_task.cancel()
@@ -485,6 +694,8 @@ class Session:
                 self._handle_region_handshake(data, pos)
             elif name == "AvatarAppearance":
                 self._handle_avatar_appearance(data, pos)
+            elif name == "LayerData":
+                self._handle_layer_data(data, pos)
         except Exception as e:
             print(f"[bridge] parse error in {name}: {e}")
 
@@ -513,17 +724,52 @@ class Session:
         pos += 1  # Audible
         pos += 12  # Position (vec3)
         message, pos = self._read_variable(data, pos, 2)
+        fname = from_name.rstrip(b"\x00").decode("utf-8", "replace")
+        mtxt = message.rstrip(b"\x00").decode("utf-8", "replace")
+        _log(f"chat in from={fname} src={source_id[:8]} msg='{mtxt[:120]}'")
         asyncio.ensure_future(self.to_browser({
             "type": "chat",
-            "from": from_name.rstrip(b"\x00").decode("utf-8", "replace"),
+            "from": fname,
             "sourceId": source_id,
-            "message": message.rstrip(b"\x00").decode("utf-8", "replace"),
+            "message": mtxt,
         }))
 
     def _handle_movement_complete(self, data, pos):
         pos += 16 + 16  # AgentID, SessionID
         x, y, z = struct.unpack_from("<fff", data, pos)
+        _log(f"movement complete pos=({x:.1f},{y:.1f},{z:.1f})")
         asyncio.ensure_future(self.to_browser({"type": "self_pos", "pos": [x, y, z]}))
+
+    def _handle_layer_data(self, data, pos):
+        layer_type = data[pos]; pos += 1
+        blob, pos = self._read_variable(data, pos, 2)
+        if layer_type not in (LAND_LAYER_CODE, AURORA_LAND_LAYER_CODE):
+            return  # wind/cloud/water layers: not terrain, skip for now
+        b_large = layer_type == AURORA_LAND_LAYER_CODE
+        reader = _BitReader(blob)
+        reader.read_field(16)  # group stride -- unused, we lay out our own grid
+        patch_size = reader.read_field(8)
+        reader.read_field(8)  # group layer_type -- redundant with LayerID.Type
+        if patch_size not in (16, 32):
+            _log(f"terrain: unsupported patch_size {patch_size}, skipping")
+            return
+        decopy, dequant, icos = _get_patch_tables(patch_size)
+        n_patches = 0
+        while True:
+            ph = _decode_patch_header(reader, b_large)
+            if ph is None:
+                break
+            coeffs = _decode_patch_coeffs(reader, patch_size, ph["wbits"])
+            block = _idct_patch(coeffs, patch_size, decopy, dequant, icos)
+            heights = _finalize_heights(block, ph)
+            n_patches += 1
+            asyncio.ensure_future(self.to_browser({
+                "type": "terrain_patch",
+                "pi": ph["pi"], "pj": ph["pj"], "size": patch_size,
+                "heights": heights,
+            }))
+        if n_patches:
+            _log(f"terrain: decoded {n_patches} patch(es), size={patch_size}")
 
     def _handle_region_handshake(self, data, pos):
         pos += 4  # RegionFlags
@@ -532,9 +778,11 @@ class Session:
         pos += 16  # SimOwner
         pos += 1  # IsEstateManager (BOOL, 1 byte)
         water_height = struct.unpack_from("<f", data, pos)[0]
+        sname = sim_name.rstrip(b"\x00").decode("utf-8", "replace")
+        _log(f"region handshake sim='{sname}' water={water_height:.1f}")
         asyncio.ensure_future(self.to_browser({
             "type": "region",
-            "simName": sim_name.rstrip(b"\x00").decode("utf-8", "replace"),
+            "simName": sname,
             "waterHeight": water_height,
         }))
         agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
@@ -560,6 +808,7 @@ class Session:
             "upper": face_uuid(TEX_UPPER_BAKED),
             "lower": face_uuid(TEX_LOWER_BAKED),
         }))
+        _log(f"avatar tex {avatar_id[:8]} isSelf={avatar_id==self.agent_id} head={face_uuid(TEX_HEAD_BAKED)}")
 
     @staticmethod
     def _unpack_te_uuid_field(buf, count):
@@ -598,15 +847,130 @@ class Session:
         w = t ** 0.5 if t > 0 else 0.0
         return [x, y, z, w]
 
+    # --- helpers for particles (legacy 86-byte PSBlock) ---
+    @staticmethod
+    def _read_fixed(buf, p, int_bits, frac_bits, signed):
+        total = int_bits + frac_bits + (1 if signed else 0)
+        if total <= 8:
+            raw = buf[p]; p += 1
+        elif total <= 16:
+            raw = struct.unpack_from("<H", buf, p)[0]; p += 2
+        else:
+            raw = struct.unpack_from("<I", buf, p)[0]; p += 4
+        val = raw / float(1 << frac_bits)
+        if signed:
+            val -= float(1 << int_bits)
+        return val, p
+
+    @staticmethod
+    def _parse_legacy_ps_block(block):
+        """Parse legacy 86-byte particle system block (System 68 + Part 18).
+        Returns dict with friendly fields or None if CRC==0 / parse fails."""
+        if len(block) != 86:
+            # also try new format with leading syssize headers; unwrap if possible
+            if len(block) > 86 and len(block) >= 4:
+                # new format: S32 syssize + system + S32 partsize + part; try legacy fallback
+                try:
+                    syssize = struct.unpack_from("<i", block, 0)[0]
+                    if syssize == 68 and len(block) >= 4 + 68 + 4:
+                        # reconstruct legacy block from system+part sections
+                        sys_part = block[4:4+68] + block[4+68+4:4+68+4+18]
+                        if len(sys_part) == 86:
+                            return Session._parse_legacy_ps_block(sys_part)
+                except Exception:
+                    pass
+            return None
+        try:
+            p = 0
+            crc = struct.unpack_from("<I", block, p)[0]; p += 4
+            if crc == 0:
+                return None
+            flags = struct.unpack_from("<I", block, p)[0]; p += 4
+            pattern = block[p]; p += 1
+            max_age, p = Session._read_fixed(block, p, 8, 8, False)
+            start_age, p = Session._read_fixed(block, p, 8, 8, False)
+            inner_angle, p = Session._read_fixed(block, p, 3, 5, False)
+            outer_angle, p = Session._read_fixed(block, p, 3, 5, False)
+            burst_rate, p = Session._read_fixed(block, p, 8, 8, False)
+            burst_radius, p = Session._read_fixed(block, p, 8, 8, False)
+            burst_speed_min, p = Session._read_fixed(block, p, 8, 8, False)
+            burst_speed_max, p = Session._read_fixed(block, p, 8, 8, False)
+            burst_count = block[p]; p += 1
+            ang_vel = []
+            for _ in range(3):
+                v, p = Session._read_fixed(block, p, 8, 7, True)
+                ang_vel.append(v)
+            accel = []
+            for _ in range(3):
+                v, p = Session._read_fixed(block, p, 8, 7, True)
+                accel.append(v)
+            part_image_id = bytes_to_uuid(block[p:p+16]); p += 16
+            target_id = bytes_to_uuid(block[p:p+16]); p += 16
+            part_flags = struct.unpack_from("<I", block, p)[0]; p += 4
+            part_max_age, p = Session._read_fixed(block, p, 8, 8, False)
+            start_color = [block[p]/255.0, block[p+1]/255.0, block[p+2]/255.0, block[p+3]/255.0]; p += 4
+            end_color = [block[p]/255.0, block[p+1]/255.0, block[p+2]/255.0, block[p+3]/255.0]; p += 4
+            start_scale_x, p = Session._read_fixed(block, p, 3, 5, False)
+            start_scale_y, p = Session._read_fixed(block, p, 3, 5, False)
+            end_scale_x, p = Session._read_fixed(block, p, 3, 5, False)
+            end_scale_y, p = Session._read_fixed(block, p, 3, 5, False)
+            # Map to friendly web params
+            return {
+                "crc": crc,
+                "flags": flags,
+                "pattern": pattern,
+                "maxAge": max_age,
+                "startAge": start_age,
+                "innerAngle": inner_angle,
+                "outerAngle": outer_angle,
+                "burstRate": burst_rate,
+                "burstRadius": burst_radius,
+                "burstSpeedMin": burst_speed_min,
+                "burstSpeedMax": burst_speed_max,
+                "burstPartCount": burst_count,
+                "angularVelocity": ang_vel,
+                "accel": accel,
+                "partImageId": None if part_image_id == ZERO_UUID_STR else part_image_id,
+                "textureId": None if part_image_id == ZERO_UUID_STR else part_image_id,
+                "targetId": None if target_id == ZERO_UUID_STR else target_id,
+                "partFlags": part_flags,
+                "partMaxAge": part_max_age,
+                "startColor": start_color,
+                "endColor": end_color,
+                "startScale": [start_scale_x, start_scale_y],
+                "endScale": [end_scale_x, end_scale_y],
+            }
+        except Exception:
+            return None
+
+    @staticmethod
+    def _extract_texture_ids(te_blob, max_faces=32):
+        """Return list of per-face texture UUID strs from a TextureEntry blob."""
+        if not te_blob or len(te_blob) < 16:
+            return []
+        faces = Session._unpack_te_uuid_field(te_blob, max_faces)
+        if faces is None:
+            return []
+        out = []
+        for b in faces:
+            u = bytes_to_uuid(b)
+            out.append(None if u == ZERO_UUID_STR else u)
+        # trim trailing Nones for compactness but keep at least 1 if all None
+        while out and out[-1] is None:
+            out.pop()
+        return out
+
     def _handle_object_update_compressed(self, data, pos):
         pos += 8 + 2  # RegionHandle(U64) + TimeDilation(U16)
         num_objects = data[pos]; pos += 1
+        _log(f"ObjectUpdateCompressed {num_objects} objs")
         for _ in range(num_objects):
             flags_unused = struct.unpack_from("<I", data, pos)[0]; pos += 4  # UpdateFlags
             blob, pos = self._read_variable(data, pos, 2)
             try:
                 obj = self._parse_compressed_blob(blob)
-            except Exception:
+            except Exception as e:
+                _log(f"compressed parse error: {e}")
                 continue
             if obj:
                 self.objects[obj["localId"]] = obj
@@ -638,56 +1002,126 @@ class Session:
         # since those are already trustworthy and object dicts are
         # length-prefixed at the outer message level anyway.
         try:
-            obj["parentId"], obj["textureId"] = self._extract_compressed_extras(b, p)
+            extras = self._extract_compressed_extras(b, p)
+            obj["parentId"] = extras["parentId"]
+            obj["textureId"] = extras["textureId"]
+            obj["textureIds"] = extras["textureIds"]
+            # propagate particle if present
+            if extras.get("particle"):
+                obj["particle"] = extras["particle"]
+            # propagate shape hint if present (from extra params)
+            if extras.get("shape"):
+                obj["shape"] = extras["shape"]
         except Exception:
             obj["textureId"] = None
+            obj["textureIds"] = []
         return obj
 
     def _extract_compressed_extras(self, b, p):
-        """Returns (parentId, defaultTextureId). Position/rotation for
-        linked children and seated avatars are relative to this ParentID
-        (a local ID), not absolute -- capturing it lets the browser
-        reparent the mesh in the three.js scene graph, which composes
-        the relative transform (including rotation) for free."""
-        p += 4  # SpecialCode (flags bitfield)
-        flags = struct.unpack_from("<I", b, p - 4)[0]
-        p += 16  # Owner UUID
-        parent_id = 0
-        if flags & 0x80:
-            p += 12  # Omega (vec3)
-        if flags & 0x20:
-            parent_id = struct.unpack_from("<I", b, p)[0]
-            p += 4  # ParentID
-        if flags & 0x2:
-            p += 1  # TreeData
-        elif flags & 0x1:
-            p += 4  # redundant ScratchPadSize field on the wire
-            n = struct.unpack_from("<I", b, p)[0]; p += 4
-            p += n
-        if flags & 0x4:
-            _, p = self._read_cstring(b, p)  # hover Text
-            p += 4  # Color4U
-        if flags & 0x200:
-            _, p = self._read_cstring(b, p)  # MediaURL
-        if flags & 0x8:
-            p += 86  # legacy particle system block (fixed size)
-        num_params = b[p]; p += 1
-        for _ in range(num_params):
-            p += 2  # param_type
-            n = struct.unpack_from("<I", b, p)[0]; p += 4
-            p += n
-        if flags & 0x10:
-            p += 16 + 4 + 1 + 4  # SoundUUID, Gain, SoundFlags, SoundRadius
-        if flags & 0x100:
-            _, p = self._read_cstring(b, p)  # NameValue
-        te_len = struct.unpack_from("<I", b, p)[0]; p += 4
-        if te_len < 16:
-            return parent_id, None
-        return parent_id, bytes_to_uuid(b[p:p + 16])
+        """Returns dict with parentId, textureId, textureIds, particle, shape.
+        Position/rotation for linked children and seated avatars are relative
+        to ParentID, not absolute -- capturing it lets the browser reparent
+        the mesh in the three.js scene graph."""
+        # defensive: any truncation returns safe defaults instead of dropping the object
+        try:
+            if p + 4 > len(b):
+                return {"parentId": 0, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+            p += 4  # SpecialCode (flags bitfield)
+            flags = struct.unpack_from("<I", b, p - 4)[0]
+            if p + 16 > len(b):
+                return {"parentId": 0, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+            p += 16  # Owner UUID
+            parent_id = 0
+            if flags & 0x80:
+                if p + 12 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+                p += 12  # Omega (vec3)
+            if flags & 0x20:
+                if p + 4 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+                parent_id = struct.unpack_from("<I", b, p)[0]
+                p += 4  # ParentID
+            if flags & 0x2:
+                if p + 1 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+                p += 1  # TreeData
+            elif flags & 0x1:
+                if p + 8 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+                p += 4  # redundant ScratchPadSize field on the wire
+                n = struct.unpack_from("<I", b, p)[0]; p += 4
+                if p + n > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+                p += n
+            if flags & 0x4:
+                try:
+                    _, p = self._read_cstring(b, p)  # hover Text
+                except Exception:
+                    return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+                if p + 4 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+                p += 4  # Color4U
+            if flags & 0x200:
+                try:
+                    _, p = self._read_cstring(b, p)  # MediaURL
+                except Exception:
+                    return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+            particle = None
+            if flags & 0x8:
+                # legacy particle system block (fixed 86 bytes)
+                if p + 86 <= len(b):
+                    try:
+                        block = b[p:p+86]
+                        particle = self._parse_legacy_ps_block(block)
+                    except Exception:
+                        particle = None
+                    p += 86
+                else:
+                    # truncated particle block — skip what we can
+                    p = len(b)
+            shape = None
+            if p >= len(b):
+                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+            num_params = b[p]; p += 1
+            for _ in range(num_params):
+                if p + 6 > len(b): break
+                param_type = struct.unpack_from("<H", b, p)[0]; p += 2
+                n = struct.unpack_from("<I", b, p)[0]; p += 4
+                if p + n > len(b): break
+                # attempt to detect sculpt/mesh extra params for shape hint
+                try:
+                    if param_type == 0x30 and n >= 1:  # sculpt
+                        sculpt_type = b[p+1] if n>1 else 0
+                        shape = {1: "sphere", 2: "torus", 4: "cylinder"}.get(sculpt_type, "sphere")
+                    elif param_type == 0x53:
+                        shape = "mesh"
+                except Exception:
+                    pass
+                p += n
+            if flags & 0x10:
+                if p + 25 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+                p += 16 + 4 + 1 + 4  # SoundUUID, Gain, SoundFlags, SoundRadius
+            if flags & 0x100:
+                try:
+                    _, p = self._read_cstring(b, p)  # NameValue
+                except Exception:
+                    return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+            if p + 4 > len(b):
+                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+            te_len = struct.unpack_from("<I", b, p)[0]; p += 4
+            if te_len < 16 or p + te_len > len(b):
+                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+            texture_blob = b[p:p+te_len]
+            texture_ids = self._extract_texture_ids(texture_blob, 32)
+            texture_id = bytes_to_uuid(texture_blob[0:16]) if te_len >=16 else None
+            if texture_id == ZERO_UUID_STR:
+                texture_id = texture_ids[0] if texture_ids else None
+            return {"parentId": parent_id, "textureId": texture_id, "textureIds": texture_ids, "particle": particle, "shape": shape}
+        except Exception as e:
+            print(f"[bridge] _extract_compressed_extras truncated: {e}")
+            return {"parentId": 0, "textureId": None, "textureIds": [], "particle": None, "shape": None}
 
     @staticmethod
     def _read_cstring(b, p):
-        end = b.index(b"\x00", p)
+        try:
+            end = b.index(b"\x00", p)
+        except ValueError:
+            # no null terminator — treat rest as string and advance to end
+            return b[p:], len(b)
         return b[p:end], end + 1
 
     def _handle_object_update_full(self, data, pos):
@@ -695,6 +1129,7 @@ class Session:
         # binary blob (60 or 76 bytes, all F32, see llviewerobject.cpp).
         pos += 8 + 2
         num_objects = data[pos]; pos += 1
+        _log(f"ObjectUpdate full {num_objects} objs")
         for _ in range(num_objects):
             local_id = struct.unpack_from("<I", data, pos)[0]; pos += 4
             pos += 1  # State
@@ -711,6 +1146,18 @@ class Session:
             # PathScaleX/Y,PathShearX/Y(1*4) PathTwist,PathTwistBegin,
             # PathRadiusOffset,PathTaperX,PathTaperY,PathRevolutions,PathSkew(1*7)
             # ProfileBegin,ProfileEnd,ProfileHollow(2*3)
+            # keep path/profile for shape hint (box/cylinder/sphere)
+            path_curve = data[pos]; profile_curve = data[pos+1]
+            # shape mapping: square profile (0) + line path (0x10) -> box
+            # circle profile (1) -> sphere/cylinder; heuristic
+            shape = "box"
+            if profile_curve == 0x01:  # circle
+                if (path_curve & 0x0F) == 0x0A or path_curve in (0x20, 0x21):
+                    shape = "sphere"
+                else:
+                    shape = "cylinder"
+            elif profile_curve == 0x02:
+                shape = "prism"
             pos += 2 + 4 + 4 + 7 + 6
             _te, pos = self._read_variable(data, pos, 2)   # TextureEntry
             _ta, pos = self._read_variable(data, pos, 1)   # TextureAnim
@@ -721,6 +1168,25 @@ class Session:
             _mu, pos = self._read_variable(data, pos, 1)   # MediaURL
             _ps, pos = self._read_variable(data, pos, 1)   # PSBlock
             _ep, pos = self._read_variable(data, pos, 1)   # ExtraParams
+            # check sculpt/mesh in ExtraParams for override
+            if _ep:
+                # ExtraParams is a packed list of {type U16, data}; scan for sculpt(0x30)/mesh(0x53)
+                try:
+                    ep_p = 0
+                    ep_count = _ep[0]
+                    ep_p = 1
+                    for _ in range(ep_count):
+                        if ep_p+6 > len(_ep): break
+                        ptype = struct.unpack_from("<H", _ep, ep_p)[0]; ep_p+=2
+                        sz = struct.unpack_from("<I", _ep, ep_p)[0]; ep_p+=4
+                        if ptype == 0x30 and sz >= 2:
+                            sculpt_type = _ep[ep_p+1] if ep_p+1 < len(_ep) else 0
+                            shape = {1: "sphere", 2: "torus", 4: "cylinder"}.get(sculpt_type, "sphere")
+                        elif ptype == 0x53:
+                            shape = "mesh"
+                        ep_p += sz
+                except Exception:
+                    pass
             pos += 16 + 16 + 4 + 1 + 4  # Sound, OwnerID, Gain, Flags, Radius
             pos += 1 + 12 + 12  # JointType, JointPivot, JointAxisOrAnchor
             position, rot = [0, 0, 0], [0, 0, 0, 1]
@@ -736,6 +1202,7 @@ class Session:
                 "isAvatar": pcode == PCODE_AVATAR,
                 "isSelf": full_id == self.agent_id,
                 "parentId": parent_id,
+                "shape": shape,
             }
             # Avatars (and any object new/edited within the last 5min, or
             # physical/attached/mesh) arrive here rather than over
@@ -744,6 +1211,18 @@ class Session:
             # actively in view, not a rare fallback.
             if not obj["isAvatar"] and len(_te) >= 16:
                 obj["textureId"] = bytes_to_uuid(_te[0:16])
+                obj["textureIds"] = self._extract_texture_ids(_te, 32)
+            # particle system in PSBlock variable
+            if len(_ps) > 0:
+                particle = self._parse_legacy_ps_block(_ps) if len(_ps) == 86 else None
+                # for variable new-format PSBlock, try generic parse by extracting first 86 if larger
+                if particle is None and len(_ps) >= 86:
+                    particle = self._parse_legacy_ps_block(_ps[:86])
+                if particle is None and len(_ps) > 0:
+                    # fallback: generic flag so frontend still shows something
+                    particle = {"hasParticles": True, "rawLen": len(_ps)}
+                if particle:
+                    obj["particle"] = particle
             self.objects[local_id] = obj
             asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
 
@@ -784,6 +1263,7 @@ class Session:
         num = data[pos]; pos += 1
         for _ in range(num):
             local_id = struct.unpack_from("<I", data, pos)[0]; pos += 4
+            _log(f"kill object localId={local_id}")
             self.objects.pop(local_id, None)
             asyncio.ensure_future(self.to_browser({"type": "kill", "localId": local_id}))
 
@@ -847,6 +1327,7 @@ async def serve_static(path, writer):
     ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
     header = (
         f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n"
+        f"Cache-Control: no-store\r\n"
         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
     ).encode()
     writer.write(header + body)
@@ -876,18 +1357,23 @@ async def serve_texture(texture_id, writer):
     if png is None:
         session = LAST_LOGGED_IN_SESSION
         if not session or not session.get_texture_url:
+            _log(f"texture miss {texture_id[:8]} no CAPS yet -> 503")
             writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
+        _log(f"texture fetch {texture_id[:8]}...")
         loop = asyncio.get_event_loop()
         try:
             png = await loop.run_in_executor(None, _fetch_and_decode_texture, session.get_texture_url, texture_id)
+            _log(f"texture ok {texture_id[:8]} {len(png)} bytes")
         except Exception as e:
-            print(f"[bridge] texture fetch failed for {texture_id}: {e}")
+            _log(f"texture fetch failed for {texture_id}: {e}")
             writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
         TEXTURE_PNG_CACHE[texture_id] = png
+    else:
+        _log(f"texture cache hit {texture_id[:8]}")
     header = (
         f"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
         f"Cache-Control: max-age=86400\r\nContent-Length: {len(png)}\r\nConnection: close\r\n\r\n"
@@ -969,51 +1455,61 @@ async def handle_conn(reader, writer):
 
 async def handle_ws_client(reader, writer):
     ws = WSConn(writer)
+    peer = writer.get_extra_info('peername')
+    _log(f"browser connected {peer}")
     loop = asyncio.get_event_loop()
     session = Session(ws, loop)
-    print("[bridge] browser connected")
     try:
         while True:
             msg = await ws_recv(reader)
             if msg is None:
+                _log("browser ws close")
                 break
             try:
                 cmd = json.loads(msg)
             except json.JSONDecodeError:
+                _log(f"ws recv invalid json: {msg[:120]}")
                 continue
+            _log(f"ws recv type={cmd.get('type')} from {peer}")
             try:
                 await dispatch(session, cmd)
             except Exception as e:
-                print(f"[bridge] dispatch error for {cmd.get('type')}: {e}")
+                _log(f"dispatch error for {cmd.get('type')}: {e}")
                 await session.to_browser({"type": "error", "message": str(e)})
-    except (asyncio.IncompleteReadError, ConnectionResetError):
-        pass
+    except (asyncio.IncompleteReadError, ConnectionResetError) as e:
+        _log(f"browser disconnected (net error): {e}")
     finally:
         await session.logout()
         writer.close()
-        print("[bridge] browser disconnected")
+        _log(f"browser disconnected {peer}")
 
 
 async def dispatch(session: Session, cmd: dict):
     t = cmd.get("type")
     if t == "login":
+        _log(f"dispatch login {cmd.get('first')} {cmd.get('last')} @ {cmd.get('loginUri')}")
         await session.do_login(cmd["loginUri"], cmd["first"], cmd["last"], cmd["passwd"])
     elif t == "chat":
+        _log(f"dispatch chat '{cmd.get('message','')[:40]}'")
         await session.send_chat(cmd.get("message", ""), cmd.get("channel", 0))
     elif t == "move":
         session.keys = int(cmd.get("keys", 0))
         session.yaw = float(cmd.get("yaw", 0.0))
     elif t == "touch":
+        _log(f"dispatch touch {cmd.get('localId')}")
         await session.send_touch(int(cmd["localId"]))
     elif t == "sit":
+        _log(f"dispatch sit {cmd.get('fullId')}")
         await session.send_sit(cmd["fullId"])
     elif t == "stand":
+        _log("dispatch stand")
         await session.send_stand()
 
 
 async def main():
+    _log(f"starting bridge on http://0.0.0.0:{PORT}/")
     server = await asyncio.start_server(handle_conn, "0.0.0.0", PORT)
-    print(f"[bridge] serving page + websocket on http://0.0.0.0:{PORT}/")
+    _log(f"serving page + websocket on http://0.0.0.0:{PORT}/")
     async with server:
         await server.serve_forever()
 

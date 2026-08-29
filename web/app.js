@@ -92,10 +92,19 @@ scene.add(ground);
 
 const water = new THREE.Mesh(
   new THREE.PlaneGeometry(6000, 6000),
-  // depthWrite:false so this large, roughly-terrain-height plane blends on
-  // top of the real terrain mesh instead of z-fighting it wherever the two
-  // are close in height (visible as flickering transparent stripes)
-  new THREE.MeshStandardMaterial({ color: 0x2a7bb3, transparent: true, depthWrite: false, opacity: 0.78, roughness: 0.22, metalness: 0.08, side: THREE.DoubleSide })
+  // depthWrite:false keeps this large, roughly-terrain-height plane from
+  // occluding things behind it, but the depth *test* still runs -- wherever
+  // undulating real terrain crosses this flat sea-level plane, the two
+  // surfaces are momentarily coplanar and the GPU flickers pixel-by-pixel
+  // between them (classic z-fighting, seen as transparent/opaque stripes
+  // along the shoreline). polygonOffset biases water's tested depth just
+  // far enough that ties resolve to the terrain every time, killing the
+  // flicker with no visible shoreline change.
+  new THREE.MeshStandardMaterial({
+    color: 0x2a7bb3, transparent: true, depthWrite: false, opacity: 0.78,
+    roughness: 0.22, metalness: 0.08, side: THREE.DoubleSide,
+    polygonOffset: true, polygonOffsetFactor: 4, polygonOffsetUnits: 4,
+  })
 );
 water.rotation.x = -Math.PI / 2;
 scene.add(water);
@@ -108,10 +117,17 @@ skyRim.position.y = -50; scene.add(skyRim);
 let worldFloorY = 18; // fallback terrain guess, used only until real terrain patches arrive
 let waterHeight = 18; // sea level — comes from the region handshake, independent of terrain
 let haveRealWaterHeight = false;
+let minTerrainHeight = null; // lowest height seen across all loaded real patches
 function repositionGroundWater() {
-  // flat placeholder island, ~0.8m above sea; used only before real terrain data arrives
   water.position.y = waterHeight;
-  if (ground.parent) ground.position.y = worldFloorY + 0.8;
+  // Before any real terrain arrives, `ground` acts as the visible flat
+  // placeholder island. Once real patches start streaming in it stays in
+  // the scene (see applyTerrainPatch) but drops below the lowest real
+  // terrain seen so far, so loaded patches always render in front of it --
+  // it only becomes visible again through a genuine gap where a patch
+  // hasn't streamed in yet, giving a plausible ground plane instead of a
+  // hole showing bare sky/water.
+  ground.position.y = minTerrainHeight === null ? worldFloorY + 0.8 : minTerrainHeight - 2;
   skyRim.position.y = waterHeight - 60;
   if (window.debugCube) window.debugCube.position.y = worldFloorY + 2.5;
 }
@@ -122,8 +138,11 @@ repositionGroundWater();
 // (see bridge.py's DCT patch decoder). Each patch covers a size×size
 // meter square of the region; patches stream in over time, each building
 // its own small mesh so terrain of any region size renders progressively
-// without needing to know the full region extent up front. Once the
-// first real patch arrives, the flat placeholder `ground` is removed.
+// without needing to know the full region extent up front. The flat
+// placeholder `ground` is never removed -- it drops below the real terrain
+// once any arrives (see repositionGroundWater) and stays as a fallback
+// floor for any patch that hasn't streamed in yet, instead of leaving a
+// hole showing bare sky/water there.
 // --------------------------------------------------------------------
 let terrainPatchSize = 16;
 const terrainPatches = new Map();   // "pi,pj" -> {pi,pj,size,heights}
@@ -164,18 +183,56 @@ function buildTerrainPatchGeometry(pi, pj, size, heights) {
   return geo;
 }
 
+// Each patch computes geo.computeVertexNormals() from only its own
+// triangles, so a vertex shared with a neighboring patch's edge gets two
+// independently-computed normals -- close, but rarely identical -- and the
+// difference reads as a faint (or, at grazing sun angles, not-so-faint)
+// lighting-discontinuity line running along every patch seam. Since both
+// patches already carry the exact same edge vertex *positions* (see
+// buildTerrainPatchGeometry's comment on step sizing), the shared vertices
+// can be identified by grid row/column and their normals averaged and
+// written back into both geometries so the seam disappears.
+function stitchTerrainNormals(pi, pj, size) {
+  const mine = terrainMeshes.get(`${pi},${pj}`);
+  if (!mine) return;
+  const myNorm = mine.geometry.attributes.normal;
+
+  function blend(otherKey, mineIndexAt, otherIndexAt) {
+    const other = terrainMeshes.get(otherKey);
+    if (!other || other.geometry.userData.size !== size) return;
+    const otherNorm = other.geometry.attributes.normal;
+    for (let k = 0; k < size; k++) {
+      const a = mineIndexAt(k), b = otherIndexAt(k);
+      const ax = myNorm.getX(a), ay = myNorm.getY(a), az = myNorm.getZ(a);
+      const bx = otherNorm.getX(b), by = otherNorm.getY(b), bz = otherNorm.getZ(b);
+      let nx = ax + bx, ny = ay + by, nz = az + bz;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len; ny /= len; nz /= len;
+      myNorm.setXYZ(a, nx, ny, nz);
+      otherNorm.setXYZ(b, nx, ny, nz);
+    }
+    otherNorm.needsUpdate = true;
+  }
+
+  blend(`${pi + 1},${pj}`, (k) => k * size + (size - 1), (k) => k * size + 0);           // east edge
+  blend(`${pi - 1},${pj}`, (k) => k * size + 0, (k) => k * size + (size - 1));           // west edge
+  blend(`${pi},${pj + 1}`, (k) => (size - 1) * size + k, (k) => 0 * size + k);           // north edge
+  blend(`${pi},${pj - 1}`, (k) => 0 * size + k, (k) => (size - 1) * size + k);           // south edge
+  myNorm.needsUpdate = true;
+}
+
 function applyTerrainPatch(msg) {
   const key = `${msg.pi},${msg.pj}`;
   terrainPatchSize = msg.size;
   terrainPatches.set(key, { pi: msg.pi, pj: msg.pj, size: msg.size, heights: msg.heights });
 
-  if (ground.parent) {
-    // first real terrain data — the flat placeholder has done its job
-    scene.remove(ground);
-  }
+  const patchMinY = Math.min(...msg.heights);
+  minTerrainHeight = minTerrainHeight === null ? patchMinY : Math.min(minTerrainHeight, patchMinY);
+  repositionGroundWater();
 
   let mesh = terrainMeshes.get(key);
   const geo = buildTerrainPatchGeometry(msg.pi, msg.pj, msg.size, msg.heights);
+  geo.userData.size = msg.size;
   if (mesh) {
     mesh.geometry.dispose();
     mesh.geometry = geo;
@@ -185,6 +242,7 @@ function applyTerrainPatch(msg) {
     terrainMeshes.set(key, mesh);
     terrainGroup.add(mesh);
   }
+  stitchTerrainNormals(msg.pi, msg.pj, msg.size);
 }
 
 function sampleHeightsBilinear(heights, size, fx, fy) {
@@ -230,22 +288,52 @@ const playerPos = new THREE.Vector3(0, 20, 0);
 // --------------------------------------------------------------------
 // Texture handling — per-face + baked avatars
 // --------------------------------------------------------------------
-const textureLoader = new THREE.TextureLoader();
-const textureCache = new Map();
-function loadTexture(textureId) {
+const textureCache = new Map(); // textureId -> THREE.Texture (may still be loading)
+
+// bridge.py answers /texture/<id> with 503 whenever the GetTexture CAPS
+// negotiation (which races the AvatarAppearance/ObjectUpdate messages that
+// trigger these fetches) hasn't finished yet -- a "not ready", not a real
+// failure (see bridge.py's own "no CAPS yet -> 503" comment). THREE.TextureLoader
+// has no retry, so that transient 503 used to permanently wedge the texture
+// (and, since materials had already been given the broken/imageless texture
+// as their .map, every load failure showed as a solid black mesh -- an
+// unset map falls back to the material's base color instead). This loader
+// retries with backoff and only hands the texture to a consumer once an
+// image has actually decoded.
+function loadTexture(textureId, onReady) {
   if (!textureId || textureId === '00000000-0000-0000-0000-000000000000') return null;
   let tex = textureCache.get(textureId);
-  if (tex) return tex;
-  tex = textureLoader.load(`/texture/${textureId}`,
-    (t) => { t.colorSpace = THREE.SRGBColorSpace; t.needsUpdate = true; },
-    undefined,
-    () => { tex.image = null; }
-  );
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
-  textureCache.set(textureId, tex);
+  if (!tex) {
+    tex = new THREE.Texture();
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = 4;
+    tex.userData = { ready: false, waiters: [] };
+    textureCache.set(textureId, tex);
+    fetchTextureImage(textureId, tex);
+  }
+  if (onReady) {
+    if (tex.userData.ready) onReady(tex);
+    else tex.userData.waiters.push(onReady);
+  }
   return tex;
+}
+
+function fetchTextureImage(textureId, tex, attempt = 0) {
+  const img = new Image();
+  img.onload = () => {
+    tex.image = img;
+    tex.needsUpdate = true;
+    tex.userData.ready = true;
+    for (const cb of tex.userData.waiters) cb(tex);
+    tex.userData.waiters.length = 0;
+  };
+  img.onerror = () => {
+    if (attempt >= 10) return;
+    const delay = Math.min(500 * 1.6 ** attempt, 8000);
+    setTimeout(() => fetchTextureImage(textureId, tex, attempt + 1), delay);
+  };
+  img.src = `/texture/${textureId}`;
 }
 
 // --------------------------------------------------------------------
@@ -325,11 +413,48 @@ function loadAvatarPartGeometry(part) {
       geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(data.normal), 3));
       geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(data.uv), 2));
       geo.setIndex(data.index);
+      // Real per-vertex skin data extracted from the .llm files (see
+      // scripts/content_tools/extract_avatar_web.py) -- a genuine 2-bone
+      // blend skin, same as the C++ viewer itself uses, not an approximation.
+      if (data.skinIndex && data.skinWeight) {
+        geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(data.skinIndex, 4));
+        geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(data.skinWeight, 4));
+        geo.userData.jointNames = data.jointNames;
+      }
       geo.userData.shared = true; // dispose-guards below must never free this
       return geo;
     });
   avatarPartCache.set(part, p);
   return p;
+}
+
+// Avatar skeleton (from avatar_skeleton.xml -- see extract_avatar_web.py):
+// { order: [jointName...] (parents before children), joints: { name: {parent, pos} } }.
+// Fetched once and shared; each avatar instance builds its own THREE.Bone
+// tree from it (poses are per-instance, geometry/skeleton topology isn't).
+let skeletonDataPromise = null;
+function loadSkeletonData() {
+  if (!skeletonDataPromise) skeletonDataPromise = fetch('/avatar_data/skeleton.json').then((r) => r.json());
+  return skeletonDataPromise;
+}
+
+function buildBoneHierarchy(skeletonData) {
+  const byName = new Map();
+  for (const name of skeletonData.order) {
+    const bone = new THREE.Bone();
+    bone.name = name;
+    const [x, y, z] = skeletonData.joints[name].pos;
+    bone.position.set(x, y, z);
+    byName.set(name, bone);
+  }
+  let root = null;
+  for (const name of skeletonData.order) {
+    const parent = skeletonData.joints[name].parent;
+    if (parent) byName.get(parent).add(byName.get(name));
+    else root = byName.get(name);
+  }
+  root.updateMatrixWorld(true);
+  return { root, byName };
 }
 
 function makeAvatarMesh(skinColor, sex = 'U') {
@@ -353,14 +478,6 @@ function makeAvatarMesh(skinColor, sex = 'U') {
   const irisMat = new THREE.MeshStandardMaterial({ color: 0x4a7a96, roughness: 0.3 });
   const pupilMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.2 });
 
-  // Rigid three-part hierarchy: lowerGroup is the fixed "planted" part;
-  // upperGroup (with headGroup nested inside it) can bob/lean a little
-  // for a walking illusion. No per-limb articulation without a real
-  // skeleton/skin-weight system, which is a bigger follow-up.
-  const lowerGroup = new THREE.Group();
-  const upperGroup = new THREE.Group();
-  const headGroup = new THREE.Group();
-  upperGroup.add(headGroup);
   // The real mesh's "forward" (face direction) lands on the remapped local
   // +X axis (confirmed from avatar_skeleton.xml: the nose/face sit at
   // increasing sim-X), but this app's movement/camera code treats -Z as
@@ -368,72 +485,129 @@ function makeAvatarMesh(skinColor, sex = 'U') {
   // faces the same way the camera/movement direction does.
   const bodyGroup = new THREE.Group();
   bodyGroup.rotation.y = Math.PI / 2;
-  bodyGroup.add(lowerGroup, upperGroup);
   group.add(bodyGroup);
 
+  const ud = { isRealAvatar: true, headMat, upperMat, lowerMat, hairMat, sex, bones: null, ready: false };
+  group.userData = ud;
+
   Promise.all([
+    loadSkeletonData(),
     loadAvatarPartGeometry('head'),
     loadAvatarPartGeometry('upper_body'),
     loadAvatarPartGeometry('lower_body'),
-  ]).then(([headGeo, upperGeo, lowerGeo]) => {
-    const headMesh = new THREE.Mesh(headGeo, headMat);
-    headMesh.castShadow = true; headMesh.receiveShadow = true;
-    headGroup.add(headMesh);
-    const upperMesh = new THREE.Mesh(upperGeo, upperMat);
-    upperMesh.castShadow = true; upperMesh.receiveShadow = true;
-    upperGroup.add(upperMesh);
-    const lowerMesh = new THREE.Mesh(lowerGeo, lowerMat);
-    lowerMesh.castShadow = true; lowerMesh.receiveShadow = true;
-    lowerGroup.add(lowerMesh);
-  }).catch((err) => console.error('[avatar] failed to load real body mesh', err));
+  ]).then(([skelData, headGeo, upperGeo, lowerGeo]) => {
+    const { root, byName } = buildBoneHierarchy(skelData);
+    bodyGroup.add(root);
 
-  // Real hair/eye meshes aren't extracted yet -- keep a simple procedural
-  // hair cap + eyeballs positioned from the skeleton's known joint offsets
-  // (see avatar_data/joints.json / mEyeLeft/mEyeRight in avatar_skeleton.xml).
-  const hairGeo = new THREE.SphereGeometry(0.105, 20, 14, 0, Math.PI*2, 0, Math.PI*0.6);
-  const hair = new THREE.Mesh(hairGeo, hairMat);
-  hair.position.set(-0.02, 1.79, 0.0);
-  hair.castShadow = true;
-  headGroup.add(hair);
+    function makeSkinned(geo, mat) {
+      const bones = geo.userData.jointNames.map((n) => byName.get(n));
+      const mesh = new THREE.SkinnedMesh(geo, mat);
+      mesh.castShadow = true; mesh.receiveShadow = true;
+      mesh.bind(new THREE.Skeleton(bones));
+      return mesh;
+    }
+    bodyGroup.add(makeSkinned(headGeo, headMat));
+    bodyGroup.add(makeSkinned(upperGeo, upperMat));
+    bodyGroup.add(makeSkinned(lowerGeo, lowerMat));
 
-  const eyeWhiteGeo = new THREE.SphereGeometry(0.014, 10, 8);
-  const irisGeo = new THREE.SphereGeometry(0.007, 8, 6);
-  const pupilGeo = new THREE.SphereGeometry(0.0035, 6, 4);
-  function makeEye(z) {
-    const g = new THREE.Group(); g.position.set(0.073, 1.762, z);
-    const white = new THREE.Mesh(eyeWhiteGeo, eyeWhiteMat); white.castShadow = true; g.add(white);
-    const iris = new THREE.Mesh(irisGeo, irisMat); iris.position.x = 0.010; g.add(iris);
-    const pupil = new THREE.Mesh(pupilGeo, pupilMat); pupil.position.x = 0.013; g.add(pupil);
-    return g;
-  }
-  const eyeL = makeEye(-0.036);
-  const eyeR = makeEye(0.036);
-  headGroup.add(eyeL, eyeR);
+    // Hair/eyes hang off the real mSkull/mEyeLeft/mEyeRight joints now
+    // (present in avatar_skeleton.xml) instead of hand-tuned absolute
+    // offsets -- local offsets below were reverse-derived from the old
+    // absolute placements to keep the same look.
+    const hairGeo = new THREE.SphereGeometry(0.105, 20, 14, 0, Math.PI*2, 0, Math.PI*0.6);
+    const hair = new THREE.Mesh(hairGeo, hairMat);
+    hair.position.set(0.005, 0.028, 0);
+    hair.castShadow = true;
+    byName.get('mSkull').add(hair);
 
-  group.userData = {
-    isRealAvatar: true,
-    headMat, upperMat, lowerMat, hairMat,
-    headGroup, upperGroup, lowerGroup, hair,
-    sex,
-  };
+    const eyeWhiteGeo = new THREE.SphereGeometry(0.014, 10, 8);
+    const irisGeo = new THREE.SphereGeometry(0.007, 8, 6);
+    const pupilGeo = new THREE.SphereGeometry(0.0035, 6, 4);
+    function makeEye(jointName) {
+      const bone = byName.get(jointName);
+      const white = new THREE.Mesh(eyeWhiteGeo, eyeWhiteMat); white.castShadow = true; bone.add(white);
+      const iris = new THREE.Mesh(irisGeo, irisMat); iris.position.x = 0.010; bone.add(iris);
+      const pupil = new THREE.Mesh(pupilGeo, pupilMat); pupil.position.x = 0.013; bone.add(pupil);
+    }
+    makeEye('mEyeLeft');
+    makeEye('mEyeRight');
+
+    ud.bones = byName;
+    ud.rootBone = root;
+    ud.ready = true;
+  }).catch((err) => console.error('[avatar] failed to load real skinned body mesh', err));
+
   return group;
+}
+
+// --------------------------------------------------------------------
+// Procedural pose -- real bone rotations now that the mesh is genuinely
+// skinned (see makeAvatarMesh), not the old rigid torso-bob illusion.
+// Bind pose is the SL T-pose. Per skeleton.json (avatar_skeleton.xml),
+// the shoulder->elbow local offset is (0,0,-0.248) on the left but
+// (0,0,+0.248) on the right -- the rig is built mirror-image, not with
+// identical local axes on both sides -- so the local-X rotation that
+// swings the arm from "out to the side" down to "hanging down" has to be
+// -90 degrees on the left and +90 on the right; using the same sign on
+// both (an early version of this code did) sent one arm down and flung
+// the other one straight up. The relative L/R phase offsets added on top
+// for the walk swing don't need mirroring themselves -- verified visually
+// (see conversation) that a positive delta on both sides already moves
+// them in opposite real-world directions, which is what a natural
+// opposite-arm swing needs. Hip/knee (leg) offsets are NOT mirrored this
+// way (both legs hang along local -Y), so they need no such correction.
+// --------------------------------------------------------------------
+const SHOULDER_DOWN_L = -Math.PI / 2;
+const SHOULDER_DOWN_R = Math.PI / 2;
+
+function poseAvatar(bones, phase, mode) {
+  const shoulderL = bones.get('mShoulderLeft'), shoulderR = bones.get('mShoulderRight');
+  const elbowL = bones.get('mElbowLeft'), elbowR = bones.get('mElbowRight');
+  const hipL = bones.get('mHipLeft'), hipR = bones.get('mHipRight');
+  const kneeL = bones.get('mKneeLeft'), kneeR = bones.get('mKneeRight');
+  const chest = bones.get('mChest');
+  if (!shoulderL || !shoulderR) return;
+
+  if (mode === 'walk') {
+    const swing = Math.sin(phase);
+    // arms swing opposite the same-side leg, elbows bend a bit on the
+    // forward swing so the arc doesn't look like a stiff pendulum
+    shoulderL.rotation.x = SHOULDER_DOWN_L + swing * 0.5;
+    shoulderR.rotation.x = SHOULDER_DOWN_R - swing * 0.5;
+    elbowL.rotation.x = 0.15 + Math.max(0, -swing) * 0.35;
+    elbowR.rotation.x = -(0.15 + Math.max(0, swing) * 0.35);
+    hipL.rotation.x = -swing * 0.55;
+    hipR.rotation.x = swing * 0.55;
+    kneeL.rotation.x = Math.max(0, swing) * 0.8;
+    kneeR.rotation.x = Math.max(0, -swing) * 0.8;
+    if (chest) chest.rotation.x = Math.abs(swing) * 0.04;
+  } else if (mode === 'fly') {
+    shoulderL.rotation.x = SHOULDER_DOWN_L * 0.35;
+    shoulderR.rotation.x = SHOULDER_DOWN_R * 0.35;
+    elbowL.rotation.x = 0.3;
+    elbowR.rotation.x = -0.3;
+    hipL.rotation.x = hipR.rotation.x = -0.2;
+    kneeL.rotation.x = kneeR.rotation.x = 0.15;
+    if (chest) chest.rotation.x = 0.35;
+  } else {
+    // idle: relaxed hang, gentle breathing sway
+    const breathe = Math.sin(phase * 0.35) * 0.01;
+    shoulderL.rotation.x = SHOULDER_DOWN_L + breathe;
+    shoulderR.rotation.x = SHOULDER_DOWN_R + breathe;
+    elbowL.rotation.x = 0.1;
+    elbowR.rotation.x = -0.1;
+    hipL.rotation.x = hipR.rotation.x = 0;
+    kneeL.rotation.x = kneeR.rotation.x = 0;
+    if (chest) chest.rotation.x = breathe * 0.5;
+  }
 }
 
 function applyBakedTextures(mesh, tex) {
   if (!mesh.userData.isRealAvatar) return;
   const { headMat, upperMat, lowerMat } = mesh.userData;
-  if (tex.head) {
-    const t = loadTexture(tex.head);
-    if (t) { headMat.map = t; headMat.needsUpdate = true; }
-  }
-  if (tex.upper) {
-    const t = loadTexture(tex.upper);
-    if (t) { upperMat.map = t; upperMat.needsUpdate = true; }
-  }
-  if (tex.lower) {
-    const t = loadTexture(tex.lower);
-    if (t) { lowerMat.map = t; lowerMat.needsUpdate = true; }
-  }
+  if (tex.head) loadTexture(tex.head, (t) => { headMat.map = t; headMat.needsUpdate = true; });
+  if (tex.upper) loadTexture(tex.upper, (t) => { upperMat.map = t; upperMat.needsUpdate = true; });
+  if (tex.lower) loadTexture(tex.lower, (t) => { lowerMat.map = t; lowerMat.needsUpdate = true; });
 }
 
 const avatarMeshByFullId = new Map();
@@ -451,6 +625,7 @@ let selfAvatarMesh = makeAvatarMesh(0x4a90d9, selectedSex);
 scene.add(selfAvatarMesh);
 window.selfAvatarMesh = selfAvatarMesh; // expose for console
 window.scene = scene;
+window.camera = camera;
 if (sexEl) {
   sexEl.value = selectedSex;
   sexEl.addEventListener('change', () => {
@@ -597,6 +772,16 @@ function upsertObject(msg) {
   if (mesh.parent !== desiredParent) desiredParent.add(mesh);
 
   const pos = simToThree(msg.pos);
+  if (isAvatar) {
+    // ObjectUpdate/Compressed position for avatars is reported near pelvis
+    // height (see llvoavatar.cpp: root_pos.z -= 0.5*bodySize - pelvisToFoot
+    // before the real viewer places the avatar), but our body mesh's local
+    // origin is at the feet. Without this correction every other avatar's
+    // feet/legs/torso sink underground, leaving only the head visible above
+    // the terrain. Matches the offset already assumed for the self avatar's
+    // ground placement above (worldFloorY = ... - 0.8).
+    pos.y -= 0.8;
+  }
   mesh.position.copy(pos);
   if (msg.rot) {
     mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
@@ -903,6 +1088,11 @@ const CTRL_UP_POS = 0x10, CTRL_UP_NEG = 0x20, CTRL_FLY = 0x2000;
 const TURN_RATE = 2.2;
 
 const keyState = { w: false, a: false, s: false, d: false, space: false, shift: false, pgdn: false };
+// Held mouse buttons drive movement while pointer-locked, SL-style: left
+// alone walks forward, right alone walks backward, and (matching SL's own
+// convention) both held together always means forward, overriding the lone
+// right-button backward.
+const mouseState = { left: false, right: false };
 let flying = false;
 let yawEuler = 0, pitchEuler = 0;
 
@@ -923,12 +1113,28 @@ renderer.domElement.addEventListener('dblclick', (e) => {
     e.preventDefault();
   }
 });
-// right-click also touches
+// While playing (pointer locked) the right mouse button drives backward
+// walk instead of touching, so suppress both the touch-on-right-click and
+// the browser's own context menu; the un-locked inspection flow (mouse-pick
+// before clicking into the view) still uses right-click to touch.
 renderer.domElement.addEventListener('contextmenu', (e) => {
+  if (document.pointerLockElement === renderer.domElement) {
+    e.preventDefault();
+    return;
+  }
   if (selectedLocalId != null && loggedIn) {
     send({ type: 'touch', localId: selectedLocalId });
     e.preventDefault();
   }
+});
+renderer.domElement.addEventListener('mousedown', (e) => {
+  if (document.pointerLockElement !== renderer.domElement) return;
+  if (e.button === 0) { mouseState.left = true; e.preventDefault(); }
+  else if (e.button === 2) { mouseState.right = true; e.preventDefault(); }
+});
+window.addEventListener('mouseup', (e) => {
+  if (e.button === 0) mouseState.left = false;
+  else if (e.button === 2) mouseState.right = false;
 });
 
 document.addEventListener('mousemove', (e) => {
@@ -970,6 +1176,10 @@ window.addEventListener('keyup', (e) => {
 window.addEventListener('blur', () => {
   keyState.w = keyState.a = keyState.s = keyState.d = false;
   keyState.space = keyState.shift = keyState.pgdn = false;
+  mouseState.left = mouseState.right = false;
+});
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement !== renderer.domElement) mouseState.left = mouseState.right = false;
 });
 document.getElementById('stand-btn').addEventListener('click', () => send({ type: 'stand' }));
 // toolbar touch/sit buttons (added dynamically if not exist)
@@ -1093,8 +1303,13 @@ function animate() {
       ? new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitchEuler, yawEuler, 0, 'YXZ'))
       : new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(0, yawEuler, 0));
     const move = new THREE.Vector3();
-    if (keyState.w) move.add(forward);
-    if (keyState.s) move.sub(forward);
+    // both mouse buttons held together always means forward (matches SL's
+    // own both-buttons-down convention), so it overrides a lone right-button
+    // backward rather than the two canceling out.
+    const mouseForward = mouseState.left || (mouseState.left && mouseState.right);
+    const mouseBackward = mouseState.right && !mouseState.left;
+    if (keyState.w || mouseForward) move.add(forward);
+    if (keyState.s || mouseBackward) move.sub(forward);
     isMoving = move.lengthSq() > 0;
     if (isMoving) {
       move.normalize().multiplyScalar(MOVE_SPEED * dt);
@@ -1120,32 +1335,23 @@ function animate() {
 
     selfAvatarMesh.position.copy(playerPos);
     selfAvatarMesh.rotation.y = yawEuler;
-    // The real body mesh is a rigid lower/upper split with no per-limb
-    // skeleton, so "walking" is approximated as a torso bob/lean on the
-    // upper body (legs stay planted) rather than swinging individual limbs.
-    if (selfAvatarMesh.userData.isRealAvatar) {
-      const ud = selfAvatarMesh.userData;
-      if (isMoving && !flying) {
-        const s = Math.sin(walkPhase);
-        ud.upperGroup.rotation.x = s * 0.05;
-        ud.upperGroup.position.y = Math.abs(Math.sin(walkPhase * 2)) * 0.02;
-      } else if (flying) {
-        ud.upperGroup.rotation.x = 0.35;
-        ud.upperGroup.position.y = 0;
-      } else {
-        // idle breathing
-        const b = Math.sin(clock.elapsedTime * 1.2) * 0.01;
-        ud.upperGroup.rotation.x *= 0.9;
-        ud.upperGroup.position.y = b;
-      }
+    if (selfAvatarMesh.userData.ready) {
+      const mode = flying ? 'fly' : (isMoving ? 'walk' : 'idle');
+      poseAvatar(selfAvatarMesh.userData.bones, walkPhase, mode);
     }
 
-    // animate other avatars similarly if moving (approx by position delta)
+    // Other avatars: no server-side velocity is sent over this bridge, so
+    // movement (for picking walk vs. idle pose) is inferred from how far
+    // they've moved since the last frame.
     for (const [lid, mesh] of objectMeshes) {
       const st = objectState.get(lid);
-      if (st?.isAvatar && mesh.userData.isRealAvatar) {
-        mesh.userData.upperGroup.position.y = Math.sin(clock.elapsedTime*1.1 + lid*0.5)*0.01;
-      }
+      if (!st?.isAvatar || !mesh.userData.ready) continue;
+      const ud = mesh.userData;
+      const moved = ud._lastPos ? mesh.position.distanceTo(ud._lastPos) : 0;
+      ud._lastPos = (ud._lastPos || new THREE.Vector3()).copy(mesh.position);
+      const otherMoving = moved > 0.005;
+      ud._walkPhase = (ud._walkPhase || 0) + (otherMoving ? dt * 8 : 0);
+      poseAvatar(ud.bones, ud._walkPhase, otherMoving ? 'walk' : 'idle');
     }
 
     const lookTarget = playerPos.clone();
@@ -1162,8 +1368,8 @@ function animate() {
     if (sendTimer > 0.1) {
       sendTimer = 0;
       let keys = 0;
-      if (keyState.w) keys |= CTRL_AT_POS;
-      if (keyState.s) keys |= CTRL_AT_NEG;
+      if (keyState.w || mouseForward) keys |= CTRL_AT_POS;
+      if (keyState.s || mouseBackward) keys |= CTRL_AT_NEG;
       if (flying) {
         keys |= CTRL_FLY;
         if (keyState.space) keys |= CTRL_UP_POS;

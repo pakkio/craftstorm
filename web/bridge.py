@@ -28,6 +28,7 @@ import json
 import math
 import mimetypes
 import os
+import posixpath
 import socket
 import struct
 import uuid as uuidlib
@@ -1311,10 +1312,13 @@ async def ws_handshake(headers, writer):
 
 
 async def serve_static(path, writer):
-    clean = os.path.normpath("/" + path.split("?", 1)[0]).lstrip("/")
+    # URL paths are always '/'-separated regardless of host OS, so normalize
+    # with posixpath (not os.path, which would use '\' on Windows and break
+    # both the "" -> index.html fallback and the join below).
+    clean = posixpath.normpath("/" + path.split("?", 1)[0]).lstrip("/")
     if clean == "":
         clean = "index.html"
-    full = os.path.join(WEB_DIR, clean)
+    full = os.path.join(WEB_DIR, *clean.split("/"))
     if (not os.path.abspath(full).startswith(WEB_DIR)
             or not os.path.isfile(full)
             or full.endswith(".py")):

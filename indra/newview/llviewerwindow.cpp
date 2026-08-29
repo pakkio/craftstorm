@@ -2575,6 +2575,14 @@ void LLViewerWindow::initWorldUI()
     FSNearbyChat::instance().showDefaultChatBar(visible);
     gSavedSettings.setBOOL("MainChatbarVisible",visible);
     // </FS:Zi>
+
+    // <CS:Craftstorm> Zen mode is the default, so enter the world without chrome
+    applyZenMode();
+    if (getZenMode())
+    {
+        LLNotificationsUtil::add("CraftstormZenModeEntered");
+    }
+    // </CS:Craftstorm>
 }
 
 // Destroy the UI
@@ -7431,12 +7439,81 @@ void LLViewerWindow::setUIVisibility(bool visible)
         }
     }
     // </FS:Zi>
+
+    // <CS:Craftstorm> Bringing the UI back must not undo Zen mode
+    applyZenMode();
+    // </CS:Craftstorm>
 }
 
 bool LLViewerWindow::getUIVisibility()
 {
     return mUIVisible;
 }
+
+// <CS:Craftstorm> Zen mode
+// Zen mode strips the viewer back to the world itself: no toolbar buttons, no
+// navigation/favorites bar, no status bar and no menu bar. Unlike
+// setUIVisibility() it leaves the chat bar and the floaters alone, and it never
+// writes to the user's own "show this chrome" preferences - it only forces the
+// internal visibility controls off for as long as Zen mode is active, so
+// leaving Zen mode puts everything back the way the user had it.
+void LLViewerWindow::applyZenMode()
+{
+    if (!mUIVisible)
+    {
+        // The whole UI is hidden (Alt-Shift-U); don't fight with it.
+        return;
+    }
+
+    bool show = !getZenMode();
+
+    if (gToolBarView)
+    {
+        gToolBarView->setToolBarsVisible(show);
+    }
+
+    static LLCachedControl<bool> show_navbar_navigation_panel(gSavedSettings, "ShowNavbarNavigationPanel");
+    static LLCachedControl<bool> show_navbar_favorites_panel(gSavedSettings, "ShowNavbarFavoritesPanel");
+    gSavedSettings.setBOOL("FSInternalShowNavbarNavigationPanel", show && show_navbar_navigation_panel());
+    gSavedSettings.setBOOL("FSInternalShowNavbarFavoritesPanel", show && show_navbar_favorites_panel());
+
+    if (mStatusBarContainer)
+    {
+        mStatusBarContainer->setVisible(show);
+    }
+
+    if (gMenuBarView)
+    {
+        // Hide the bar but keep it enabled: menu accelerators are dispatched
+        // whether or not the menu bar is visible, but only for enabled items,
+        // and Ctrl-Z has to keep working to get the full viewer back.
+        gMenuBarView->setVisible(show);
+    }
+
+    if (LLChicletBar::instanceExists())
+    {
+        LLChicletBar::getInstance()->setVisible(show);
+    }
+}
+
+void LLViewerWindow::setZenMode(bool zen)
+{
+    bool changed = (zen != getZenMode());
+    gSavedSettings.setBOOL("CraftstormZenMode", zen);
+    applyZenMode();
+
+    if (zen && changed)
+    {
+        // Nothing is left on screen to point at, so say once how to get back.
+        LLNotificationsUtil::add("CraftstormZenModeEntered");
+    }
+}
+
+bool LLViewerWindow::getZenMode() const
+{
+    return gSavedSettings.getBOOL("CraftstormZenMode");
+}
+// </CS:Craftstorm>
 
 ////////////////////////////////////////////////////////////////////////////
 //

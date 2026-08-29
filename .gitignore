@@ -127,6 +127,11 @@ firestorm.code-workspace
 .cache/clangd/index/
 *-compiled.glsl
 
-.github/release.yaml
-
 checks.json
+
+# Local build logs and caches
+*.log
+*.err
+.codex/
+.freebuff/
+graphify-out/

@@ -60,10 +60,20 @@
   }
   #crosshair.target::after { background: #7fe0a8; }
   #target-hint {
-    position: absolute; top: 50%; left: 50%; margin: 14px 0 0 -60px; width: 120px;
-    text-align: center; font-size: 12px; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.8);
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%, 16px);
+    text-align: center; font-size: 12px; color: #fff;
+    background: rgba(10, 14, 18, 0.85);
+    border: 1px solid rgba(127, 224, 168, 0.35);
+    padding: 5px 12px; border-radius: 6px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.6);
     pointer-events: none; display: none;
+    max-width: 380px; z-index: 10;
+    white-space: normal;
   }
+  #target-hint .obj-name { font-weight: 700; color: #7fe0a8; font-size: 13px; }
+  #target-hint .obj-dist { color: #8fb; font-size: 11px; margin-left: 5px; opacity: 0.9; }
+  #target-hint .obj-actions { font-size: 11px; color: #bcd; margin-top: 3px; }
 
   #wear-confirm {
     position: absolute; left: 50%; bottom: 90px; transform: translateX(-50%);
@@ -171,15 +181,15 @@
     <button type="submit">Log In</button>
     <div id="login-status"></div>
     <div style="margin-top: 14px; text-align: center; font-size: 11px; color: #6a8a9a; font-family: monospace;">
-      Build: v17.3 &middot; 2026-08-29 17:46 &middot; Region (Nexus / pakkio) + Pos X,Y,Z
+      Build: v18.1 &middot; 2026-08-30 00:25 &middot; LLSD Mesh Slices + Auto-Clothe + 512m City View
     </div>
   </form>
 </div>
 
 <div id="version-badge" style="position: absolute; top: 10px; right: 10px; font-size: 11px; color: #9bb; background: rgba(10,15,20,0.7); border: 1px solid rgba(100,160,200,0.25); padding: 4px 8px; border-radius: 4px; pointer-events: none; z-index: 100; font-family: monospace;">
-  v17.5 &middot; 2026-08-29 22:55 &middot; Region + X,Y,Z
+  v18.1 &middot; 2026-08-30 00:25 &middot; 3D Mesh Slices &amp; 512m View
 </div>
 
-<script type="module" src="app.js?v=17.5-20260829-2255"></script>
+<script type="module" src="app.js?v=18.1-20260830-0025"></script>
 </body>
 </html>

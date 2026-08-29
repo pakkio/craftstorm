@@ -1,6 +1,20 @@
 <llsd>
 <map>
 
+  <!-- <CS:Craftstorm> Zen mode -->
+  <key>CraftstormZenMode</key>
+  <map>
+    <key>Comment</key>
+    <string>Start in Zen mode: hide the toolbars, navigation bar, status bar and menu bar so only the world is shown. Ctrl-Z toggles the full viewer.</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <integer>1</integer>
+  </map>
+  <!-- </CS:Craftstorm> -->
+
     <key>ShowNetStats</key>
     <map>
       <key>Comment</key>

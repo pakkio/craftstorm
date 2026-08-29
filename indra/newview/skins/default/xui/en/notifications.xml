@@ -433,6 +433,16 @@ There was an invalid keystroke entered.
 Please input a valid text.
     </notification>
 
+    <!-- <CS:Craftstorm> Zen mode -->
+    <notification
+     icon="notifytip.tga"
+     name="CraftstormZenModeEntered"
+     type="notifytip">
+    <unique/>
+Craftstorm Zen mode. Press Ctrl-Z for the full viewer.
+    </notification>
+    <!-- </CS:Craftstorm> -->
+
     <notification
         icon="alertmodal.tga"
         name="MerchantForceValidateListing"

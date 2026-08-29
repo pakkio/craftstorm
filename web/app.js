@@ -3,7 +3,7 @@ import * as THREE from './vendor/three.module.js';
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
 // cached/in-memory copy from before a fix.
-console.log('[craftstorm] app.js build: v17.3 (2026-08-29 17:46) - region-nexus-pakkio-xyz-support');
+console.log('[craftstorm] app.js build: v18.1 (2026-08-30 00:25) - llsd-mesh-slices-auto-clothe-512m-city');
 window.addEventListener('error', (e) => {
   console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
 });
@@ -17,14 +17,10 @@ function threeToSim(v) { return [v.x, -v.z, v.y]; }
 const wrap = document.getElementById('canvas-wrap');
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87b9e8);
-// lighter fog so distant prims/avatars stay visible (was too dense after upgrade)
-scene.fog = new THREE.FogExp2(0x9fc7e8, 0.0035);
+// lighter fog so distant city/islands stay visible
+scene.fog = new THREE.FogExp2(0x9fc7e8, 0.0012);
 
-// 60deg matches the real viewer's default vertical FOV exactly: indra/llmath/llcamera.h
-// DEFAULT_FIELD_OF_VIEW (60 * DEG_TO_RAD) and app_settings/camera/TPP.xml's CameraAngle
-// (1.047197551 rad = 60deg) are both consumed by LLViewerCamera::setView(vertical_fov_rads)
-// -- same vertical-FOV convention THREE.PerspectiveCamera's fov parameter uses.
-const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2000);
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2500);
 camera.position.set(0, 20, 0);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -536,22 +532,276 @@ function buildBoneHierarchy(skeletonData) {
   return { root, byName };
 }
 
+// Client-Side Avatar Texture Baker: bakes high quality clothing + skin onto HTML5 canvas
+function bakeAvatarTextureCanvas(type, sex = 'U') {
+  sex = (sex || 'U').toUpperCase();
+  if (!['M', 'F', 'U'].includes(sex)) sex = 'U';
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d');
+
+  if (type === 'head') {
+    // 1. Base skin
+    ctx.fillStyle = '#ebc3af';
+    ctx.fillRect(0, 0, 512, 512);
+
+    // 2. Scalp / Hairline top & sides
+    ctx.fillStyle = sex === 'F' ? '#5a3a1a' : (sex === 'M' ? '#3a2a1a' : '#4a3520');
+    ctx.fillRect(0, 0, 512, 95);
+    ctx.fillRect(0, 0, 75, 512);
+    ctx.fillRect(437, 0, 75, 512);
+
+    // 3. Face features (subtle shading, nose, lips, eyebrows, blush)
+    // Cheeks / Blush
+    ctx.fillStyle = 'rgba(235, 150, 140, 0.25)';
+    ctx.beginPath(); ctx.arc(195, 260, 35, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(317, 260, 35, 0, Math.PI * 2); ctx.fill();
+
+    // Eye sockets
+    ctx.fillStyle = 'rgba(195, 150, 130, 0.35)';
+    ctx.beginPath(); ctx.ellipse(220, 185, 20, 12, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(292, 185, 20, 12, 0, 0, Math.PI * 2); ctx.fill();
+
+    // Eyebrows
+    ctx.strokeStyle = '#422818';
+    ctx.lineWidth = sex === 'F' ? 3 : 5;
+    ctx.beginPath(); ctx.arc(220, 180, 24, Math.PI * 1.15, Math.PI * 1.85); ctx.stroke();
+    ctx.beginPath(); ctx.arc(292, 180, 24, Math.PI * 1.15, Math.PI * 1.85); ctx.stroke();
+
+    // Nose bridge & tip
+    ctx.fillStyle = 'rgba(185, 140, 120, 0.4)';
+    ctx.fillRect(253, 195, 6, 65);
+    ctx.beginPath(); ctx.arc(256, 265, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#8c5248';
+    ctx.beginPath(); ctx.arc(247, 267, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(265, 267, 2.5, 0, Math.PI * 2); ctx.fill();
+
+    // Lips
+    ctx.fillStyle = sex === 'F' ? '#c46268' : '#b87570';
+    ctx.beginPath();
+    ctx.moveTo(234, 305);
+    ctx.quadraticCurveTo(256, 296, 278, 305);
+    ctx.quadraticCurveTo(256, 318, 234, 305);
+    ctx.fill();
+    ctx.strokeStyle = '#8a4040';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(234, 305); ctx.lineTo(278, 305); ctx.stroke();
+
+    // Neck shadow at bottom
+    ctx.fillStyle = 'rgba(180, 135, 115, 0.35)';
+    ctx.fillRect(100, 420, 312, 92);
+  } else if (type === 'upper') {
+    // Colors per sex
+    const shirtColor = sex === 'M' ? '#23385d' : (sex === 'F' ? '#1d635c' : '#314454');
+    const shirtDark = sex === 'M' ? '#16243d' : (sex === 'F' ? '#12413c' : '#202c37');
+    const skinTone = '#ebc3af';
+    const skinShadow = '#d2a38e';
+
+    // 1. Fill base shirt
+    ctx.fillStyle = shirtColor;
+    ctx.fillRect(0, 0, 512, 512);
+
+    // 2. Add subtle fabric weave texture
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+    for (let y = 0; y < 512; y += 4) ctx.fillRect(0, y, 512, 1);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.04)';
+    for (let x = 0; x < 512; x += 4) ctx.fillRect(x, 0, 1, 512);
+
+    // 3. Neck / Collar skin opening (top center)
+    const neckDepth = sex === 'F' ? 105 : 75;
+    ctx.fillStyle = skinTone;
+    ctx.beginPath();
+    ctx.moveTo(180, 0);
+    ctx.lineTo(332, 0);
+    ctx.quadraticCurveTo(256, neckDepth * 1.3, 180, 0);
+    ctx.fill();
+
+    // Neck shadow
+    ctx.fillStyle = skinShadow;
+    ctx.beginPath();
+    ctx.moveTo(210, 0);
+    ctx.lineTo(302, 0);
+    ctx.quadraticCurveTo(256, 40, 210, 0);
+    ctx.fill();
+
+    // Collar trim
+    ctx.strokeStyle = shirtDark;
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(180, 0);
+    ctx.quadraticCurveTo(256, neckDepth * 1.3, 332, 0);
+    ctx.stroke();
+
+    // 4. Style lines / seams
+    if (sex === 'M') {
+      // Placket & buttons
+      ctx.strokeStyle = shirtDark;
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(256, 85); ctx.lineTo(256, 175); ctx.stroke();
+      ctx.fillStyle = '#dddddd';
+      for (const by of [105, 135, 165]) {
+        ctx.beginPath(); ctx.arc(256, by, 3.5, 0, Math.PI * 2); ctx.fill();
+      }
+    } else if (sex === 'F') {
+      // Princess seams / contour lines
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.18)';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(175, 160, 70, Math.PI * 1.7, Math.PI * 0.4); ctx.stroke();
+      ctx.beginPath(); ctx.arc(337, 160, 70, Math.PI * 0.6, Math.PI * 1.3); ctx.stroke();
+    } else {
+      // Sporty side seam accents
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.2)';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(200, 75); ctx.lineTo(200, 480); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(312, 75); ctx.lineTo(312, 480); ctx.stroke();
+    }
+
+    // 5. Sleeve cuffs (arms: x: 100..412, y: 340..360)
+    ctx.fillStyle = shirtDark;
+    ctx.fillRect(100, 345, 140, 6);
+    ctx.fillRect(272, 345, 140, 6);
+
+    // 6. Hands area (x: 340..512, y: 310..512) - pure skin
+    ctx.fillStyle = skinTone;
+    ctx.fillRect(340, 310, 172, 202);
+    // Wrist cuff border
+    ctx.fillStyle = shirtDark;
+    ctx.fillRect(340, 310, 172, 8);
+    // Palm / finger creases
+    ctx.strokeStyle = skinShadow;
+    ctx.lineWidth = 2;
+    for (let fy = 360; fy <= 480; fy += 25) {
+      ctx.beginPath(); ctx.moveTo(360, fy); ctx.lineTo(490, fy); ctx.stroke();
+    }
+  } else if (type === 'lower') {
+    // Jeans / Pants Colors
+    const denimBase = sex === 'M' ? '#20375a' : (sex === 'F' ? '#1a273b' : '#27384c');
+    const denimDark = sex === 'M' ? '#14233a' : (sex === 'F' ? '#101824' : '#182432');
+    const stitchColor = '#c89a4e';
+
+    // 1. Base Pants
+    ctx.fillStyle = denimBase;
+    ctx.fillRect(0, 0, 512, 512);
+
+    // 2. Denim texture lines
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+    for (let y = 0; y < 512; y += 3) ctx.fillRect(0, y, 390, 1);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.04)';
+    for (let x = 0; x < 390; x += 3) ctx.fillRect(x, 0, 1, 512);
+
+    // 3. Leather Belt at Waistband (y: 0..28, x: 0..390)
+    ctx.fillStyle = '#241912';
+    ctx.fillRect(0, 0, 390, 28);
+    ctx.fillStyle = '#0f0a07';
+    ctx.fillRect(0, 26, 390, 3);
+    // Belt loops
+    ctx.fillStyle = '#3a271c';
+    for (const lx of [40, 110, 180, 250, 320]) {
+      ctx.fillRect(lx, 0, 8, 28);
+      ctx.fillStyle = stitchColor;
+      ctx.fillRect(lx, 0, 1, 28);
+      ctx.fillRect(lx + 7, 0, 1, 28);
+      ctx.fillStyle = '#3a271c';
+    }
+    // Belt Buckle at center
+    ctx.fillStyle = '#d4af37';
+    ctx.fillRect(180, 4, 30, 20);
+    ctx.fillStyle = '#241912';
+    ctx.fillRect(185, 8, 20, 12);
+    ctx.fillStyle = '#b89025';
+    ctx.fillRect(194, 4, 2, 20);
+
+    // 4. Pockets & Seams
+    ctx.strokeStyle = stitchColor;
+    ctx.lineWidth = 2;
+    // Front curve pockets
+    ctx.beginPath(); ctx.arc(30, 28, 65, 0, Math.PI * 0.5); ctx.stroke();
+    ctx.beginPath(); ctx.arc(360, 28, 65, Math.PI * 0.5, Math.PI); ctx.stroke();
+    // Fly seam
+    ctx.beginPath(); ctx.moveTo(195, 28); ctx.lineTo(195, 120); ctx.stroke();
+    // Inseams & Outseams
+    ctx.strokeStyle = denimDark;
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(195, 120); ctx.lineTo(195, 512); ctx.stroke();
+    ctx.strokeStyle = stitchColor;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(10, 30); ctx.lineTo(10, 512); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(380, 30); ctx.lineTo(380, 512); ctx.stroke();
+
+    // 5. Knee fade highlights (y: 220..280)
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.beginPath(); ctx.ellipse(100, 250, 38, 28, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(290, 250, 38, 28, 0, 0, Math.PI * 2); ctx.fill();
+
+    // 6. Shoes / Boots area (x: 390..512, y: 0..385)
+    ctx.fillStyle = '#181818';
+    ctx.fillRect(390, 0, 122, 385);
+    // Rubber sole border
+    ctx.fillStyle = '#e2e2e8';
+    ctx.fillRect(390, 365, 122, 20);
+    ctx.fillRect(498, 0, 14, 385);
+    // Shoe laces
+    ctx.strokeStyle = '#c0c0c8';
+    ctx.lineWidth = 2.5;
+    for (let sy = 45; sy <= 320; sy += 35) {
+      ctx.beginPath(); ctx.moveTo(420, sy); ctx.lineTo(480, sy + 15); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(480, sy); ctx.lineTo(420, sy + 15); ctx.stroke();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.anisotropy = 4;
+  tex.userData = { shared: true, isBaked: true };
+  return tex;
+}
+
+// Shared cache for baked clothing and appearance textures so the avatar
+// is immediately and decently clothed on frame 0 (before login / CAPS bakes arrive).
+const defaultAvatarTextures = new Map();
+function getDefaultAvatarTexture(type, sex = 'U') {
+  sex = (sex || 'U').toUpperCase();
+  if (!['M', 'F', 'U'].includes(sex)) sex = 'U';
+  const key = `${type}_${sex}`;
+  if (defaultAvatarTextures.has(key)) return defaultAvatarTextures.get(key);
+
+  const tex = bakeAvatarTextureCanvas(type, sex);
+  defaultAvatarTextures.set(key, tex);
+  return tex;
+}
+
 function makeAvatarMesh(skinColor, sex = 'U') {
   const group = new THREE.Group();
   sex = (sex || 'U').toUpperCase();
   if (!['M','F','U'].includes(sex)) sex = 'U';
 
-  const skin = new THREE.Color(skinColor);
-  const { map: skinMap, roughnessMap: skinRough } = getSkinDetailTextures();
-  const skinParams = {
-    color: skin, map: skinMap, roughnessMap: skinRough,
-    roughness: 0.6, metalness: 0.0,
-    // render both sides defensively regardless of the real mesh's winding
+  const headTex = getDefaultAvatarTexture('head', sex);
+  const upperTex = getDefaultAvatarTexture('upper', sex);
+  const lowerTex = getDefaultAvatarTexture('lower', sex);
+
+  const headMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: headTex,
+    roughness: 0.6,
+    metalness: 0.0,
     side: THREE.DoubleSide,
-  };
-  const headMat = new THREE.MeshStandardMaterial(skinParams);
-  const upperMat = new THREE.MeshStandardMaterial(skinParams);
-  const lowerMat = new THREE.MeshStandardMaterial(skinParams);
+  });
+  const upperMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: upperTex,
+    roughness: 0.65,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  const lowerMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: lowerTex,
+    roughness: 0.75,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
   const hairMat = new THREE.MeshStandardMaterial({ color: sex==='F' ? 0x5a3a1a : sex==='M' ? 0x3a2a1a : 0x4a3520, roughness: 0.8 });
   const eyeWhiteMat = new THREE.MeshStandardMaterial({ color: 0xfafafa, roughness: 0.3 });
   const irisMat = new THREE.MeshStandardMaterial({ color: 0x4a7a96, roughness: 0.3 });
@@ -589,13 +839,25 @@ function makeAvatarMesh(skinColor, sex = 'U') {
     bodyGroup.add(makeSkinned(upperGeo, upperMat));
     bodyGroup.add(makeSkinned(lowerGeo, lowerMat));
 
-    // Hair/eyes hang off the real mSkull/mEyeLeft/mEyeRight joints now
-    // (present in avatar_skeleton.xml) instead of hand-tuned absolute
-    // offsets -- local offsets below were reverse-derived from the old
-    // absolute placements to keep the same look.
-    const hairGeo = new THREE.SphereGeometry(0.105, 20, 14, 0, Math.PI*2, 0, Math.PI*0.6);
+    // Sex-specific bone scaling for silhouette distinction
+    if (sex === 'F') {
+      if (byName.get('mShoulderLeft')) byName.get('mShoulderLeft').scale.set(0.92, 0.95, 0.92);
+      if (byName.get('mShoulderRight')) byName.get('mShoulderRight').scale.set(0.92, 0.95, 0.92);
+      if (byName.get('mChest')) byName.get('mChest').scale.set(1.04, 0.96, 1.0);
+      if (byName.get('mPelvis')) byName.get('mPelvis').scale.set(1.05, 1.0, 1.05);
+    } else if (sex === 'M') {
+      if (byName.get('mShoulderLeft')) byName.get('mShoulderLeft').scale.set(1.08, 1.02, 1.08);
+      if (byName.get('mShoulderRight')) byName.get('mShoulderRight').scale.set(1.08, 1.02, 1.08);
+      if (byName.get('mChest')) byName.get('mChest').scale.set(1.06, 1.02, 1.02);
+      if (byName.get('mPelvis')) byName.get('mPelvis').scale.set(0.96, 1.0, 0.96);
+    }
+
+    // Hair/eyes hang off the real mSkull/mEyeLeft/mEyeRight joints
+    const hairRadius = sex === 'F' ? 0.114 : (sex === 'M' ? 0.103 : 0.106);
+    const hairPhi = sex === 'F' ? Math.PI * 0.68 : (sex === 'M' ? Math.PI * 0.56 : Math.PI * 0.60);
+    const hairGeo = new THREE.SphereGeometry(hairRadius, 20, 14, 0, Math.PI * 2, 0, hairPhi);
     const hair = new THREE.Mesh(hairGeo, hairMat);
-    hair.position.set(0.005, 0.028, 0);
+    hair.position.set(0.005, sex === 'F' ? 0.024 : 0.028, 0);
     hair.castShadow = true;
     byName.get('mSkull').add(hair);
 
@@ -700,19 +962,11 @@ function poseAvatar(bones, phase, mode) {
 function applyBakedTextures(mesh, tex) {
   if (!mesh.userData.isRealAvatar) return;
   const { headMat, upperMat, lowerMat } = mesh.userData;
-  // Avatar bakes always jump the texture-fetch queue ahead of prim textures
-  // (priority 0 for the self avatar, 1 for everyone else) -- see loadTexture's
-  // priority queue. Otherwise these get crowded out by a login-time flood of
-  // far-away object textures and every avatar looks naked for many seconds.
   const priority = mesh === selfAvatarMesh ? 0 : 1;
-  // The baked texture is already the fully-composited skin+clothing color
-  // from the sim -- the material's placeholder skin tint (set in
-  // makeAvatarMesh so the body isn't blank white before the bake arrives)
-  // must be cleared to white here, otherwise it keeps multiplying against
-  // the real bake and tints/darkens every avatar toward its placeholder color.
-  if (tex.head) loadTexture(tex.head, (t) => { headMat.map = t; headMat.color.set(0xffffff); headMat.needsUpdate = true; }, priority);
-  if (tex.upper) loadTexture(tex.upper, (t) => { upperMat.map = t; upperMat.color.set(0xffffff); upperMat.needsUpdate = true; }, priority);
-  if (tex.lower) loadTexture(tex.lower, (t) => { lowerMat.map = t; lowerMat.color.set(0xffffff); lowerMat.needsUpdate = true; }, priority);
+  const isValid = (id) => id && id !== '00000000-0000-0000-0000-000000000000';
+  if (isValid(tex.head)) loadTexture(tex.head, (t) => { headMat.map = t; headMat.color.set(0xffffff); headMat.needsUpdate = true; }, priority);
+  if (isValid(tex.upper)) loadTexture(tex.upper, (t) => { upperMat.map = t; upperMat.color.set(0xffffff); upperMat.needsUpdate = true; }, priority);
+  if (isValid(tex.lower)) loadTexture(tex.lower, (t) => { lowerMat.map = t; lowerMat.color.set(0xffffff); lowerMat.needsUpdate = true; }, priority);
 }
 
 const avatarMeshByFullId = new Map();
@@ -756,22 +1010,31 @@ window.camera = camera;
 // position/rotation, any already-received baked textures, and the current
 // cosmetic hat (see cycleCosmeticLook below). Shared by the login-form sex
 // dropdown and the touch-a-box cosmetic cycle so both paths stay consistent.
-function rebuildSelfAvatar(sex) {
+function rebuildSelfAvatar(sex, preserveServerBake = false) {
   const pos = selfAvatarMesh.position.clone();
   const rot = selfAvatarMesh.rotation.clone();
   scene.remove(selfAvatarMesh);
   // body-part geometries are shared across all avatar instances (see
   // loadAvatarPartGeometry) -- only dispose per-instance geometry/materials
-  selfAvatarMesh.traverse(n=>{ if(n.geometry && !n.geometry.userData.shared) n.geometry.dispose(); if(n.material){ if(Array.isArray(n.material)) n.material.forEach(m=>m.dispose()); else n.material.dispose(); }});
+  selfAvatarMesh.traverse(n => {
+    if (n.geometry && !n.geometry.userData.shared) n.geometry.dispose();
+    if (n.material) {
+      if (Array.isArray(n.material)) n.material.forEach(m => m.dispose());
+      else n.material.dispose();
+    }
+  });
   selfAvatarMesh = makeAvatarMesh(0x4a90d9, sex);
   selfAvatarMesh.position.copy(pos);
   selfAvatarMesh.rotation.y = rot.y;
   scene.add(selfAvatarMesh);
   window.selfAvatarMesh = selfAvatarMesh;
-  // re-apply baked textures if we had them (self avatar)
-  const cached = avatarTexByFullId.get('self');
-  if (cached) applyBakedTextures(selfAvatarMesh, cached);
+  // re-apply baked textures if we had them (self avatar) ONLY if explicitly requested
+  if (preserveServerBake) {
+    const cached = avatarTexByFullId.get('self');
+    if (cached) applyBakedTextures(selfAvatarMesh, cached);
+  }
   applySelfHat();
+  updateHudStats();
 }
 
 if (sexEl) {
@@ -779,7 +1042,7 @@ if (sexEl) {
   sexEl.addEventListener('change', () => {
     selectedSex = sexEl.value;
     localStorage.setItem('craftstorm_sex', selectedSex);
-    rebuildSelfAvatar(selectedSex);
+    rebuildSelfAvatar(selectedSex, false);
   });
 }
 
@@ -917,7 +1180,8 @@ function cycleSex() {
   selectedSex = SEX_ORDER[(SEX_ORDER.indexOf(selectedSex) + 1) % SEX_ORDER.length];
   localStorage.setItem('craftstorm_sex', selectedSex);
   if (sexEl) sexEl.value = selectedSex;
-  rebuildSelfAvatar(selectedSex);
+  rebuildSelfAvatar(selectedSex, false);
+  updateHudStats();
   addChatLine('System', `Appearance: ${SEX_LABEL[selectedSex]}.`);
 }
 
@@ -930,46 +1194,576 @@ const particleSystems = new Map(); // localId -> ParticleSystem
 const pendingTextures = new Map();
 window.objectMeshes = objectMeshes; window.objectState = objectState; window.particleSystems = particleSystems;
 
+let currentRegionName = 'Nexus';
 let _objCount = 0, _avatarCount = 0;
 function updateHudStats() {
   const el = document.getElementById('hud-stats');
-  if (el) el.textContent = `Objs: ${_objCount} | Avatars: ${_avatarCount} | Particles: ${particleSystems.size} | Sex: ${selectedSex}`;
+  if (!el) return;
+  const simX = playerPos.x.toFixed(1);
+  const simY = (-playerPos.z).toFixed(1);
+  const simZ = playerPos.y.toFixed(1);
+  el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span> &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount} &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
 }
 
-function makePrimMaterial(faceTextureId, defaultTextureId, priority) {
+function mergeBufferGeometries(geometries) {
+  let vertexCount = 0;
+  let indexCount = 0;
+  for (const g of geometries) {
+    vertexCount += g.attributes.position.count;
+    if (g.index) indexCount += g.index.count;
+    else indexCount += g.attributes.position.count;
+  }
+  const posArr = new Float32Array(vertexCount * 3);
+  const normArr = new Float32Array(vertexCount * 3);
+  const uvArr = new Float32Array(vertexCount * 2);
+  const indexArr = vertexCount > 65535 ? new Uint32Array(indexCount) : new Uint16Array(indexCount);
+
+  let vOffset = 0;
+  let iOffset = 0;
+  for (const g of geometries) {
+    const p = g.attributes.position.array;
+    const n = g.attributes.normal ? g.attributes.normal.array : null;
+    const u = g.attributes.uv ? g.attributes.uv.array : null;
+    const count = g.attributes.position.count;
+
+    posArr.set(p, vOffset * 3);
+    if (n) normArr.set(n, vOffset * 3);
+    if (u) uvArr.set(u, vOffset * 2);
+
+    if (g.index) {
+      const idx = g.index.array;
+      for (let j = 0; j < idx.length; j++) {
+        indexArr[iOffset + j] = idx[j] + vOffset;
+      }
+      iOffset += idx.length;
+    } else {
+      for (let j = 0; j < count; j++) {
+        indexArr[iOffset + j] = j + vOffset;
+      }
+      iOffset += count;
+    }
+    vOffset += count;
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+  merged.setIndex(new THREE.BufferAttribute(indexArr, 1));
+  return merged;
+}
+
+function makeTreeGeometry(sx, sy, sz, lod) {
+  const segs = lod ? 6 : 10;
+  const trunkH = sy * 0.45;
+  const trunkR = Math.max(0.12 * Math.min(sx, sz), 0.08);
+  const trunkGeo = new THREE.CylinderGeometry(trunkR * 0.75, trunkR * 1.1, trunkH, segs);
+  trunkGeo.translate(0, -sy * 0.5 + trunkH * 0.5, 0);
+
+  const c1H = sy * 0.45;
+  const c1R = Math.max(0.65 * Math.max(sx, sz), 0.35);
+  const c1Geo = new THREE.ConeGeometry(c1R, c1H, segs);
+  c1Geo.translate(0, -sy * 0.5 + sy * 0.45, 0);
+
+  const c2H = sy * 0.4;
+  const c2R = Math.max(0.52 * Math.max(sx, sz), 0.28);
+  const c2Geo = new THREE.ConeGeometry(c2R, c2H, segs);
+  c2Geo.translate(0, -sy * 0.5 + sy * 0.65, 0);
+
+  const c3H = sy * 0.35;
+  const c3R = Math.max(0.38 * Math.max(sx, sz), 0.2);
+  const c3Geo = new THREE.ConeGeometry(c3R, c3H, segs);
+  c3Geo.translate(0, -sy * 0.5 + sy * 0.82, 0);
+
+  const geos = [trunkGeo, c1Geo, c2Geo, c3Geo];
+  const merged = mergeBufferGeometries(geos);
+  geos.forEach(g => g.dispose());
+  return merged;
+}
+
+function makeGrassGeometry(sx, sy, sz) {
+  const g1 = new THREE.PlaneGeometry(sx, sy);
+  const g2 = new THREE.PlaneGeometry(sx, sy);
+  g2.rotateY(Math.PI / 2);
+  const g3 = new THREE.PlaneGeometry(sx, sy);
+  g3.rotateY(Math.PI / 4);
+  const geos = [g1, g2, g3];
+  const merged = mergeBufferGeometries(geos);
+  geos.forEach(g => g.dispose());
+  return merged;
+}
+
+function makeRockGeometry(sx, sy, sz, lod) {
+  const geo = new THREE.DodecahedronGeometry(0.5, lod ? 0 : 1);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const noise = 1.0 + Math.sin(x * 6.0 + y * 4.0) * 0.14 + Math.cos(z * 5.0) * 0.09;
+    pos.setXYZ(i, x * noise, y * noise, z * noise);
+  }
+  geo.computeVertexNormals();
+  geo.scale(sx, sy, sz);
+  return geo;
+}
+
+// --------------------------------------------------------------------
+// Sculpted prim geometry generator (Second Life / OpenSim RGB mesh maps)
+// --------------------------------------------------------------------
+const sculptGeoCache = new Map();
+const pendingSculptFetches = new Map();
+
+function buildSculptGeometry(imgData, width, height, sculptType, sculptFlags, scale, lod) {
+  const sizeS = lod ? 16 : 32;
+  const sizeT = lod ? 16 : 32;
+  const sculptStitching = (sculptType || 1) & 0x07;
+  const sculptInvert = !!(sculptFlags & 0x80);
+  const sculptMirror = !!(sculptFlags & 0x40);
+  const reverseHorizontal = sculptInvert ? !sculptMirror : sculptMirror;
+
+  const vertexCount = (sizeS + 1) * (sizeT + 1);
+  const posArr = new Float32Array(vertexCount * 3);
+  const uvArr = new Float32Array(vertexCount * 2);
+  const indexCount = sizeS * sizeT * 6;
+  const indexArr = vertexCount > 65535 ? new Uint32Array(indexCount) : new Uint16Array(indexCount);
+
+  let vIdx = 0;
+  for (let s = 0; s <= sizeS; s++) {
+    for (let t = 0; t <= sizeT; t++) {
+      let revT = t;
+      if (reverseHorizontal) revT = sizeT - t;
+
+      let x = Math.floor((revT / sizeT) * (width - 1));
+      let y = Math.floor((s / sizeS) * (height - 1));
+
+      if (s === 0 && sculptStitching === 1) x = Math.floor(width / 2);
+      if (s === sizeS) {
+        if (sculptStitching === 2) y = 0;
+        else if (sculptStitching === 1) x = Math.floor(width / 2);
+        else y = height - 1;
+      }
+      if (t === sizeT) {
+        if (sculptStitching === 1 || sculptStitching === 2 || sculptStitching === 4) x = 0;
+        else x = width - 1;
+      }
+
+      const pIdx = (y * width + x) * 4;
+      const r = imgData[pIdx] || 0;
+      const g = imgData[pIdx + 1] || 0;
+      const b = imgData[pIdx + 2] || 0;
+
+      let vx = (r / 255.0 - 0.5) * scale[0];
+      let vy = (b / 255.0 - 0.5) * scale[2];
+      let vz = -(g / 255.0 - 0.5) * scale[1];
+
+      if (sculptMirror) vx = -vx;
+
+      posArr[vIdx * 3] = vx;
+      posArr[vIdx * 3 + 1] = vy;
+      posArr[vIdx * 3 + 2] = vz;
+
+      uvArr[vIdx * 2] = t / sizeT;
+      uvArr[vIdx * 2 + 1] = s / sizeS;
+      vIdx++;
+    }
+  }
+
+  let iIdx = 0;
+  for (let s = 0; s < sizeS; s++) {
+    for (let t = 0; t < sizeT; t++) {
+      const a = s * (sizeT + 1) + t;
+      const b = a + 1;
+      const c = (s + 1) * (sizeT + 1) + t;
+      const d = c + 1;
+
+      indexArr[iIdx++] = a;
+      indexArr[iIdx++] = c;
+      indexArr[iIdx++] = b;
+
+      indexArr[iIdx++] = b;
+      indexArr[iIdx++] = c;
+      indexArr[iIdx++] = d;
+    }
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+  geom.setIndex(new THREE.BufferAttribute(indexArr, 1));
+  geom.computeVertexNormals();
+  return geom;
+}
+
+function applySculptToMesh(mesh, sculptId, sculptType, sculptFlags, scale, lod = false) {
+  if (!sculptId || sculptId === '00000000-0000-0000-0000-000000000000') return;
+  const detailKey = lod ? 'low' : 'high';
+  const cacheKey = `${sculptId}:${sculptType}:${sculptFlags}:${scale[0].toFixed(2)},${scale[1].toFixed(2)},${scale[2].toFixed(2)}:${detailKey}`;
+  if (sculptGeoCache.has(cacheKey)) {
+    const cached = sculptGeoCache.get(cacheKey);
+    mesh.geometry.dispose();
+    mesh.geometry = cached.clone();
+    return;
+  }
+
+  if (!pendingSculptFetches.has(sculptId)) {
+    pendingSculptFetches.set(sculptId, new Set());
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width || 64;
+      canvas.height = img.height || 64;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      const waiting = pendingSculptFetches.get(sculptId) || [];
+      pendingSculptFetches.delete(sculptId);
+
+      for (const targetMesh of waiting) {
+        if (!targetMesh || !targetMesh.parent) continue;
+        const targetScale = targetMesh.userData._scale || scale;
+        const targetLod = targetMesh.userData._detail === 'low';
+        const geo = buildSculptGeometry(imgData, canvas.width, canvas.height, sculptType, sculptFlags, targetScale, targetLod);
+        const k = `${sculptId}:${sculptType}:${sculptFlags}:${targetScale[0].toFixed(2)},${targetScale[1].toFixed(2)},${targetScale[2].toFixed(2)}:${targetLod ? 'low' : 'high'}`;
+        sculptGeoCache.set(k, geo.clone());
+        targetMesh.geometry.dispose();
+        targetMesh.geometry = geo;
+      }
+    };
+    img.src = `/texture/${sculptId}`;
+  }
+  pendingSculptFetches.get(sculptId).add(mesh);
+}
+
+// --------------------------------------------------------------------
+// Second Life / OpenSim 3D Mesh asset loader & geometry builder
+// --------------------------------------------------------------------
+const meshAssetCache = new Map();
+const pendingMeshFetches = new Map();
+
+function buildMeshAssetGeometry(meshData, scale) {
+  const sx = scale ? Math.max(scale[0], 0.001) : 1;
+  const sy = scale ? Math.max(scale[2], 0.001) : 1;
+  const sz = scale ? Math.max(scale[1], 0.001) : 1;
+
+  let totalVerts = 0;
+  let totalIndices = 0;
+  for (const f of meshData.faces) {
+    totalVerts += Math.floor((f.positions?.length || 0) / 3);
+    totalIndices += (f.indices?.length || 0);
+  }
+
+  const posArr = new Float32Array(totalVerts * 3);
+  const normArr = new Float32Array(totalVerts * 3);
+  const uvArr = new Float32Array(totalVerts * 2);
+  const indexArr = totalVerts > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices);
+
+  let vOffset = 0;
+  let iOffset = 0;
+  const geo = new THREE.BufferGeometry();
+  let hasNormals = false;
+
+  for (let faceIdx = 0; faceIdx < meshData.faces.length; faceIdx++) {
+    const f = meshData.faces[faceIdx];
+    const vertCount = Math.floor((f.positions?.length || 0) / 3);
+    const indexCount = f.indices?.length || 0;
+
+    for (let i = 0; i < vertCount; i++) {
+      posArr[(vOffset + i) * 3 + 0] = f.positions[i * 3 + 0] * sx;
+      posArr[(vOffset + i) * 3 + 1] = f.positions[i * 3 + 1] * sy;
+      posArr[(vOffset + i) * 3 + 2] = f.positions[i * 3 + 2] * sz;
+
+      if (f.normals && f.normals.length >= (i + 1) * 3) {
+        normArr[(vOffset + i) * 3 + 0] = f.normals[i * 3 + 0];
+        normArr[(vOffset + i) * 3 + 1] = f.normals[i * 3 + 1];
+        normArr[(vOffset + i) * 3 + 2] = f.normals[i * 3 + 2];
+        hasNormals = true;
+      }
+      if (f.uvs && f.uvs.length >= (i + 1) * 2) {
+        uvArr[(vOffset + i) * 2 + 0] = f.uvs[i * 2 + 0];
+        uvArr[(vOffset + i) * 2 + 1] = f.uvs[i * 2 + 1];
+      }
+    }
+
+    for (let j = 0; j < indexCount; j++) {
+      indexArr[iOffset + j] = f.indices[j] + vOffset;
+    }
+
+    geo.addGroup(iOffset, indexCount, faceIdx);
+    vOffset += vertCount;
+    iOffset += indexCount;
+  }
+
+  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  if (hasNormals) {
+    geo.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+  } else {
+    geo.computeVertexNormals();
+  }
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+  geo.setIndex(new THREE.BufferAttribute(indexArr, 1));
+  return geo;
+}
+
+function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
+  if (!meshId || meshId === '00000000-0000-0000-0000-000000000000') return;
+  const priority = textureDistancePriority(mesh.position);
+
+  function applyData(meshData) {
+    const geo = buildMeshAssetGeometry(meshData, scale);
+    mesh.geometry.dispose();
+    mesh.geometry = geo;
+    const mats = meshData.faces.map((f, faceIdx) => {
+      const tid = textureIds[faceIdx] || textureIds[0];
+      return makePrimMaterial(tid, null, priority, 'mesh');
+    });
+    if (Array.isArray(mesh.material)) mesh.material.forEach(m => m.dispose());
+    else if (mesh.material) mesh.material.dispose();
+    mesh.material = mats.length === 1 ? mats[0] : mats;
+    mesh.userData._isMeshAsset = true;
+  }
+
+  if (meshAssetCache.has(meshId)) {
+    const cached = meshAssetCache.get(meshId);
+    applyData(cached);
+    return;
+  }
+
+  if (!pendingMeshFetches.has(meshId)) {
+    pendingMeshFetches.set(meshId, new Set());
+    fetch(`/mesh/${meshId}`)
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then(meshData => {
+        meshAssetCache.set(meshId, meshData);
+        const waiting = pendingMeshFetches.get(meshId) || [];
+        pendingMeshFetches.delete(meshId);
+        for (const targetMesh of waiting) {
+          if (!targetMesh || !targetMesh.parent) continue;
+          const targetScale = targetMesh.userData._scale || scale;
+          const targetTexIds = targetMesh.userData._textureIds || textureIds;
+          const geo = buildMeshAssetGeometry(meshData, targetScale);
+          targetMesh.geometry.dispose();
+          targetMesh.geometry = geo;
+          const mats = meshData.faces.map((f, faceIdx) => {
+            const tid = targetTexIds[faceIdx] || targetTexIds[0];
+            return makePrimMaterial(tid, null, priority, 'mesh');
+          });
+          if (Array.isArray(targetMesh.material)) targetMesh.material.forEach(m => m.dispose());
+          else if (targetMesh.material) targetMesh.material.dispose();
+          targetMesh.material = mats.length === 1 ? mats[0] : mats;
+          targetMesh.userData._isMeshAsset = true;
+        }
+      })
+      .catch(err => {
+        pendingMeshFetches.delete(meshId);
+      });
+  }
+  pendingMeshFetches.get(meshId).add(mesh);
+}
+
+function applyLightToMesh(mesh, lightData) {
+  if (!lightData) {
+    if (mesh.userData._pointLight) {
+      mesh.remove(mesh.userData._pointLight);
+      mesh.userData._pointLight.dispose();
+      mesh.userData._pointLight = null;
+    }
+    return;
+  }
+  let pl = mesh.userData._pointLight;
+  const col = new THREE.Color(lightData.color[0], lightData.color[1], lightData.color[2]);
+  const rad = Math.max(lightData.radius || 8, 1);
+  const intensity = Math.min(Math.max((lightData.falloff || 1) * 2.2, 0.6), 6.0);
+  if (!pl) {
+    pl = new THREE.PointLight(col, intensity, rad, 2);
+    pl.castShadow = false;
+    mesh.add(pl);
+    mesh.userData._pointLight = pl;
+  } else {
+    pl.color.copy(col);
+    pl.distance = rad;
+    pl.intensity = intensity;
+  }
+}
+
+function makeTextSprite(text) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = 'rgba(10, 15, 20, 0.75)';
+  ctx.roundRect(8, 8, 496, 112, 16);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(127, 224, 168, 0.5)';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+  ctx.font = 'bold 34px sans-serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, 256, 64);
+  const tex = new THREE.CanvasTexture(canvas);
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(2.4, 0.6, 1);
+  return sprite;
+}
+
+function applyTextToMesh(mesh, text, scale) {
+  if (!text) {
+    if (mesh.userData._textSprite) {
+      mesh.remove(mesh.userData._textSprite);
+      mesh.userData._textSprite.material.dispose();
+      mesh.userData._textSprite = null;
+    }
+    return;
+  }
+  let sprite = mesh.userData._textSprite;
+  if (!sprite || mesh.userData._lastText !== text) {
+    if (sprite) {
+      mesh.remove(sprite);
+      sprite.material.dispose();
+    }
+    sprite = makeTextSprite(text);
+    const sy = scale ? scale[2] || 1 : 1;
+    sprite.position.set(0, sy * 0.5 + 0.45, 0);
+    mesh.add(sprite);
+    mesh.userData._textSprite = sprite;
+    mesh.userData._lastText = text;
+  }
+}
+
+function isTreeObject(st) {
+  if (!st) return false;
+  if (st.shape === 'tree') return true;
+  if (st.pcode === 0xFF || st.pcode === 0x6F || st.pcode === 255 || st.pcode === 111) return true;
+  const str = `${st.name || ''} ${st.title || ''} ${st.text || ''}`.toLowerCase();
+  if (/\b(tree|pine|oak|palm|birch|alder|spruce|cypress|willow|cedar|fir|foliage|animesh)\b/.test(str)) {
+    return true;
+  }
+  return false;
+}
+
+function resolveObjectShape(st) {
+  if (isTreeObject(st)) return 'tree';
+  if (st?.pcode === 0x5F || st?.pcode === 95 || st?.shape === 'grass') return 'grass';
+  if (st?.pcode === 0x9F || st?.pcode === 159 || st?.shape === 'rock') return 'rock';
+  return st?.shape || 'box';
+}
+
+function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape) {
   const tid = faceTextureId || defaultTextureId;
   const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.02, side: THREE.DoubleSide });
   if (tid) {
     const t = loadTexture(tid, null, priority);
     if (t) { mat.map = t; mat.needsUpdate = true; mat.transparent = true; mat.alphaTest = 0.05; }
   } else {
-    mat.color.set(0xcccccc);
+    if (shape === 'tree' || shape === 'grass') {
+      mat.color.set(0x3e7a44);
+    } else if (shape === 'rock') {
+      mat.color.set(0x7e7873);
+    } else {
+      mat.color.set(0xcccccc);
+    }
   }
   return mat;
 }
 
-// 'high'/'low' only actually changes anything for the round shapes (cylinder/
-// sphere) -- those are exactly what sculpted prims render as (see the sculpt
-// shape heuristic in bridge.py), since this minimal client approximates a
-// sculpt map as one of these basic primitives rather than sampling the real
-// sculpt texture. Box/prism are already minimal-poly, so 'low' is a no-op there.
 function makePrimGeometry(shape, scale, detail = 'high') {
   const sx = Math.max(scale[0], 0.05), sy = Math.max(scale[2], 0.05), sz = Math.max(scale[1], 0.05);
   const lod = detail === 'low';
-  // shape hint from bridge: 0=box,1=cylinder,2=prism,3=sphere,4=torus etc simplified
+  const segs = lod ? 8 : 16;
+  const rings = lod ? 6 : 12;
   switch (shape) {
+    case 'tree': {
+      return makeTreeGeometry(sx, sy, sz, lod);
+    }
+    case 'grass': {
+      return makeGrassGeometry(sx, sy, sz);
+    }
+    case 'rock': {
+      return makeRockGeometry(sx, sy, sz, lod);
+    }
+    case 'torus': {
+      const r = Math.max(0.35 * Math.min(sx, sz), 0.1);
+      const tube = Math.max(0.12 * Math.min(sx, sz), 0.03);
+      const geo = new THREE.TorusGeometry(r, tube, rings, segs);
+      geo.scale(sx / (2 * r), sy, sz / (2 * r));
+      return geo;
+    }
+    case 'tube': {
+      const r = Math.max(0.35 * Math.min(sx, sz), 0.1);
+      const tube = Math.max(0.12 * Math.min(sx, sz), 0.03);
+      const geo = new THREE.TorusGeometry(r, tube, 4, segs);
+      geo.scale(sx / (2 * r), sy, sz / (2 * r));
+      return geo;
+    }
+    case 'ring': {
+      const r = Math.max(0.35 * Math.min(sx, sz), 0.1);
+      const tube = Math.max(0.12 * Math.min(sx, sz), 0.03);
+      const geo = new THREE.TorusGeometry(r, tube, 3, segs);
+      geo.scale(sx / (2 * r), sy, sz / (2 * r));
+      return geo;
+    }
     case 'cylinder': {
-      const geo = new THREE.CylinderGeometry(0.5, 0.5, 1, lod ? 8 : 16);
+      const geo = new THREE.CylinderGeometry(0.5, 0.5, 1, segs);
       geo.scale(sx, sy, sz);
       return geo;
     }
     case 'sphere': {
-      const geo = new THREE.SphereGeometry(0.5, lod ? 8 : 16, lod ? 6 : 12);
+      const geo = new THREE.SphereGeometry(0.5, segs, rings);
       geo.scale(sx, sy, sz);
       return geo;
     }
     case 'prism': {
       const geo = new THREE.CylinderGeometry(0.5, 0.5, 1, 3);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    case 'pyramid': {
+      const geo = new THREE.CylinderGeometry(0, 0.7071, 1, 4);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    case 'tetrahedron': {
+      const geo = new THREE.CylinderGeometry(0, 0.577, 1, 3);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    case 'cone': {
+      const geo = new THREE.ConeGeometry(0.5, 1, segs);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    case 'sphere_hemi': {
+      const geo = new THREE.SphereGeometry(0.5, segs, rings, 0, Math.PI * 2, 0, Math.PI / 2);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    case 'cylinder_hemi': {
+      const geo = new THREE.CylinderGeometry(0.5, 0.5, 1, segs, 1, false, 0, Math.PI);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    case 'cone_hemi': {
+      const geo = new THREE.ConeGeometry(0.5, 1, segs, 1, false, 0, Math.PI);
+      geo.scale(sx, sy, sz);
+      return geo;
+    }
+    case 'mesh': {
+      if (sy > 1.8 * Math.max(sx, sz)) {
+        const geo = new THREE.CylinderGeometry(0.4, 0.5, 1, segs);
+        geo.scale(sx, sy, sz);
+        return geo;
+      }
+      return new THREE.BoxGeometry(sx, sy, sz);
+    }
+    case 'sculpt': {
+      const geo = new THREE.SphereGeometry(0.5, segs, rings);
       geo.scale(sx, sy, sz);
       return geo;
     }
@@ -982,35 +1776,30 @@ function makePrimGeometry(shape, scale, detail = 'high') {
 function upsertObject(msg) {
   if (msg.isSelf) {
     if (!flying) {
-      // sim pos.z is the agent's terrain-following height; use it to keep the
-      // flat placeholder island roughly under the avatar until real terrain
-      // patches arrive (applyTerrainPatch removes the placeholder once they do).
       worldFloorY = simToThree(msg.pos).y - 0.8;
       repositionGroundWater();
     }
     return;
   }
-  const isAvatar = !!msg.isAvatar;
+  const isAvatar = !msg.isAvatar && msg.pcode !== 47 ? false : !!msg.isAvatar;
   let mesh = objectMeshes.get(msg.localId);
   if (!mesh) {
     if (isAvatar) {
-      // other avatars: use androgynous by default (baked textures will differentiate M/F)
       mesh = makeAvatarMesh(0xe0a878, 'U');
       avatarMeshByFullId.set(msg.fullId, mesh);
       const cachedTex = avatarTexByFullId.get(msg.fullId);
       if (cachedTex) applyBakedTextures(mesh, cachedTex);
     } else {
-      const shape = msg.shape || 'box';
+      const shape = resolveObjectShape(msg);
       const scale = msg.scale || [1,1,1];
       const geom = makePrimGeometry(shape, scale);
-      // handle per-face textures: create 6 materials for box
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
       const priority = textureDistancePriority(simToThree(msg.pos));
       let materials;
       if (shape === 'box' && texIds.length > 1) {
-        materials = [0,1,2,3,4,5].map(i => makePrimMaterial(texIds[i] || texIds[0], null, priority));
+        materials = [0,1,2,3,4,5].map(i => makePrimMaterial(texIds[i] || texIds[0], null, priority, shape));
       } else {
-        const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority);
+        const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape);
         materials = mat;
       }
       mesh = new THREE.Mesh(geom, materials);
@@ -1022,13 +1811,10 @@ function upsertObject(msg) {
       mesh.userData._scaleKey = `${shape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:high`;
     }
     objectMeshes.set(msg.localId, mesh);
-    // This object may itself be the root a previously-arrived child prim was
-    // waiting on -- re-parent any of those now that this mesh actually exists.
     reconcileChildren(msg.localId);
   } else if (!isAvatar && msg.scale) {
-    // update scale via geometry recreate if shape changed or scale large delta
-    const shape = msg.shape || 'box';
-    const detail = mesh.userData._detail || 'high'; // preserve whatever LOD tier updatePrimCulling last picked
+    const shape = resolveObjectShape(msg);
+    const detail = mesh.userData._detail || 'high';
     const prevScale = mesh.userData._scaleKey;
     const newKey = `${shape}:${msg.scale[0].toFixed(3)},${msg.scale[1].toFixed(3)},${msg.scale[2].toFixed(3)}:${detail}`;
     mesh.userData._shape = shape;
@@ -1038,8 +1824,12 @@ function upsertObject(msg) {
       mesh.geometry.dispose();
       mesh.geometry = geom;
       mesh.userData._scaleKey = newKey;
+      if (!mesh.material.map && (shape === 'tree' || shape === 'grass')) {
+        if (!Array.isArray(mesh.material)) mesh.material.color.set(0x3e7a44);
+      } else if (!mesh.material.map && shape === 'rock') {
+        if (!Array.isArray(mesh.material)) mesh.material.color.set(0x7e7873);
+      }
     }
-    // update textures if changed
     if (msg.textureIds || msg.textureId) {
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
       const priority = textureDistancePriority(mesh.position);
@@ -1058,7 +1848,29 @@ function upsertObject(msg) {
     }
   }
 
-  // Parenting for linked sets / seated avatars
+  // 3D Mesh asset handling (sculptType == 5, GLTF == 6, or shape == 'mesh' with valid asset UUID)
+  if (!isAvatar && msg.sculptId && (msg.sculptType === 5 || msg.sculptType === 6 || msg.shape === 'mesh' || msg.isMesh)) {
+    mesh.userData._meshId = msg.sculptId;
+    mesh.userData._textureIds = msg.textureIds || (msg.textureId ? [msg.textureId] : []);
+    applyMeshAssetToMesh(mesh, msg.sculptId, msg.scale || [1,1,1], mesh.userData._textureIds);
+  }
+
+  // Sculpted mesh handling (procedural RGB displacement)
+  if (!isAvatar && msg.sculptId && msg.sculptType && msg.sculptType !== 5 && msg.sculptType !== 6) {
+    mesh.userData._sculptId = msg.sculptId;
+    mesh.userData._sculptType = msg.sculptType;
+    mesh.userData._sculptFlags = msg.sculptFlags || 0;
+    applySculptToMesh(mesh, msg.sculptId, msg.sculptType, msg.sculptFlags || 0, msg.scale || [1,1,1]);
+  }
+
+  // Lights & Flexibles
+  if (!isAvatar) {
+    if (msg.light) applyLightToMesh(mesh, msg.light);
+    if (msg.flexible) mesh.userData._flexible = msg.flexible;
+    if (msg.text) applyTextToMesh(mesh, msg.text, msg.scale);
+  }
+
+  // Parenting for linked sets / seated avatars / attachments
   const parentMeshNow = msg.parentId ? objectMeshes.get(msg.parentId) : null;
   const desiredParent = parentMeshNow || scene;
   if (mesh.parent !== desiredParent) desiredParent.add(mesh);
@@ -1069,13 +1881,6 @@ function upsertObject(msg) {
 
   const pos = simToThree(msg.pos);
   if (isAvatar) {
-    // ObjectUpdate/Compressed position for avatars is reported near pelvis
-    // height (see llvoavatar.cpp: root_pos.z -= 0.5*bodySize - pelvisToFoot
-    // before the real viewer places the avatar), but our body mesh's local
-    // origin is at the feet. Without this correction every other avatar's
-    // feet/legs/torso sink underground, leaving only the head visible above
-    // the terrain. Matches the offset already assumed for the self avatar's
-    // ground placement above (worldFloorY = ... - 0.8).
     pos.y -= 0.8;
   }
   mesh.position.copy(pos);
@@ -1087,14 +1892,10 @@ function upsertObject(msg) {
   if (!isAvatar && msg.particle) {
     ensureParticleSystem(msg.localId, mesh, msg.particle);
   } else if (particleSystems.has(msg.localId) && !msg.particle) {
-    // keep existing system briefly if removed? remove after 2s
-    // Do not immediately kill — particles fade out
+    // keep existing system briefly
   }
 
-  // Floating name tag, from the FirstName/LastName the avatar carries in its
-  // NameValue field (see bridge.py _parse_avatar_name) -- only sent on full/
-  // compressed updates, not terse ones, so this may arrive a beat after the
-  // mesh itself and needs to be able to update an already-shown tag too.
+  // Floating name tag
   if (isAvatar && (msg.firstName || msg.lastName)) {
     const name = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
     const existing = avatarNameSprites.get(msg.localId);
@@ -1107,8 +1908,34 @@ function upsertObject(msg) {
   }
 
   const prev = objectState.get(msg.localId);
-  objectState.set(msg.localId, { fullId: msg.fullId, pcode: msg.pcode, isAvatar, textureId: msg.textureId, textureIds: msg.textureIds, shape: msg.shape, particle: msg.particle });
-  // update hud counts
+  const cachedProp = msg.fullId ? objectPropertiesCache.get(msg.fullId) : null;
+  const name = msg.name || prev?.name || cachedProp?.name || null;
+  const desc = msg.desc || prev?.desc || cachedProp?.desc || null;
+  const text = msg.text || prev?.text || null;
+  const title = msg.title || prev?.title || null;
+  const firstName = msg.firstName || prev?.firstName || null;
+  const lastName = msg.lastName || prev?.lastName || null;
+  objectState.set(msg.localId, {
+    fullId: msg.fullId,
+    pcode: msg.pcode,
+    isAvatar,
+    isSelf: msg.isSelf,
+    name,
+    desc,
+    text,
+    title,
+    firstName,
+    lastName,
+    textureId: msg.textureId,
+    textureIds: msg.textureIds,
+    shape: msg.shape,
+    particle: msg.particle,
+    sculptId: msg.sculptId,
+    sculptType: msg.sculptType,
+    sculptFlags: msg.sculptFlags,
+    light: msg.light,
+    flexible: msg.flexible
+  });
   _objCount = [...objectState.values()].filter(v=>!v.isAvatar).length;
   _avatarCount = [...objectState.values()].filter(v=>v.isAvatar).length;
   updateHudStats();
@@ -1328,7 +2155,9 @@ function handleBridgeMessage(msg) {
       waterHeight = msg.waterHeight;
       worldFloorY = msg.waterHeight;
       haveRealWaterHeight = true;
+      if (msg.simName) currentRegionName = msg.simName;
       repositionGroundWater();
+      updateHudStats();
       addChatLine('System', `Region "${msg.simName}", water height ${msg.waterHeight.toFixed(1)}m.`);
       break;
     case 'object':
@@ -1347,6 +2176,40 @@ function handleBridgeMessage(msg) {
     case 'terrain_patch':
       applyTerrainPatch(msg);
       break;
+    case 'object_properties': {
+      const { fullId, name, desc, touchName, sitName } = msg;
+      if (fullId) {
+        objectPropertiesCache.set(fullId, { name, desc, touchName, sitName });
+        for (const [lid, st] of objectState.entries()) {
+          if (st.fullId === fullId) {
+            if (name) st.name = name;
+            if (desc) st.desc = desc;
+            if (touchName) st.touchName = touchName;
+            if (sitName) st.sitName = sitName;
+
+            const newShape = resolveObjectShape(st);
+            const m = objectMeshes.get(lid);
+            if (m && !st.isAvatar && m.userData._shape !== newShape) {
+              m.userData._shape = newShape;
+              const scale = m.userData._scale || [1, 1, 1];
+              const detail = m.userData._detail || 'high';
+              const newKey = `${newShape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:${detail}`;
+              m.userData._scaleKey = newKey;
+              m.geometry.dispose();
+              m.geometry = makePrimGeometry(newShape, scale, detail);
+              if (!Array.isArray(m.material) && !m.material.map && (newShape === 'tree' || newShape === 'grass')) {
+                m.material.color.set(0x3e7a44);
+              }
+            }
+
+            if (selectedLocalId === lid) {
+              updateTargetHint(st, lastPointingDist);
+            }
+          }
+        }
+      }
+      break;
+    }
     case 'chat':
       addChatLine(msg.from, msg.message);
       break;
@@ -1387,6 +2250,7 @@ loginForm.addEventListener('submit', async (e) => {
   setLoginStatus('Logging in...');
 
   const region = document.getElementById('region-name')?.value.trim() || 'Nexus';
+  currentRegionName = region;
   const startType = startTypeSelect ? startTypeSelect.value : 'custom';
   const startX = parseFloat(document.getElementById('start-x')?.value) || 128;
   const startY = parseFloat(document.getElementById('start-y')?.value) || 128;
@@ -1398,6 +2262,7 @@ loginForm.addEventListener('submit', async (e) => {
   } else {
     customStartPos = null;
   }
+  updateHudStats();
 
   send({
     type: 'login',
@@ -1461,6 +2326,8 @@ function onLoggedIn(msg) {
   document.getElementById('chatbar').style.display = 'flex';
   document.getElementById('toolbar').style.display = 'flex';
   document.getElementById('crosshair').style.display = 'block';
+  selectedSex = getSelectedSex();
+  rebuildSelfAvatar(selectedSex, false);
   addChatLine('System', `Logged in as ${msg.firstName} ${msg.lastName}. Click the 3D view to look around. Double-click or T to touch, G to sit.`);
 }
 
@@ -1518,13 +2385,18 @@ function setFlying(on) {
 }
 
 renderer.domElement.addEventListener('click', () => {
+  if (document.activeElement && typeof document.activeElement.blur === 'function') {
+    document.activeElement.blur();
+  }
   if (loggedIn && document.pointerLockElement !== renderer.domElement) renderer.domElement.requestPointerLock();
 });
 // double-click to touch pointed object without needing T
 renderer.domElement.addEventListener('dblclick', (e) => {
   if (selectedLocalId != null) {
+    const st = objectState.get(selectedLocalId);
+    const objName = getObjectName(st);
     touchObject(selectedLocalId);
-    addChatLine('System', `Touched ${selectedLocalId}`);
+    addChatLine('System', `Touched "${objName}"`);
     e.preventDefault();
   }
 });
@@ -1571,35 +2443,35 @@ function isTypingTarget(el) {
 }
 
 window.addEventListener('keydown', (e) => {
-  if (isTypingTarget(document.activeElement)) return;
+  if (isTypingTarget(document.activeElement)) {
+    if (e.code === 'Escape') {
+      document.activeElement.blur();
+      e.preventDefault();
+    }
+    return;
+  }
+  const k = (e.key || '').toLowerCase();
+  if (e.code === 'KeyX' || k === 'x') {
+    cycleSex();
+    e.preventDefault();
+    return;
+  }
   switch (e.code) {
     case 'Enter': chatInput.focus(); e.preventDefault(); break;
     case 'KeyW': case 'ArrowUp': keyState.w = true; e.preventDefault(); break;
     case 'KeyS': case 'ArrowDown': keyState.s = true; e.preventDefault(); break;
     case 'KeyA': case 'ArrowLeft': keyState.a = true; e.preventDefault(); break;
     case 'KeyD': case 'ArrowRight': keyState.d = true; e.preventDefault(); break;
-    // Numpad9/Numpad3 cover the PgUp/PgDn legends on a numeric keypad --
-    // e.code reports the physical key regardless of NumLock, so those never
-    // match 'PageUp'/'PageDown' on keyboards where PgUp/PgDn live there.
-    // Space is jump-on-ground / ascend-while-flying (matches the real viewer,
-    // where AGENT_CONTROL_UP_POS serves both roles); PageUp is the dedicated
-    // start-flying-and-ascend key, kept separate so tapping Space to jump
-    // never yanks you into fly mode.
     case 'Space': keyState.space = true; if (!flying) jumpRequested = true; e.preventDefault(); break;
     case 'PageUp': case 'Numpad9': keyState.space = true; if (!flying) setFlying(true); e.preventDefault(); break;
     case 'ShiftLeft': case 'ShiftRight': keyState.shift = true; e.preventDefault(); break;
     case 'PageDown': case 'Numpad3': keyState.pgdn = true; e.preventDefault(); break;
     case 'KeyF': setFlying(!flying); break;
-    case 'KeyX': cycleSex(); break;
     case 'KeyN': showNamePrompt(); e.preventDefault(); break;
     case 'KeyT': if (selectedLocalId != null) touchObject(selectedLocalId); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
     case 'KeyE': if (selectedLocalId != null) touchObject(selectedLocalId); break;
     case 'Escape': send({ type: 'stand' }); document.exitPointerLock(); break;
-    // Front View / Rear View camera presets, matching the real viewer's
-    // app_settings/camera/Front.xml and TPP.xml (see cameraMode below).
-    // Numpad7/Numpad1 cover the Home/End legends on a numeric keypad, same
-    // NumLock-independent e.code quirk as the PgUp/PgDn numpad fix above.
     case 'Home': case 'Numpad7': cameraMode = 'front'; break;
     case 'End': case 'Numpad1': cameraMode = 'rear'; break;
   }
@@ -1644,6 +2516,45 @@ if (!sitBtn) {
   document.getElementById('toolbar').prepend(sitBtn);
 }
 
+function escapeHtml(str) {
+  if (!str) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+const requestedObjectProperties = new Set();
+const objectPropertiesCache = new Map();
+let lastPointingDist = 0;
+let lastMouseClientX = window.innerWidth / 2;
+let lastMouseClientY = window.innerHeight / 2;
+
+function getObjectName(st) {
+  if (!st) return 'Object';
+  if (st.isAvatar) {
+    if (st.isSelf) return 'You';
+    const fullName = `${st.firstName || ''} ${st.lastName || ''}`.trim();
+    return fullName || 'Avatar';
+  }
+  if (st.name && st.name !== 'Primitive' && st.name !== 'Object') return st.name;
+  if (st.title) return st.title;
+  if (st.text) return st.text;
+  if (st.name) return st.name;
+  if (st.shape) return `${st.shape.charAt(0).toUpperCase() + st.shape.slice(1)}`;
+  return 'Object';
+}
+
+function updateTargetHint(st, dist) {
+  const objName = getObjectName(st);
+  const distStr = typeof dist === 'number' ? dist.toFixed(1) : dist;
+  const isAv = st?.isAvatar;
+  const actionText = isAv ? 'Avatar' : 'Click/DblClick/E/T touch · G sit';
+  targetHint.innerHTML = `<span class="obj-name">${escapeHtml(objName)}</span> <span class="obj-dist">${distStr}m</span><div class="obj-actions">${actionText}</div>`;
+}
+
 // object picking for touch/sit — center of screen + optional mouse position when not locked
 const raycaster = new THREE.Raycaster();
 let selectedLocalId = null, selectedFullId = null;
@@ -1653,6 +2564,8 @@ const crosshairEl = document.getElementById('crosshair');
 let mouseUV = new THREE.Vector2(0,0);
 let useMousePick = false;
 renderer.domElement.addEventListener('mousemove', (e) => {
+  lastMouseClientX = e.clientX;
+  lastMouseClientY = e.clientY;
   if (document.pointerLockElement !== renderer.domElement) {
     const rect = renderer.domElement.getBoundingClientRect();
     mouseUV.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -1696,9 +2609,31 @@ function pickObject() {
           selectedLocalId = localId;
           const st = objectState.get(localId);
           selectedFullId = st ? st.fullId : null;
-          const dist = hit[0].distance.toFixed(1);
-          const name = st?.isAvatar ? 'Avatar' : 'Object';
-          targetHint.textContent = `${name} ${dist}m — Click/DblClick/E/T touch · G sit`;
+          lastPointingDist = hit[0].distance;
+
+          if (st && !st.isAvatar && st.fullId) {
+            if (objectPropertiesCache.has(st.fullId)) {
+              const cached = objectPropertiesCache.get(st.fullId);
+              if (cached.name && !st.name) st.name = cached.name;
+              if (cached.desc && !st.desc) st.desc = cached.desc;
+            } else if (!requestedObjectProperties.has(st.fullId)) {
+              requestedObjectProperties.add(st.fullId);
+              send({ type: 'request_object_properties', fullId: st.fullId });
+            }
+          }
+
+          updateTargetHint(st, hit[0].distance);
+
+          if (useMousePick && document.pointerLockElement !== renderer.domElement) {
+            targetHint.style.top = `${lastMouseClientY + 16}px`;
+            targetHint.style.left = `${lastMouseClientX}px`;
+            targetHint.style.transform = 'translate(-50%, 0)';
+          } else {
+            targetHint.style.top = '50%';
+            targetHint.style.left = '50%';
+            targetHint.style.transform = 'translate(-50%, 16px)';
+          }
+
           targetHint.style.display = 'block';
           crosshairEl.classList.add('target');
           if (touchBtn) touchBtn.disabled = false;
@@ -1755,9 +2690,8 @@ let moveHoldStart = 0;
 // throw away anyway -- both handled below.
 // --------------------------------------------------------------------
 // Matches AgentUpdate's Far value sent to the sim (bridge.py send_agent_update)
-// -- the sim already culls anything beyond that, so capping the client tighter
-// than 128 was hiding objects and avatars the sim had already sent us.
-const DRAW_DISTANCE = 128;
+// -- set to 512m so entire cities and region builds are visible across the sim.
+const DRAW_DISTANCE = 512;
 // Beyond this, avatars still render (bone pose is a one-time-per-update cost,
 // not worth hiding someone over) but stop re-posing every single frame --
 // the walk-cycle refresh rate drops instead of the geometry itself, since
@@ -1789,14 +2723,19 @@ function updatePrimCulling() {
     if (st?.isAvatar) continue;
     const dist = mesh.position.distanceTo(playerPos);
     mesh.visible = dist <= DRAW_DISTANCE;
-    // Geometry LOD: only round shapes (cylinder/sphere -- what sculpts render
-    // as, see makePrimGeometry) actually have a lower-segment variant worth
-    // swapping to; box/prism are already minimal-poly.
+    if (mesh.userData._isMeshAsset || mesh.userData._meshId) continue;
     const shape = mesh.userData._shape;
-    if (shape !== 'cylinder' && shape !== 'sphere') continue;
     const wantDetail = dist <= LOD_DISTANCE ? 'high' : 'low';
     if (mesh.userData._detail === wantDetail) continue;
+
     const scale = mesh.userData._scale || [1, 1, 1];
+    if (mesh.userData._sculptId && mesh.userData._sculptType && mesh.userData._sculptType !== 5 && mesh.userData._sculptType !== 6) {
+      applySculptToMesh(mesh, mesh.userData._sculptId, mesh.userData._sculptType, mesh.userData._sculptFlags, scale, wantDetail === 'low');
+      mesh.userData._detail = wantDetail;
+      continue;
+    }
+
+    if (shape !== 'cylinder' && shape !== 'sphere' && shape !== 'tree' && shape !== 'rock' && shape !== 'cone' && shape !== 'torus' && shape !== 'tube' && shape !== 'ring') continue;
     const geom = makePrimGeometry(shape, scale, wantDetail);
     mesh.geometry.dispose();
     mesh.geometry = geom;
@@ -1810,6 +2749,16 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 0.05);
 
   if (loggedIn) {
+    // Flexible prims wind animation
+    const elapsedTime = clock.getElapsedTime();
+    for (const [, mesh] of objectMeshes) {
+      if (mesh.userData._flexible && mesh.visible) {
+        const flex = mesh.userData._flexible;
+        const sway = Math.sin(elapsedTime * (1.8 + (flex.wind || 0.4))) * 0.04 * (flex.tension || 1.0);
+        mesh.rotation.z += sway * dt;
+      }
+    }
+
     if (keyState.a) yawEuler += TURN_RATE * dt;
     if (keyState.d) yawEuler -= TURN_RATE * dt;
     // Keep yaw wrapped to (-PI, PI]. It's sent to the bridge as the z
@@ -1945,6 +2894,7 @@ function animate() {
     sendTimer += dt;
     if (sendTimer > 0.1) {
       sendTimer = 0;
+      updateHudStats();
       let keys = 0;
       if (keyState.w || mouseForward) keys |= CTRL_AT_POS;
       if (keyState.s || mouseBackward) keys |= CTRL_AT_NEG;

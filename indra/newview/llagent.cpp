@@ -2740,6 +2740,10 @@ void LLAgent::endAnimationUpdateUI()
 
         LLPanelStandStopFlying::getInstance()->setVisible(true);
 
+        // <CS:Craftstorm> ...but leaving mouselook must not undo Zen mode
+        gViewerWindow->applyZenMode();
+        // </CS:Craftstorm>
+
         LLToolMgr::getInstance()->setCurrentToolset(gBasicToolset);
 
         LLFloaterCamera::onLeavingMouseLook();

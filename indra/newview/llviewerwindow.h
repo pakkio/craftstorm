@@ -187,6 +187,11 @@ public:
     void            initWorldUI();
     void            setUIVisibility(bool);
     bool            getUIVisibility();
+    // <CS:Craftstorm> Zen mode
+    void            setZenMode(bool zen);
+    bool            getZenMode() const;
+    void            applyZenMode();
+    // </CS:Craftstorm>
     void            handlePieMenu(S32 x, S32 y, MASK mask);
 
     // <FS:Ansariel> Improved menu and navigation bar

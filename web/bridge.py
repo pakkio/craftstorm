@@ -25,7 +25,7 @@ directly and returns every decoded component as a plain array, so the extra
 one can just be sliced off. Requires: pip install -r web/requirements.txt.
 
 Run: python3 web/bridge.py
-Then open http://localhost:8080/ in a browser.
+Then open http://localhost:8088/ in a browser.
 """
 import asyncio
 import base64
@@ -48,12 +48,13 @@ from PIL import Image
 import imagecodecs
 import time
 import datetime
+import gzip
+import llsd
 
 def _log(msg):
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{ts}] {msg}"
     print(line, flush=True)
-    # also ensure file if running under nohup > /tmp/bridge.log
     try:
         with open("/tmp/bridge.log", "a") as f:
             f.write(line + "\n")
@@ -61,23 +62,14 @@ def _log(msg):
         pass
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
-PORT = 8088  # single port for both the static page and the WebSocket,
-             # so only one port needs to be open through any firewall/NAT
+PORT = 8088  # single port for both the static page and the WebSocket
 
-# Texture fetching is keyed by UUID only (not per-session): the last agent
-# to log in via this bridge is who we fetch textures as. Fine for the
-# one-guest-at-a-time use case this tool targets.
 LAST_LOGGED_IN_SESSION = None
 TEXTURE_PNG_CACHE = {}  # texture uuid -> PNG bytes
+MESH_JSON_CACHE = {}  # mesh uuid -> JSON bytes
 
-# Dedicated pool for texture fetch+decode, kept separate from the default
-# executor (used by login/CAPS negotiation) so a stuck decode can't starve
-# those. imagecodecs.jpeg2k_decode has no internal timeout, and this grid's
-# baked avatar textures are already known to hit OpenJPEG edge cases (see
-# module docstring) -- a hang there previously leaked a thread permanently
-# from the shared default executor, and after enough sessions it silently
-# exhausted the pool, wedging every future texture fetch with no error logged.
 TEXTURE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="texfetch")
+MESH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="meshfetch")
 TEXTURE_FETCH_TIMEOUT = 25
 
 # --------------------------------------------------------------------------
@@ -118,6 +110,9 @@ MSG = {
     "RegionHandshakeReply": (FREQ_LOW, 149),
     "AvatarAppearance": (FREQ_LOW, 158),
     "LayerData": (FREQ_HIGH, 11),
+    "RequestObjectPropertiesFamily": (FREQ_MEDIUM, 5),
+    "ObjectPropertiesFamily": (FREQ_MEDIUM, 10),
+    "ObjectProperties": (FREQ_MEDIUM, 9),
 }
 NUM_TO_NAME = {}
 for _name, (_freq, _num) in MSG.items():
@@ -132,6 +127,10 @@ PCODE_AVATAR = 0x2F  # LL_PCODE_LEGACY_AVATAR = 0x20 | LL_PCODE_LEGACY(15)
 TEX_HEAD_BAKED, TEX_UPPER_BAKED, TEX_LOWER_BAKED = 8, 9, 10
 TEX_FACE_COUNT = 64
 PCODE_VOLUME = 9     # LL_PCODE_VOLUME (generic prim/mesh)
+PCODE_GRASS = 0x5F     # 95 (LL_PCODE_LEGACY_GRASS)
+PCODE_TREE_NEW = 0x6F  # 111 (LL_PCODE_TREE_NEW)
+PCODE_ROCK = 0x9F      # 159 (LL_PCODE_LEGACY_ROCK)
+PCODE_TREE = 0xFF      # 255 (LL_PCODE_LEGACY_TREE)
 
 CTRL_AT_POS = 0x1
 CTRL_AT_NEG = 0x2
@@ -522,7 +521,7 @@ class Session:
         if seed_cap:
             asyncio.ensure_future(self._negotiate_caps(seed_cap))
 
-    CAPS_WANTED = ("GetTexture", "SetDisplayName")
+    CAPS_WANTED = ("GetTexture", "SetDisplayName", "GetMesh", "GetMesh2", "ViewerAsset")
 
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
@@ -539,12 +538,8 @@ class Session:
         retry_after = resp.getheader("Retry-After")
         conn.close()
         if status != 200:
-            # The sim's SeedCapRequest answers 503+Retry-After while the
-            # agent's caps object is still activating, right in the window
-            # this fires after login -- not a real failure, just early.
             return None, float(retry_after) if retry_after else 2.0
         root = ET.fromstring(data)
-        # LLSD-XML map is a flat <key>/<value> child sequence; walk it in pairs.
         map_el = root.find(".//map")
         children = list(map_el) if map_el is not None else []
         found = {}
@@ -564,7 +559,8 @@ class Session:
             if found:
                 self.get_texture_url = found.get("GetTexture")
                 self.set_display_name_url = found.get("SetDisplayName")
-                _log(f"capabilities: GetTexture={bool(self.get_texture_url)} SetDisplayName={bool(self.set_display_name_url)}")
+                self.get_mesh_url = found.get("GetMesh2") or found.get("GetMesh") or found.get("ViewerAsset")
+                _log(f"capabilities: GetTexture={bool(self.get_texture_url)} GetMesh={bool(self.get_mesh_url)} SetDisplayName={bool(self.set_display_name_url)}")
                 return
             if retry_after is None:
                 _log("CAPS negotiation: sim answered 200 but offered none of the requested capabilities")
@@ -660,7 +656,7 @@ class Session:
         # (off by default, but not guaranteed) -- keep it well past the
         # client's own fog/render distance so a region with culling enabled
         # doesn't silently shrink the world to less than what's on screen.
-        body += struct.pack("<f", 128.0)                 # Far
+        body += struct.pack("<f", 512.0)                 # Far
         body += struct.pack("<I", self.keys)             # ControlFlags
         body += struct.pack("<B", 0)                      # Flags
         await self.send("AgentUpdate", body)
@@ -699,6 +695,14 @@ class Session:
         self.keys |= CTRL_STAND_UP
         await self.send_agent_update()
         self.keys &= ~CTRL_STAND_UP
+
+    async def send_request_object_properties(self, target_full_id):
+        _log(f"request object properties {target_full_id}")
+        if not self.alive or not self.agent_id or not self.sock:
+            return
+        agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body = agent + struct.pack("<I", 0) + uuid_to_bytes(target_full_id)
+        await self.send("RequestObjectPropertiesFamily", body, reliable=False)
 
     async def logout(self):
         _log(f"logout agent {self.agent_id[:8] if self.agent_id else '?'} alive={self.alive}")
@@ -776,6 +780,10 @@ class Session:
                 self._handle_avatar_appearance(data, pos)
             elif name == "LayerData":
                 self._handle_layer_data(data, pos)
+            elif name == "ObjectPropertiesFamily":
+                self._handle_object_properties_family(data, pos)
+            elif name == "ObjectProperties":
+                self._handle_object_properties(data, pos)
         except Exception as e:
             print(f"[bridge] parse error in {name}: {e}")
 
@@ -1029,8 +1037,8 @@ class Session:
         real constants in indra/llmath/llvolume.h: profile low nibble is
         CIRCLE=0x00, SQUARE=0x01, ISOTRI/EQUALTRI/RIGHTTRI=0x02-0x04,
         CIRCLE_HALF=0x05; path (ignoring the 0x80 flexible flag) is LINE=0x10
-        for straight-extruded prims or CIRCLE/CIRCLE2=0x20/0x21/0x30 for the
-        swept-round shapes (sphere/torus/tube/ring)."""
+        for straight-extruded prims, CIRCLE/CIRCLE2=0x20/0x21/0x30 for the
+        swept-round shapes (sphere/torus/tube/ring), or CIRCLE2=0x40 for cone/pyramid."""
         ptype = profile_curve & 0x0F
         path_base = path_curve & 0x7F
         if path_base == 0x10:  # LINE: straight-extruded prims
@@ -1038,10 +1046,65 @@ class Session:
                 return "cylinder"
             if ptype in (0x02, 0x03, 0x04):
                 return "prism"
-            return "box"  # 0x01 SQUARE (box) or unknown
+            if ptype == 0x05:
+                return "cylinder_hemi"
+            return "box"  # 0x01 SQUARE (box)
         if path_base in (0x20, 0x21, 0x30):  # CIRCLE-ish: swept-round prims
+            if ptype == 0x00:
+                return "sphere"
+            if ptype == 0x01:
+                return "tube"
+            if ptype in (0x02, 0x03, 0x04):
+                return "ring"
+            if ptype == 0x05:
+                return "sphere_hemi"
             return "sphere"
+        if path_base == 0x40:  # CIRCLE2: conical sweeps
+            if ptype == 0x00:
+                return "cone"
+            if ptype == 0x01:
+                return "pyramid"
+            if ptype in (0x02, 0x03, 0x04):
+                return "tetrahedron"
+            if ptype == 0x05:
+                return "cone_hemi"
+            return "cone"
         return "box"
+
+    @staticmethod
+    def _shape_from_pcode(pcode):
+        pcode_map = {
+            1: "box",          # LL_PCODE_CUBE
+            2: "prism",        # LL_PCODE_PRISM
+            3: "tetrahedron",  # LL_PCODE_TETRAHEDRON
+            4: "pyramid",      # LL_PCODE_PYRAMID
+            5: "cylinder",     # LL_PCODE_CYLINDER
+            6: "cone",         # LL_PCODE_CONE
+            7: "sphere",       # LL_PCODE_SPHERE
+            8: "torus",        # LL_PCODE_TORUS
+            0x15: "cylinder_hemi",
+            0x16: "cone_hemi",
+            0x17: "sphere_hemi",
+            0x18: "torus",
+            0x5F: "grass",     # LL_PCODE_LEGACY_GRASS
+            0x6F: "tree",      # LL_PCODE_TREE_NEW
+            0x9F: "rock",      # LL_PCODE_LEGACY_ROCK
+            0xFF: "tree",      # LL_PCODE_LEGACY_TREE
+        }
+        return pcode_map.get(pcode)
+
+    @staticmethod
+    def _parse_name_values(nv_blob):
+        """Parse indra NameValue lines: <Name> <Type> <Class> <SendTo> <Data>."""
+        if not nv_blob:
+            return {}
+        text = nv_blob.rstrip(b"\x00").decode("utf-8", "replace")
+        res = {}
+        for line in text.split("\n"):
+            parts = line.split(" ", 4)
+            if len(parts) >= 5:
+                res[parts[0]] = parts[4].strip()
+        return res
 
     @staticmethod
     def _parse_avatar_name(nv_blob):
@@ -1050,19 +1113,66 @@ class Session:
         line -- see the format comment atop indra/llmessage/llnamevalue.cpp
         ("AvatarCharacter STRING RW DSV male1") and getNVPair("FirstName")/
         ("LastName") in llvoavatar.cpp. Returns (first, last) or (None, None)."""
-        if not nv_blob:
-            return None, None
-        text = nv_blob.rstrip(b"\x00").decode("utf-8", "replace")
-        first = last = None
-        for line in text.split("\n"):
-            parts = line.split(" ", 4)
-            if len(parts) < 5:
-                continue
-            if parts[0] == "FirstName":
-                first = parts[4]
-            elif parts[0] == "LastName":
-                last = parts[4]
-        return first, last
+        nvs = Session._parse_name_values(nv_blob)
+        return nvs.get("FirstName"), nvs.get("LastName")
+
+    def _handle_object_properties_family(self, data, pos):
+        try:
+            request_flags = struct.unpack_from("<I", data, pos)[0]; pos += 4
+            object_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+            owner_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+            group_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+            pos += 20  # BaseMask, OwnerMask, GroupMask, EveryoneMask, NextOwnerMask
+            ownership_cost = struct.unpack_from("<i", data, pos)[0]; pos += 4
+            sale_type = data[pos]; pos += 1
+            sale_price = struct.unpack_from("<i", data, pos)[0]; pos += 4
+            category = struct.unpack_from("<I", data, pos)[0]; pos += 4
+            last_owner_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+            name_raw, pos = self._read_variable(data, pos, 1)
+            desc_raw, pos = self._read_variable(data, pos, 1)
+            name = name_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
+            desc = desc_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
+            self._send_to_browser({
+                "type": "object_properties",
+                "fullId": object_id,
+                "name": name,
+                "desc": desc,
+            })
+        except Exception as e:
+            _log(f"Error handling ObjectPropertiesFamily: {e}")
+
+    def _handle_object_properties(self, data, pos):
+        try:
+            num_objects = data[pos]; pos += 1
+            for _ in range(num_objects):
+                object_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+                creator_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+                owner_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+                group_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+                pos += 8  # CreationDate
+                pos += 20  # BaseMask, OwnerMask, GroupMask, EveryoneMask, NextOwnerMask
+                pos += 1 + 4 + 4  # AggregatePerms, AggregatePermTextures, AggregatePermTexturesOwner
+                pos += 1  # OwnershipCost
+                pos += 1 + 4 + 4  # SaleType, SalePrice, Category
+                pos += 16  # LastOwnerID
+                name_raw, pos = self._read_variable(data, pos, 1)
+                desc_raw, pos = self._read_variable(data, pos, 1)
+                touch_raw, pos = self._read_variable(data, pos, 1)
+                sit_raw, pos = self._read_variable(data, pos, 1)
+                name = name_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
+                desc = desc_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
+                touch_name = touch_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
+                sit_name = sit_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
+                self._send_to_browser({
+                    "type": "object_properties",
+                    "fullId": object_id,
+                    "name": name,
+                    "desc": desc,
+                    "touchName": touch_name,
+                    "sitName": sit_name,
+                })
+        except Exception as e:
+            _log(f"Error handling ObjectProperties: {e}")
 
     @staticmethod
     def _extract_texture_ids(te_blob, max_faces=32):
@@ -1098,55 +1208,71 @@ class Session:
                 asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
 
     def _parse_compressed_blob(self, b):
+        """Parse one 100+-byte record from an ObjectUpdateCompressed message.
+        Unpacks flags, scale, pos, rot, then delegates trailing variable blocks
+        to _extract_compressed_extras for TE/particle/parent data."""
+        if len(b) < 56:
+            return None
         p = 0
+        update_flags = struct.unpack_from("<I", b, p)[0]; p += 4
         full_id = bytes_to_uuid(b[p:p + 16]); p += 16
         local_id = struct.unpack_from("<I", b, p)[0]; p += 4
         pcode = b[p]; p += 1
-        p += 1  # State
-        p += 4  # CRC
-        p += 1  # Material
-        p += 1  # ClickAction
-        scale = list(struct.unpack_from("<fff", b, p)); p += 12
-        position = list(struct.unpack_from("<fff", b, p)); p += 12
-        rot_vec = struct.unpack_from("<fff", b, p); p += 12
-        rot = self._quat_from_vec3(*rot_vec)
+        pos_mode = b[p]; p += 1
+        pos_raw = struct.unpack_from("<fff", b, p); p += 12
+        vel_raw = struct.unpack_from("<fff", b, p); p += 12
+        rot_raw = struct.unpack_from("<fff", b, p); p += 12
+        rot = self._quat_from_vec3(*rot_raw)
+        scale_raw = struct.unpack_from("<fff", b, p); p += 12
+        # Default shape from pcode
+        shape = self._shape_from_pcode(pcode)
         obj = {
             "fullId": full_id, "localId": local_id, "pcode": pcode,
-            "scale": scale, "pos": position, "rot": rot,
+            "scale": list(scale_raw), "pos": list(pos_raw), "rot": rot,
             "isAvatar": pcode == PCODE_AVATAR,
             "isSelf": full_id == self.agent_id,
-            "parentId": 0,
+            "shape": shape,
         }
-        # Everything past here (Owner UUID onward) is a long chain of
-        # optional, flag-gated fields we don't otherwise care about; a
-        # parse slip here must never take down position/rotation above,
-        # since those are already trustworthy and object dicts are
-        # length-prefixed at the outer message level anyway.
         try:
             extras = self._extract_compressed_extras(b, p)
-            obj["parentId"] = extras["parentId"]
-            obj["textureId"] = extras["textureId"]
-            obj["textureIds"] = extras["textureIds"]
-            # propagate particle if present
+            obj["parentId"] = extras.get("parentId", 0)
+            obj["textureId"] = extras.get("textureId")
+            obj["textureIds"] = extras.get("textureIds", [])
             if extras.get("particle"):
                 obj["particle"] = extras["particle"]
-            # propagate shape hint if present (from extra params)
+            if extras.get("sculptId"):
+                obj["sculptId"] = extras.get("sculptId")
+                obj["sculptType"] = extras.get("sculptType")
+                obj["sculptFlags"] = extras.get("sculptFlags")
+            if extras.get("light"):
+                obj["light"] = extras["light"]
+            if extras.get("flexible"):
+                obj["flexible"] = extras["flexible"]
+            if extras.get("isMesh"):
+                obj["isMesh"] = extras["isMesh"]
+            if extras.get("volumeParams"):
+                obj["volumeParams"] = extras["volumeParams"]
+            # propagate shape hint if present
             if extras.get("shape"):
                 obj["shape"] = extras["shape"]
+            elif shape:
+                obj["shape"] = shape
             if extras.get("firstName") or extras.get("lastName"):
                 obj["firstName"] = extras["firstName"]
                 obj["lastName"] = extras["lastName"]
+            if extras.get("name"):
+                obj["name"] = extras["name"]
+            if extras.get("title"):
+                obj["title"] = extras["title"]
+            if extras.get("text"):
+                obj["text"] = extras["text"]
         except Exception:
             obj["textureId"] = None
             obj["textureIds"] = []
         return obj
 
     def _extract_compressed_extras(self, b, p):
-        """Returns dict with parentId, textureId, textureIds, particle, shape.
-        Position/rotation for linked children and seated avatars are relative
-        to ParentID, not absolute -- capturing it lets the browser reparent
-        the mesh in the three.js scene graph."""
-        # defensive: any truncation returns safe defaults instead of dropping the object
+        """Returns dict with parentId, textureId, textureIds, particle, shape, sculptId, light, flex, name, title, text."""
         try:
             if p + 4 > len(b):
                 return {"parentId": 0, "textureId": None, "textureIds": [], "particle": None, "shape": None}
@@ -1163,8 +1289,9 @@ class Session:
                 if p + 4 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
                 parent_id = struct.unpack_from("<I", b, p)[0]
                 p += 4  # ParentID
+            is_tree = bool(flags & 0x2)
             if flags & 0x2:
-                if p + 1 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+                if p + 1 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": "tree"}
                 p += 1  # TreeData
             elif flags & 0x1:
                 if p + 8 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
@@ -1172,9 +1299,13 @@ class Session:
                 n = struct.unpack_from("<I", b, p)[0]; p += 4
                 if p + n > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
                 p += n
+            text = None
             if flags & 0x4:
                 try:
-                    _, p = self._read_cstring(b, p)  # hover Text
+                    text_raw, p = self._read_cstring(b, p)  # hover Text
+                    t_str = text_raw.decode("utf-8", "replace").strip()
+                    if t_str:
+                        text = t_str
                 except Exception:
                     return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
                 if p + 4 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
@@ -1197,65 +1328,113 @@ class Session:
                 else:
                     # truncated particle block — skip what we can
                     p = len(b)
-            shape = None
+            shape = "tree" if is_tree else None
+            sculpt_id = None
+            sculpt_type = 0
+            sculpt_flags = 0
+            is_mesh = False
+            light = None
+            flexible = None
             if p >= len(b):
-                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
             num_params = b[p]; p += 1
             for _ in range(num_params):
                 if p + 6 > len(b): break
                 param_type = struct.unpack_from("<H", b, p)[0]; p += 2
                 n = struct.unpack_from("<I", b, p)[0]; p += 4
                 if p + n > len(b): break
-                # attempt to detect sculpt/mesh extra params for shape hint
                 try:
-                    if param_type == 0x30 and n >= 1:  # sculpt
-                        sculpt_type = b[p+1] if n>1 else 0
-                        shape = {1: "sphere", 2: "torus", 4: "cylinder"}.get(sculpt_type, "sphere")
-                    elif param_type == 0x53:
+                    if param_type == 0x30 and n >= 17:  # PARAMS_SCULPT: 16 bytes UUID + 1 byte type
+                        sculpt_id = bytes_to_uuid(b[p : p + 16])
+                        sculpt_type = b[p + 16] & 0x07
+                        sculpt_flags = b[p + 16] & 0xF8
+                        if sculpt_type in (5, 6):  # LL_SCULPT_TYPE_MESH / GLTF
+                            shape = "mesh"
+                            is_mesh = True
+                        elif sculpt_id and sculpt_id != ZERO_UUID_STR:
+                            shape = "sculpt"
+                        elif sculpt_type == 4:
+                            shape = "cylinder"
+                        elif sculpt_type == 2:
+                            shape = "torus"
+                        elif sculpt_type == 3:
+                            shape = "prism"
+                        elif sculpt_type == 1:
+                            shape = "sphere"
+                    elif param_type == 0x20 and n >= 16:  # PARAMS_LIGHT
+                        lr, lg, lb, _ = b[p], b[p+1], b[p+2], b[p+3]
+                        lrad = struct.unpack_from("<f", b, p + 4)[0]
+                        lcut = struct.unpack_from("<f", b, p + 8)[0]
+                        lfall = struct.unpack_from("<f", b, p + 12)[0]
+                        light = {"color": [lr / 255.0, lg / 255.0, lb / 255.0], "radius": lrad, "cutoff": lcut, "falloff": lfall}
+                    elif param_type == 0x10 and n >= 4:  # PARAMS_FLEXIBLE
+                        ftens = (b[p] & 0x7F) / 10.0
+                        fdrag = (b[p + 1] & 0x7F) / 10.0
+                        fgrav = b[p + 2] / 10.0 - 10.0
+                        fwind = b[p + 3] / 10.0
+                        flexible = {"tension": ftens, "drag": fdrag, "gravity": fgrav, "wind": fwind}
+                    elif param_type in (0x53, 0x60, 0x70):  # PARAMS_MESH / PARAMS_EXTENDED_MESH
                         shape = "mesh"
+                        is_mesh = True
                 except Exception:
                     pass
                 p += n
             if flags & 0x10:
-                if p + 25 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+                if p + 25 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
                 p += 16 + 4 + 1 + 4  # SoundUUID, Gain, SoundFlags, SoundRadius
-            first_name = last_name = None
+            first_name = last_name = obj_name = obj_title = None
             if flags & 0x100:
                 try:
                     nv, p = self._read_cstring(b, p)  # NameValue
-                    first_name, last_name = self._parse_avatar_name(nv)
+                    nvs = self._parse_name_values(nv)
+                    first_name = nvs.get("FirstName")
+                    last_name = nvs.get("LastName")
+                    obj_name = nvs.get("AttachName") or nvs.get("Name")
+                    obj_title = nvs.get("Title")
                 except Exception:
-                    return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
-            # LLVolumeMessage::unpackVolumeParams(&volume_params, *dp), called from
-            # LLVOVolume::processUpdateMessage right after the base class's own
-            # processUpdateMessage (everything above this point) returns: PathParams
-            # (Curve U8, Begin U16, End U16, ScaleX/Y U8, ShearX/Y U8, Twist S8,
-            # TwistBegin S8, RadiusOffset S8, TaperX/Y S8, Revolutions U8, Skew S8 =
-            # 16 bytes) then ProfileParams (Curve U8, Begin U16, End U16, Hollow U16
-            # = 7 bytes) -- 23 unprefixed bytes that a prior version of this parser
-            # skipped straight past, reading them as if they were the TE length
-            # prefix below and desyncing every field after (texture always missed,
-            # shape always fell back to the ExtraParams-only sculpt/mesh check).
+                    return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
+            volume_params = None
             if p + 23 <= len(b):
                 path_curve = b[p]
                 profile_curve = b[p + 16]
                 if shape is None:
                     shape = self._shape_from_path_profile(path_curve, profile_curve)
+                p_beg = struct.unpack_from("<H", b, p + 1)[0] * 0.00002
+                p_end = struct.unpack_from("<H", b, p + 3)[0] * 0.00002
+                p_scalex = b[p + 5] * 0.01
+                p_scaley = b[p + 6] * 0.01
+                p_twist = struct.unpack_from("<b", b, p + 9)[0]
+                prof_beg = struct.unpack_from("<H", b, p + 17)[0] * 0.00002
+                prof_end = struct.unpack_from("<H", b, p + 19)[0] * 0.00002
+                prof_hollow = struct.unpack_from("<H", b, p + 21)[0] * 0.00002
+                volume_params = {
+                    "pathCurve": path_curve, "profileCurve": profile_curve,
+                    "pathBegin": p_beg, "pathEnd": p_end,
+                    "pathScaleX": p_scalex, "pathScaleY": p_scaley,
+                    "pathTwist": p_twist,
+                    "profileBegin": prof_beg, "profileEnd": prof_end,
+                    "profileHollow": prof_hollow,
+                }
                 p += 23
             else:
-                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
             if p + 4 > len(b):
-                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
             te_len = struct.unpack_from("<I", b, p)[0]; p += 4
             if te_len < 16 or p + te_len > len(b):
-                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
             texture_blob = b[p:p+te_len]
             texture_ids = self._extract_texture_ids(texture_blob, 32)
-            texture_id = bytes_to_uuid(texture_blob[0:16]) if te_len >=16 else None
+            texture_id = bytes_to_uuid(texture_blob[0:16]) if te_len >= 16 else None
             if texture_id == ZERO_UUID_STR:
                 texture_id = texture_ids[0] if texture_ids else None
-            return {"parentId": parent_id, "textureId": texture_id, "textureIds": texture_ids, "particle": particle, "shape": shape,
-                    "firstName": first_name, "lastName": last_name}
+            return {
+                "parentId": parent_id, "textureId": texture_id, "textureIds": texture_ids,
+                "particle": particle, "shape": shape,
+                "sculptId": sculpt_id, "sculptType": sculpt_type, "sculptFlags": sculpt_flags,
+                "isMesh": is_mesh, "light": light, "flexible": flexible, "volumeParams": volume_params,
+                "firstName": first_name, "lastName": last_name, "name": obj_name, "title": obj_title, "text": text
+            }
         except Exception as e:
             print(f"[bridge] _extract_compressed_extras truncated: {e}")
             return {"parentId": 0, "textureId": None, "textureIds": [], "particle": None, "shape": None}
@@ -1265,13 +1444,10 @@ class Session:
         try:
             end = b.index(b"\x00", p)
         except ValueError:
-            # no null terminator — treat rest as string and advance to end
             return b[p:], len(b)
         return b[p:end], end + 1
 
     def _handle_object_update_full(self, data, pos):
-        # Full uncompressed ObjectUpdate: rarer path, same fixed-size trailing
-        # binary blob (60 or 76 bytes, all F32, see llviewerobject.cpp).
         pos += 8 + 2
         num_objects = data[pos]; pos += 1
         _log(f"ObjectUpdate full {num_objects} objs")
@@ -1287,17 +1463,22 @@ class Session:
             objdata, pos = self._read_variable(data, pos, 1)
             parent_id = struct.unpack_from("<I", data, pos)[0]; pos += 4  # ParentID
             pos += 4  # UpdateFlags
-            # PathCurve,ProfileCurve(1+1) PathBegin,PathEnd(2+2)
-            # PathScaleX/Y,PathShearX/Y(1*4) PathTwist,PathTwistBegin,
-            # PathRadiusOffset,PathTaperX,PathTaperY,PathRevolutions,PathSkew(1*7)
-            # ProfileBegin,ProfileEnd,ProfileHollow(2*3)
-            # keep path/profile for shape hint (box/cylinder/sphere)
             path_curve = data[pos]; profile_curve = data[pos+1]
-            # A prior version of this heuristic had profile CIRCLE/SQUARE
-            # backwards, which showed every cube as a cylinder and every real
-            # cylinder as a box -- see _shape_from_path_profile for the real
-            # indra/llmath/llvolume.h constants.
-            shape = self._shape_from_path_profile(path_curve, profile_curve)
+            shape = self._shape_from_pcode(pcode) or self._shape_from_path_profile(path_curve, profile_curve)
+            p_beg = struct.unpack_from("<H", data, pos + 2)[0] * 0.00002
+            p_end = struct.unpack_from("<H", data, pos + 4)[0] * 0.00002
+            p_scalex = data[pos + 6] * 0.01
+            p_scaley = data[pos + 7] * 0.01
+            prof_beg = struct.unpack_from("<H", data, pos + 17)[0] * 0.00002
+            prof_end = struct.unpack_from("<H", data, pos + 19)[0] * 0.00002
+            prof_hollow = struct.unpack_from("<H", data, pos + 21)[0] * 0.00002
+            volume_params = {
+                "pathCurve": path_curve, "profileCurve": profile_curve,
+                "pathBegin": p_beg, "pathEnd": p_end,
+                "pathScaleX": p_scalex, "pathScaleY": p_scaley,
+                "profileBegin": prof_beg, "profileEnd": prof_end,
+                "profileHollow": prof_hollow,
+            }
             pos += 2 + 4 + 4 + 7 + 6
             _te, pos = self._read_variable(data, pos, 2)   # TextureEntry
             _ta, pos = self._read_variable(data, pos, 1)   # TextureAnim
@@ -1308,9 +1489,13 @@ class Session:
             _mu, pos = self._read_variable(data, pos, 1)   # MediaURL
             _ps, pos = self._read_variable(data, pos, 1)   # PSBlock
             _ep, pos = self._read_variable(data, pos, 1)   # ExtraParams
-            # check sculpt/mesh in ExtraParams for override
+            sculpt_id = None
+            sculpt_type = 0
+            sculpt_flags = 0
+            is_mesh = False
+            light = None
+            flexible = None
             if _ep:
-                # ExtraParams is a packed list of {type U16, data}; scan for sculpt(0x30)/mesh(0x53)
                 try:
                     ep_p = 0
                     ep_count = _ep[0]
@@ -1319,11 +1504,38 @@ class Session:
                         if ep_p+6 > len(_ep): break
                         ptype = struct.unpack_from("<H", _ep, ep_p)[0]; ep_p+=2
                         sz = struct.unpack_from("<I", _ep, ep_p)[0]; ep_p+=4
-                        if ptype == 0x30 and sz >= 2:
-                            sculpt_type = _ep[ep_p+1] if ep_p+1 < len(_ep) else 0
-                            shape = {1: "sphere", 2: "torus", 4: "cylinder"}.get(sculpt_type, "sphere")
-                        elif ptype == 0x53:
+                        if ptype == 0x30 and sz >= 17:
+                            sculpt_id = bytes_to_uuid(_ep[ep_p : ep_p + 16])
+                            sculpt_type = _ep[ep_p + 16] & 0x07
+                            sculpt_flags = _ep[ep_p + 16] & 0xF8
+                            if sculpt_type in (5, 6):
+                                shape = "mesh"
+                                is_mesh = True
+                            elif sculpt_id and sculpt_id != ZERO_UUID_STR:
+                                shape = "sculpt"
+                            elif sculpt_type == 4:
+                                shape = "cylinder"
+                            elif sculpt_type == 2:
+                                shape = "torus"
+                            elif sculpt_type == 3:
+                                shape = "prism"
+                            elif sculpt_type == 1:
+                                shape = "sphere"
+                        elif ptype == 0x20 and sz >= 16:
+                            lr, lg, lb, _ = _ep[ep_p], _ep[ep_p+1], _ep[ep_p+2], _ep[ep_p+3]
+                            lrad = struct.unpack_from("<f", _ep, ep_p + 4)[0]
+                            lcut = struct.unpack_from("<f", _ep, ep_p + 8)[0]
+                            lfall = struct.unpack_from("<f", _ep, ep_p + 12)[0]
+                            light = {"color": [lr / 255.0, lg / 255.0, lb / 255.0], "radius": lrad, "cutoff": lcut, "falloff": lfall}
+                        elif ptype == 0x10 and sz >= 4:
+                            ftens = (_ep[ep_p] & 0x7F) / 10.0
+                            fdrag = (_ep[ep_p + 1] & 0x7F) / 10.0
+                            fgrav = _ep[ep_p + 2] / 10.0 - 10.0
+                            fwind = _ep[ep_p + 3] / 10.0
+                            flexible = {"tension": ftens, "drag": fdrag, "gravity": fgrav, "wind": fwind}
+                        elif ptype in (0x53, 0x60, 0x70):
                             shape = "mesh"
+                            is_mesh = True
                         ep_p += sz
                 except Exception:
                     pass
@@ -1336,6 +1548,16 @@ class Session:
                 position = list(struct.unpack_from("<fff", objdata, off))
                 rv = struct.unpack_from("<fff", objdata, off + 36)
                 rot = self._quat_from_vec3(*rv)
+            particle = None
+            if len(_ps) >= 86:
+                try:
+                    particle = self._parse_legacy_ps_block(_ps[:86])
+                except Exception:
+                    pass
+            texture_ids = self._extract_texture_ids(_te, 32) if _te else []
+            texture_id = bytes_to_uuid(_te[0:16]) if len(_te) >= 16 else None
+            if texture_id == ZERO_UUID_STR:
+                texture_id = texture_ids[0] if texture_ids else None
             obj = {
                 "fullId": full_id, "localId": local_id, "pcode": pcode,
                 "scale": scale, "pos": position, "rot": rot,
@@ -1343,8 +1565,34 @@ class Session:
                 "isSelf": full_id == self.agent_id,
                 "parentId": parent_id,
                 "shape": shape,
+                "textureId": texture_id,
+                "textureIds": texture_ids,
+                "particle": particle,
+                "sculptId": sculpt_id,
+                "sculptType": sculpt_type,
+                "sculptFlags": sculpt_flags,
+                "isMesh": is_mesh,
+                "light": light,
+                "flexible": flexible,
+                "volumeParams": volume_params,
             }
-            if obj["isAvatar"]:
+            if len(_tx) > 0:
+                txt = _tx.rstrip(b"\x00").decode("utf-8", "replace").strip()
+                if txt:
+                    obj["text"] = txt
+            if len(_nv) > 0:
+                nvs = self._parse_name_values(_nv)
+                if obj["isAvatar"]:
+                    first = nvs.get("FirstName")
+                    last = nvs.get("LastName")
+                    if first or last:
+                        obj["firstName"] = first
+                        obj["lastName"] = last
+                else:
+                    if nvs.get("Title"): obj["title"] = nvs["Title"]
+                    if nvs.get("AttachName"): obj["name"] = nvs["AttachName"]
+                    elif nvs.get("Name"): obj["name"] = nvs["Name"]
+            elif obj["isAvatar"]:
                 first, last = self._parse_avatar_name(_nv)
                 if first or last:
                     obj["firstName"] = first
@@ -1520,6 +1768,235 @@ def _fetch_and_decode_texture(get_texture_url, texture_id):
     return out.getvalue()
 
 
+def _vec_coords(val, default):
+    if val is None:
+        return default
+    if isinstance(val, (list, tuple)):
+        return [float(x) for x in val]
+    if isinstance(val, dict):
+        return [float(val.get("x", default[0])), float(val.get("y", default[1])), float(val.get("z", default[2]))]
+    return default
+
+
+def _vec2_coords(val, default):
+    if val is None:
+        return default
+    if isinstance(val, (list, tuple)):
+        return [float(x) for x in val]
+    if isinstance(val, dict):
+        return [float(val.get("x", default[0])), float(val.get("y", default[1]))]
+    return default
+
+
+def _decode_mesh_asset(raw_bytes):
+    if not raw_bytes:
+        return None
+
+    # Handle top-level compression if present
+    try:
+        if raw_bytes[:2] == b"\x1f\x8b":
+            raw_bytes = gzip.decompress(raw_bytes)
+        elif raw_bytes[:2] in (b"\x78\x9c", b"\x78\x01", b"\x78\xda"):
+            raw_bytes = zlib.decompress(raw_bytes)
+    except Exception:
+        pass
+
+    bio = io.BytesIO(raw_bytes)
+    parsed_header = None
+    header_len = 0
+    try:
+        parsed_header = llsd.parse(bio)
+        header_len = bio.tell()
+    except Exception:
+        bio.seek(0)
+        try:
+            parsed_header = llsd.parse_binary_nohdr(bio)
+            header_len = bio.tell()
+        except Exception as e:
+            _log(f"mesh header parse error: {e}")
+            return None
+
+    if not isinstance(parsed_header, dict):
+        return None
+
+    # Extract highest available LOD slice
+    lod_model = None
+    for lod_key in ("high_lod", "medium_lod", "low_lod", "lowest_lod", "lod"):
+        if lod_key in parsed_header:
+            val = parsed_header[lod_key]
+            if isinstance(val, dict) and "size" in val:
+                offset = int(val.get("offset", 0))
+                size = int(val.get("size", 0))
+                if size > 0:
+                    slice_data = raw_bytes[header_len + offset : header_len + offset + size]
+                    try:
+                        decomp = zlib.decompress(slice_data)
+                    except Exception:
+                        try:
+                            decomp = gzip.decompress(slice_data)
+                        except Exception:
+                            decomp = slice_data
+                    try:
+                        lod_model = llsd.parse(decomp)
+                    except Exception:
+                        try:
+                            lod_model = llsd.parse_binary_nohdr(decomp)
+                        except Exception:
+                            lod_model = None
+                    if lod_model:
+                        break
+            elif isinstance(val, (list, dict)):
+                lod_model = val
+                break
+
+    if not lod_model:
+        return None
+    if isinstance(lod_model, dict):
+        lod_model = [lod_model]
+    if not isinstance(lod_model, list):
+        return None
+
+    faces_out = []
+    for face in lod_model:
+        if not isinstance(face, dict):
+            continue
+        pos_raw = face.get("Position")
+        if not pos_raw:
+            continue
+        pos_bytes = bytes(pos_raw)
+        if len(pos_bytes) < 6:
+            continue
+        idx_raw = face.get("TriangleList")
+        if not idx_raw:
+            continue
+        idx_bytes = bytes(idx_raw)
+
+        min_pos = _vec_coords(face.get("PositionDomain", {}).get("Min") if isinstance(face.get("PositionDomain"), dict) else None, [-0.5, -0.5, -0.5])
+        max_pos = _vec_coords(face.get("PositionDomain", {}).get("Max") if isinstance(face.get("PositionDomain"), dict) else None, [0.5, 0.5, 0.5])
+        rx = float(max_pos[0] - min_pos[0])
+        ry = float(max_pos[1] - min_pos[1])
+        rz = float(max_pos[2] - min_pos[2])
+
+        min_tc = _vec2_coords(face.get("TexCoord0Domain", {}).get("Min") if isinstance(face.get("TexCoord0Domain"), dict) else None, [0.0, 0.0])
+        max_tc = _vec2_coords(face.get("TexCoord0Domain", {}).get("Max") if isinstance(face.get("TexCoord0Domain"), dict) else None, [1.0, 1.0])
+        ru = float(max_tc[0] - min_tc[0])
+        rv = float(max_tc[1] - min_tc[1])
+
+        num_verts = len(pos_bytes) // 6
+        u16_pos = struct.unpack(f"<{num_verts * 3}H", pos_bytes[:num_verts * 6])
+
+        # Three.js coordinates: SL (x, y, z) -> Three.js (x, z, -y)
+        positions = []
+        for i in range(num_verts):
+            vx = (u16_pos[i * 3 + 0] / 65535.0) * rx + min_pos[0]
+            vy = (u16_pos[i * 3 + 1] / 65535.0) * ry + min_pos[1]
+            vz = (u16_pos[i * 3 + 2] / 65535.0) * rz + min_pos[2]
+            positions.extend([round(vx, 5), round(vz, 5), round(-vy, 5)])
+
+        num_indices = len(idx_bytes) // 2
+        indices = list(struct.unpack(f"<{num_indices}H", idx_bytes[:num_indices * 2]))
+
+        normals = []
+        norm_raw = face.get("Normal")
+        if norm_raw:
+            norm_bytes = bytes(norm_raw)
+            num_norms = len(norm_bytes) // 6
+            u16_norm = struct.unpack(f"<{num_norms * 3}H", norm_bytes[:num_norms * 6])
+            for i in range(min(num_norms, num_verts)):
+                nx = (u16_norm[i * 3 + 0] / 65535.0) * 2.0 - 1.0
+                ny = (u16_norm[i * 3 + 1] / 65535.0) * 2.0 - 1.0
+                nz = (u16_norm[i * 3 + 2] / 65535.0) * 2.0 - 1.0
+                normals.extend([round(nx, 4), round(nz, 4), round(-ny, 4)])
+
+        uvs = []
+        tc_raw = face.get("TexCoord0")
+        if tc_raw:
+            tc_bytes = bytes(tc_raw)
+            num_tcs = len(tc_bytes) // 4
+            u16_tc = struct.unpack(f"<{num_tcs * 2}H", tc_bytes[:num_tcs * 4])
+            for i in range(min(num_tcs, num_verts)):
+                u = (u16_tc[i * 2 + 0] / 65535.0) * ru + min_tc[0]
+                v = (u16_tc[i * 2 + 1] / 65535.0) * rv + min_tc[1]
+                uvs.extend([round(u, 5), round(v, 5)])
+
+        faces_out.append({
+            "positions": positions,
+            "indices": indices,
+            "normals": normals,
+            "uvs": uvs
+        })
+
+    return {"faces": faces_out}
+
+
+def _fetch_and_decode_mesh(session, mesh_id):
+    urls_to_try = []
+    if getattr(session, "get_mesh_url", None):
+        urls_to_try.append((session.get_mesh_url, f"?mesh_id={mesh_id}"))
+    if getattr(session, "get_texture_url", None):
+        urls_to_try.append((session.get_texture_url, f"?texture_id={mesh_id}"))
+        urls_to_try.append((session.get_texture_url, f"?mesh_id={mesh_id}"))
+
+    last_err = None
+    for base_url, query in urls_to_try:
+        try:
+            conn_host = base_url.split("://", 1)[1]
+            hostname, _, rest = conn_host.partition(":")
+            port_str, _, path = rest.partition("/")
+            port = int(port_str) if port_str else 80
+            conn = http.client.HTTPConnection(hostname, port, timeout=20)
+            conn.request("GET", f"/{path}{query}")
+            resp = conn.getresponse()
+            raw = resp.read()
+            conn.close()
+            if resp.status == 200:
+                decoded = _decode_mesh_asset(raw)
+                if decoded and decoded.get("faces"):
+                    return json.dumps(decoded).encode("utf-8")
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"Mesh fetch failed across endpoints: {last_err}")
+
+
+async def serve_mesh(mesh_id, writer):
+    json_bytes = MESH_JSON_CACHE.get(mesh_id)
+    if json_bytes is None:
+        session = LAST_LOGGED_IN_SESSION
+        if not session or (not getattr(session, "get_mesh_url", None) and not getattr(session, "get_texture_url", None)):
+            _log(f"mesh miss {mesh_id[:8]} no GetMesh/GetTexture CAP yet -> 503")
+            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+        _log(f"mesh fetch {mesh_id[:8]}...")
+        loop = asyncio.get_event_loop()
+        try:
+            json_bytes = await asyncio.wait_for(
+                loop.run_in_executor(MESH_EXECUTOR, _fetch_and_decode_mesh, session, mesh_id),
+                TEXTURE_FETCH_TIMEOUT,
+            )
+            _log(f"mesh ok {mesh_id[:8]} {len(json_bytes)} bytes")
+        except asyncio.TimeoutError:
+            _log(f"mesh fetch timed out for {mesh_id}")
+            writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+        except Exception as e:
+            _log(f"mesh fetch failed for {mesh_id}: {e}")
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+        MESH_JSON_CACHE[mesh_id] = json_bytes
+    else:
+        _log(f"mesh cache hit {mesh_id[:8]}")
+    header = (
+        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        f"Cache-Control: max-age=86400\r\nContent-Length: {len(json_bytes)}\r\nConnection: close\r\n\r\n"
+    ).encode()
+    writer.write(header + json_bytes)
+    await writer.drain()
+
+
 async def serve_texture(texture_id, writer):
     png = TEXTURE_PNG_CACHE.get(texture_id)
     if png is None:
@@ -1618,6 +2095,15 @@ async def handle_conn(reader, writer):
                     await writer.drain()
                 else:
                     await serve_texture(texture_id, writer)
+            elif clean_path.startswith("/mesh/"):
+                mesh_id = clean_path[len("/mesh/"):]
+                try:
+                    mesh_id = str(uuidlib.UUID(mesh_id))
+                except ValueError:
+                    writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                else:
+                    await serve_mesh(mesh_id, writer)
             else:
                 await serve_static(path, writer)
         finally:
@@ -1696,11 +2182,15 @@ async def dispatch(session: Session, cmd: dict):
     elif t == "stand":
         _log("dispatch stand")
         await session.send_stand()
+    elif t == "request_object_properties":
+        full_id = cmd.get("fullId")
+        if full_id:
+            await session.send_request_object_properties(full_id)
 
 
 async def main():
     servers = []
-    for p in (8080, 8088):
+    for p in (PORT,):
         try:
             s = await asyncio.start_server(handle_conn, "0.0.0.0", p)
             servers.append(s)

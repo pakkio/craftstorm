@@ -6077,6 +6077,38 @@ class LLViewCheckToggleUI : public view_listener_t
 };
 // </FS:Ansariel>
 
+// <CS:Craftstorm> Zen mode
+class CSViewToggleZenMode : public view_listener_t
+{
+    bool handleEvent(const LLSD& userdata)
+    {
+        gViewerWindow->setZenMode(!gViewerWindow->getZenMode());
+        return true;
+    }
+};
+
+class CSViewCheckZenMode : public view_listener_t
+{
+    bool handleEvent(const LLSD& userdata)
+    {
+        return gViewerWindow->getZenMode();
+    }
+};
+
+// Ctrl-Z is shared with Undo. Menu accelerators only fire for enabled items, so
+// rather than stealing the shortcut outright the Zen toggle stands down
+// whenever there is actually something to undo - which is only ever the case
+// while the build/edit tools are in use, and those are not on screen in Zen
+// mode anyway.
+class CSViewEnableZenMode : public view_listener_t
+{
+    bool handleEvent(const LLSD& userdata)
+    {
+        return !(LLEditMenuHandler::gEditMenuHandler && LLEditMenuHandler::gEditMenuHandler->canUndo());
+    }
+};
+// </CS:Craftstorm>
+
 void handle_object_owner_permissive()
 {
     // only send this if they're a god.
@@ -12864,6 +12896,12 @@ void initialize_menus()
     view_listener_t::addMenu(new LLViewDefaultUISize(), "View.DefaultUISize");
     view_listener_t::addMenu(new LLViewToggleUI(), "View.ToggleUI");
     view_listener_t::addMenu(new LLViewCheckToggleUI(), "View.CheckToggleUI"); // <FS:Ansariel> Notification not showing if hiding the UI
+
+    // <CS:Craftstorm> Zen mode
+    view_listener_t::addMenu(new CSViewToggleZenMode(), "View.ToggleZenMode");
+    view_listener_t::addMenu(new CSViewCheckZenMode(), "View.CheckZenMode");
+    view_listener_t::addMenu(new CSViewEnableZenMode(), "View.EnableZenMode");
+    // </CS:Craftstorm>
 
     view_listener_t::addMenu(new LLViewEnableMouselook(), "View.EnableMouselook");
     view_listener_t::addMenu(new LLViewEnableJoystickFlycam(), "View.EnableJoystickFlycam");

@@ -1,0 +1,15 @@
+# Runtime dependencies for web/bridge.py. Install with:
+#   pip install -r web/requirements.txt
+
+# Texture decode base (RGB(A)/L PNG output for the browser).
+Pillow>=11.3.0
+
+# Raw JPEG2000 decode for textures the sim serves via the GetTexture CAPS
+# endpoint. Required over Pillow's own J2K reader because some grids
+# (confirmed on this one) encode baked avatar textures with a 5th color
+# component beyond RGBA; Pillow's Jpeg2KImagePlugin only maps 1-4
+# components to an image mode and its C decoder rejects anything else
+# outright, even if the mode is forced by hand. imagecodecs wraps OpenJPEG
+# directly and returns every decoded component, so the extra one can just
+# be sliced off -- see the decode notes in bridge.py's module docstring.
+imagecodecs>=2026.8.16

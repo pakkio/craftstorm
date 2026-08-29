@@ -340,7 +340,23 @@ const textureCache = new Map(); // textureId -> THREE.Texture (may still be load
 // unset map falls back to the material's base color instead). This loader
 // retries with backoff and only hands the texture to a consumer once an
 // image has actually decoded.
-function loadTexture(textureId, onReady) {
+// Priority: 0 = self avatar, 1 = other avatars, 2+ = objects (by distance,
+// see textureDistancePriority). Login drops ~100 ObjectUpdates in one burst,
+// each firing its own texture request -- with no ordering, avatars (and
+// anything nearby) queued behind a wall of far-away prim textures and could
+// stay visibly untextured/naked for many seconds. Only MAX_CONCURRENT
+// requests are ever in flight; everything else waits in a priority queue
+// so avatar bakes and close-up prims always win the race.
+const MAX_CONCURRENT_TEXTURE_FETCHES = 6;
+let activeTextureFetches = 0;
+const textureFetchQueue = []; // {textureId, tex, attempt}
+
+function textureDistancePriority(pos) {
+  const dist = pos ? pos.distanceTo(playerPos) : Infinity;
+  return 2 + Math.min(8, Math.floor(dist / 15));
+}
+
+function loadTexture(textureId, onReady, priority = 9) {
   if (!textureId || textureId === '00000000-0000-0000-0000-000000000000') return null;
   let tex = textureCache.get(textureId);
   if (!tex) {
@@ -348,9 +364,13 @@ function loadTexture(textureId, onReady) {
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
     tex.anisotropy = 4;
-    tex.userData = { ready: false, waiters: [] };
+    tex.userData = { ready: false, waiters: [], priority };
     textureCache.set(textureId, tex);
-    fetchTextureImage(textureId, tex);
+    enqueueTextureFetch(textureId, tex, 0, priority);
+  } else if (!tex.userData.ready && priority < tex.userData.priority) {
+    tex.userData.priority = priority;
+    const queued = textureFetchQueue.find(q => q.tex === tex);
+    if (queued) { queued.priority = priority; textureFetchQueue.sort((a, b) => a.priority - b.priority); }
   }
   if (onReady) {
     if (tex.userData.ready) onReady(tex);
@@ -359,19 +379,38 @@ function loadTexture(textureId, onReady) {
   return tex;
 }
 
+function enqueueTextureFetch(textureId, tex, attempt, priority) {
+  textureFetchQueue.push({ textureId, tex, attempt, priority });
+  textureFetchQueue.sort((a, b) => a.priority - b.priority);
+  pumpTextureFetchQueue();
+}
+
+function pumpTextureFetchQueue() {
+  while (activeTextureFetches < MAX_CONCURRENT_TEXTURE_FETCHES && textureFetchQueue.length) {
+    const item = textureFetchQueue.shift();
+    activeTextureFetches++;
+    fetchTextureImage(item.textureId, item.tex, item.attempt);
+  }
+}
+
 function fetchTextureImage(textureId, tex, attempt = 0) {
   const img = new Image();
   img.onload = () => {
+    activeTextureFetches--;
     tex.image = img;
     tex.needsUpdate = true;
     tex.userData.ready = true;
     for (const cb of tex.userData.waiters) cb(tex);
     tex.userData.waiters.length = 0;
+    pumpTextureFetchQueue();
   };
   img.onerror = () => {
-    if (attempt >= 10) return;
-    const delay = Math.min(500 * 1.6 ** attempt, 8000);
-    setTimeout(() => fetchTextureImage(textureId, tex, attempt + 1), delay);
+    activeTextureFetches--;
+    if (attempt < 10) {
+      const delay = Math.min(500 * 1.6 ** attempt, 8000);
+      setTimeout(() => enqueueTextureFetch(textureId, tex, attempt + 1, tex.userData.priority), delay);
+    }
+    pumpTextureFetchQueue();
   };
   img.src = `/texture/${textureId}`;
 }
@@ -661,14 +700,19 @@ function poseAvatar(bones, phase, mode) {
 function applyBakedTextures(mesh, tex) {
   if (!mesh.userData.isRealAvatar) return;
   const { headMat, upperMat, lowerMat } = mesh.userData;
+  // Avatar bakes always jump the texture-fetch queue ahead of prim textures
+  // (priority 0 for the self avatar, 1 for everyone else) -- see loadTexture's
+  // priority queue. Otherwise these get crowded out by a login-time flood of
+  // far-away object textures and every avatar looks naked for many seconds.
+  const priority = mesh === selfAvatarMesh ? 0 : 1;
   // The baked texture is already the fully-composited skin+clothing color
   // from the sim -- the material's placeholder skin tint (set in
   // makeAvatarMesh so the body isn't blank white before the bake arrives)
   // must be cleared to white here, otherwise it keeps multiplying against
   // the real bake and tints/darkens every avatar toward its placeholder color.
-  if (tex.head) loadTexture(tex.head, (t) => { headMat.map = t; headMat.color.set(0xffffff); headMat.needsUpdate = true; });
-  if (tex.upper) loadTexture(tex.upper, (t) => { upperMat.map = t; upperMat.color.set(0xffffff); upperMat.needsUpdate = true; });
-  if (tex.lower) loadTexture(tex.lower, (t) => { lowerMat.map = t; lowerMat.color.set(0xffffff); lowerMat.needsUpdate = true; });
+  if (tex.head) loadTexture(tex.head, (t) => { headMat.map = t; headMat.color.set(0xffffff); headMat.needsUpdate = true; }, priority);
+  if (tex.upper) loadTexture(tex.upper, (t) => { upperMat.map = t; upperMat.color.set(0xffffff); upperMat.needsUpdate = true; }, priority);
+  if (tex.lower) loadTexture(tex.lower, (t) => { lowerMat.map = t; lowerMat.color.set(0xffffff); lowerMat.needsUpdate = true; }, priority);
 }
 
 const avatarMeshByFullId = new Map();
@@ -892,11 +936,11 @@ function updateHudStats() {
   if (el) el.textContent = `Objs: ${_objCount} | Avatars: ${_avatarCount} | Particles: ${particleSystems.size} | Sex: ${selectedSex}`;
 }
 
-function makePrimMaterial(faceTextureId, defaultTextureId) {
+function makePrimMaterial(faceTextureId, defaultTextureId, priority) {
   const tid = faceTextureId || defaultTextureId;
   const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.02, side: THREE.DoubleSide });
   if (tid) {
-    const t = loadTexture(tid);
+    const t = loadTexture(tid, null, priority);
     if (t) { mat.map = t; mat.needsUpdate = true; mat.transparent = true; mat.alphaTest = 0.05; }
   } else {
     mat.color.set(0xcccccc);
@@ -961,11 +1005,12 @@ function upsertObject(msg) {
       const geom = makePrimGeometry(shape, scale);
       // handle per-face textures: create 6 materials for box
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
+      const priority = textureDistancePriority(simToThree(msg.pos));
       let materials;
       if (shape === 'box' && texIds.length > 1) {
-        materials = [0,1,2,3,4,5].map(i => makePrimMaterial(texIds[i] || texIds[0], null));
+        materials = [0,1,2,3,4,5].map(i => makePrimMaterial(texIds[i] || texIds[0], null, priority));
       } else {
-        const mat = makePrimMaterial(texIds[0] || msg.textureId, null);
+        const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority);
         materials = mat;
       }
       mesh = new THREE.Mesh(geom, materials);
@@ -997,16 +1042,17 @@ function upsertObject(msg) {
     // update textures if changed
     if (msg.textureIds || msg.textureId) {
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
+      const priority = textureDistancePriority(mesh.position);
       if (Array.isArray(mesh.material)) {
         mesh.material.forEach((m, i) => {
           const tid = texIds[i] || texIds[0];
           if (tid) {
-            const t = loadTexture(tid);
+            const t = loadTexture(tid, null, priority);
             if (t) { m.map = t; m.needsUpdate = true; m.transparent = true; }
           }
         });
       } else if (texIds[0]) {
-        const t = loadTexture(texIds[0]);
+        const t = loadTexture(texIds[0], null, priority);
         if (t) { mesh.material.map = t; mesh.material.transparent = true; mesh.material.needsUpdate = true; }
       }
     }

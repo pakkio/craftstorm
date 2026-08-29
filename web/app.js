@@ -1708,16 +1708,24 @@ let moveHoldStart = 0;
 // or stop paying the CPU cost of animating something the GPU is about to
 // throw away anyway -- both handled below.
 // --------------------------------------------------------------------
-const DRAW_DISTANCE = 50;
+// Matches AgentUpdate's Far value sent to the sim (bridge.py send_agent_update)
+// -- the sim already culls anything beyond that, so capping the client tighter
+// than 128 was hiding objects and avatars the sim had already sent us.
+const DRAW_DISTANCE = 128;
 // Beyond this, avatars still render (bone pose is a one-time-per-update cost,
 // not worth hiding someone over) but stop re-posing every single frame --
 // the walk-cycle refresh rate drops instead of the geometry itself, since
 // every prim/avatar here is already low-poly with no separate LOD meshes to
 // swap between.
-const LOD_DISTANCE = 20;
+const LOD_DISTANCE = 40;
 const LOD_SKIP_FRAMES = 4;
 const _cullFrustum = new THREE.Frustum();
 const _cullMatrix = new THREE.Matrix4();
+// Avatars are THREE.Group containers (bone rig, not a single Mesh), so
+// Frustum.intersectsObject -- which reads object.geometry.boundingSphere --
+// throws on them. Test a hand-rolled sphere against the frustum instead.
+const _cullSphere = new THREE.Sphere();
+const AVATAR_CULL_RADIUS = 1.2;
 let cullTimer = 0;
 const CULL_INTERVAL = 0.25; // prim visibility doesn't need per-frame precision
 let frameCount = 0;
@@ -1866,7 +1874,10 @@ function animate() {
       if (!visible) continue;
       const isFar = dist > LOD_DISTANCE;
       if (isFar && frameCount % LOD_SKIP_FRAMES !== 0) continue;
-      if (!_cullFrustum.intersectsObject(mesh)) continue;
+      _cullSphere.center.copy(mesh.position);
+      _cullSphere.center.y += EYE_HEIGHT * 0.5;
+      _cullSphere.radius = AVATAR_CULL_RADIUS;
+      if (!_cullFrustum.intersectsSphere(_cullSphere)) continue;
       const ud = mesh.userData;
       const moved = ud._lastPos ? mesh.position.distanceTo(ud._lastPos) : 0;
       ud._lastPos = (ud._lastPos || new THREE.Vector3()).copy(mesh.position);

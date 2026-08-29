@@ -29,6 +29,7 @@ Then open http://localhost:8080/ in a browser.
 """
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import http.client
 import io
@@ -68,6 +69,16 @@ PORT = 8088  # single port for both the static page and the WebSocket,
 # one-guest-at-a-time use case this tool targets.
 LAST_LOGGED_IN_SESSION = None
 TEXTURE_PNG_CACHE = {}  # texture uuid -> PNG bytes
+
+# Dedicated pool for texture fetch+decode, kept separate from the default
+# executor (used by login/CAPS negotiation) so a stuck decode can't starve
+# those. imagecodecs.jpeg2k_decode has no internal timeout, and this grid's
+# baked avatar textures are already known to hit OpenJPEG edge cases (see
+# module docstring) -- a hang there previously leaked a thread permanently
+# from the shared default executor, and after enough sessions it silently
+# exhausted the pool, wedging every future texture fetch with no error logged.
+TEXTURE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="texfetch")
+TEXTURE_FETCH_TIMEOUT = 25
 
 # --------------------------------------------------------------------------
 # LLUDP wire format constants (verified against this repo's own viewer
@@ -1521,8 +1532,16 @@ async def serve_texture(texture_id, writer):
         _log(f"texture fetch {texture_id[:8]}...")
         loop = asyncio.get_event_loop()
         try:
-            png = await loop.run_in_executor(None, _fetch_and_decode_texture, session.get_texture_url, texture_id)
+            png = await asyncio.wait_for(
+                loop.run_in_executor(TEXTURE_EXECUTOR, _fetch_and_decode_texture, session.get_texture_url, texture_id),
+                TEXTURE_FETCH_TIMEOUT,
+            )
             _log(f"texture ok {texture_id[:8]} {len(png)} bytes")
+        except asyncio.TimeoutError:
+            _log(f"texture fetch timed out for {texture_id} (leaked worker thread, not retried)")
+            writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
         except Exception as e:
             _log(f"texture fetch failed for {texture_id}: {e}")
             writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")

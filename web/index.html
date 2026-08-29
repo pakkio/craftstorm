@@ -44,14 +44,55 @@
   .tbtn[disabled] { opacity: .4; cursor: not-allowed; }
 
   #crosshair {
-    position: absolute; top: 50%; left: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px;
-    border-radius: 50%; background: rgba(255,255,255,.6); display: none; pointer-events: none;
+    position: absolute; top: 50%; left: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px;
+    border-radius: 50%; border: 1.5px solid rgba(255,255,255,.55);
+    box-shadow: 0 0 0 1px rgba(0,0,0,.35), inset 0 0 0 1px rgba(0,0,0,.25);
+    display: none; pointer-events: none;
+    transition: transform .08s ease, border-color .08s ease, box-shadow .08s ease;
   }
+  #crosshair::after {
+    content: ''; position: absolute; top: 50%; left: 50%; width: 3px; height: 3px; margin: -1.5px 0 0 -1.5px;
+    border-radius: 50%; background: rgba(255,255,255,.85);
+  }
+  #crosshair.target {
+    border-color: #7fe0a8; transform: scale(1.35);
+    box-shadow: 0 0 0 1px rgba(0,0,0,.35), 0 0 10px 1px rgba(127,224,168,.65);
+  }
+  #crosshair.target::after { background: #7fe0a8; }
   #target-hint {
     position: absolute; top: 50%; left: 50%; margin: 14px 0 0 -60px; width: 120px;
     text-align: center; font-size: 12px; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.8);
     pointer-events: none; display: none;
   }
+
+  #wear-confirm {
+    position: absolute; left: 50%; bottom: 90px; transform: translateX(-50%);
+    background: #1b232b; border: 1px solid #354; border-radius: 10px;
+    padding: 14px 16px; box-shadow: 0 10px 40px rgba(0,0,0,.5);
+    display: none; text-align: center; min-width: 220px;
+  }
+  #wear-confirm p { margin: 0 0 10px; font-size: 13px; color: #cde; }
+  #wear-confirm .row { display: flex; gap: 8px; justify-content: center; }
+  #wear-confirm button { padding: 8px 14px; border-radius: 6px; border: 1px solid #345; cursor: pointer; font-size: 12px; }
+  #wear-confirm .touch-only { background: rgba(20,28,34,.8); color: #cde; }
+  #wear-confirm .touch-only:hover { background: rgba(30,40,48,.9); }
+  #wear-confirm .wear-it { background: #3b8a5e; color: white; font-weight: 600; border-color: #3b8a5e; }
+  #wear-confirm .wear-it:hover { background: #46a06d; }
+
+  #name-prompt {
+    position: absolute; left: 50%; bottom: 90px; transform: translateX(-50%);
+    background: #1b232b; border: 1px solid #354; border-radius: 10px;
+    padding: 14px 16px; box-shadow: 0 10px 40px rgba(0,0,0,.5);
+    display: none; text-align: center; min-width: 260px;
+  }
+  #name-prompt p { margin: 0 0 8px; font-size: 13px; color: #cde; }
+  #name-prompt input { width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid #354; background: #0e1418; color: #eee; margin-bottom: 10px; }
+  #name-prompt .row { display: flex; gap: 8px; justify-content: center; }
+  #name-prompt button { padding: 8px 14px; border-radius: 6px; border: 1px solid #345; cursor: pointer; font-size: 12px; }
+  #name-prompt .cancel { background: rgba(20,28,34,.8); color: #cde; }
+  #name-prompt .cancel:hover { background: rgba(30,40,48,.9); }
+  #name-prompt .confirm { background: #3b8a5e; color: white; font-weight: 600; border-color: #3b8a5e; }
+  #name-prompt .confirm:hover { background: #46a06d; }
 </style>
 </head>
 <body>
@@ -60,9 +101,26 @@
 <div id="crosshair"></div>
 <div id="target-hint"></div>
 
+<div id="wear-confirm">
+  <p id="wear-confirm-text">This looks like it might contain a skin, shape, or clothes. Wear it?</p>
+  <div class="row">
+    <button class="touch-only" id="wear-confirm-touch">Touch only</button>
+    <button class="wear-it" id="wear-confirm-wear">Wear</button>
+  </div>
+</div>
+
+<div id="name-prompt">
+  <p>New display name (real, everybody-sees -- if this grid supports it):</p>
+  <input id="name-prompt-input" maxlength="63" placeholder="e.g. Neo Anderson">
+  <div class="row">
+    <button class="cancel" id="name-prompt-cancel">Cancel</button>
+    <button class="confirm" id="name-prompt-confirm">Set name</button>
+  </div>
+</div>
+
 <div id="hud">
-  <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
-  <div>Hover or click object: <b>T/E/DoubleClick/RightClick</b> touch, <b>G</b> sit, <b>Touch/Sit</b> buttons &nbsp; <b>Esc</b> stand up</div>
+  <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk (hold to run) &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>Space</b> jump &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
+  <div><b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> set display name &nbsp; Hover or click object: <b>T/E/DoubleClick/RightClick</b> touch, <b>G</b> sit, <b>Touch/Sit</b> buttons &nbsp; <b>Esc</b> stand up</div>
   <div id="hud-stats">Objs: 0 | Avatars: 0</div>
 </div>
 
@@ -91,13 +149,37 @@
       <option value="M">Male</option>
       <option value="F">Female</option>
     </select>
+    <label>Region</label>
+    <input id="region-name" list="region-presets" placeholder="e.g. Nexus or pakkio" value="Nexus" style="width:100%;box-sizing:border-box;padding:8px;border-radius:6px;border:1px solid #354;background:#0e1418;color:#eee;">
+    <datalist id="region-presets">
+      <option value="Nexus">
+      <option value="pakkio">
+    </datalist>
+    <label>Start Location</label>
+    <select id="start-type" style="width:100%;box-sizing:border-box;padding:8px;border-radius:6px;border:1px solid #354;background:#0e1418;color:#eee;">
+      <option value="custom" selected>Custom Position (X, Y, Z)</option>
+      <option value="last">Last Location</option>
+      <option value="home">Home</option>
+    </select>
+    <div id="start-coords-row" style="display:flex;gap:6px;margin-top:6px;">
+      <input id="start-x" type="number" step="any" placeholder="X" value="128" style="width:33.3%;box-sizing:border-box;padding:8px;border-radius:6px;border:1px solid #354;background:#0e1418;color:#eee;text-align:center;" title="X coordinate (0-256)">
+      <input id="start-y" type="number" step="any" placeholder="Y" value="128" style="width:33.3%;box-sizing:border-box;padding:8px;border-radius:6px;border:1px solid #354;background:#0e1418;color:#eee;text-align:center;" title="Y coordinate (0-256)">
+      <input id="start-z" type="number" step="any" placeholder="Z" value="25" style="width:33.3%;box-sizing:border-box;padding:8px;border-radius:6px;border:1px solid #354;background:#0e1418;color:#eee;text-align:center;" title="Z elevation">
+    </div>
     <label>Password</label>
     <input id="passwd" type="password" value="guest">
     <button type="submit">Log In</button>
     <div id="login-status"></div>
+    <div style="margin-top: 14px; text-align: center; font-size: 11px; color: #6a8a9a; font-family: monospace;">
+      Build: v17.3 &middot; 2026-08-29 17:46 &middot; Region (Nexus / pakkio) + Pos X,Y,Z
+    </div>
   </form>
 </div>
 
-<script type="module" src="app.js?v=10"></script>
+<div id="version-badge" style="position: absolute; top: 10px; right: 10px; font-size: 11px; color: #9bb; background: rgba(10,15,20,0.7); border: 1px solid rgba(100,160,200,0.25); padding: 4px 8px; border-radius: 4px; pointer-events: none; z-index: 100; font-family: monospace;">
+  v17.3 &middot; 2026-08-29 17:46 &middot; Region + X,Y,Z
+</div>
+
+<script type="module" src="app.js?v=17.3-20260829-1746"></script>
 </body>
 </html>

@@ -11,10 +11,18 @@ in this repo, and re-exposes a tiny JSON protocol to the browser over
 a hand-rolled WebSocket server (stdlib only, no pip deps needed).
 
 Textures are fetched via the sim's "GetTexture" HTTP capability (negotiated
-through the CAPS seed URL from login) and decoded from JPEG2000 to PNG with
-Pillow, since the browser can't decode JP2 itself and this server's GetTexture
-handler ignores the LLSD/SL "?format=png" negotiation and always returns raw
-JP2. Requires: apt-get install python3-pil (pulls in libopenjp2).
+through the CAPS seed URL from login) and decoded from JPEG2000 to PNG, since
+the browser can't decode JP2 itself and this server's GetTexture handler
+ignores the LLSD/SL "?format=png" negotiation and always returns raw JP2.
+Decoding goes through imagecodecs (pip install imagecodecs), not Pillow's own
+J2K reader: this grid's baked avatar textures are raw J2K codestreams with a
+5th component beyond RGBA (an auxiliary mask channel), and Pillow's reader
+only maps 1-4 components to an image mode -- anything else it flat-out
+rejects ("unable to determine J2K image mode"), and even forcing a mode by
+hand still fails at the C-decoder level once it sees the real component
+count doesn't match ("broken data stream"). imagecodecs wraps OpenJPEG
+directly and returns every decoded component as a plain array, so the extra
+one can just be sliced off. Requires: pip install -r web/requirements.txt.
 
 Run: python3 web/bridge.py
 Then open http://localhost:8080/ in a browser.
@@ -36,6 +44,7 @@ import xml.etree.ElementTree as ET
 import xml.sax.saxutils as saxutils
 
 from PIL import Image
+import imagecodecs
 import time
 import datetime
 
@@ -51,7 +60,7 @@ def _log(msg):
         pass
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
-PORT = 8080  # single port for both the static page and the WebSocket,
+PORT = 8088  # single port for both the static page and the WebSocket,
              # so only one port needs to be open through any firewall/NAT
 
 # Texture fetching is keyed by UUID only (not per-session): the last agent
@@ -382,6 +391,10 @@ class Session:
         self.alive = False
         self._send_task = None
         self.get_texture_url = None
+        self.set_display_name_url = None
+        self.first_name = None
+        self.last_name = None
+        self.display_name = None  # current display name, if ever changed via set_display_name
 
     def next_seq(self):
         self.seq += 1
@@ -398,7 +411,7 @@ class Session:
             pass
 
     # ---------------- login ----------------
-    def xmlrpc_login(self, login_uri, first, last, passwd):
+    def xmlrpc_login(self, login_uri, first, last, passwd, start="last"):
         esc = saxutils.escape
         req = f"""<?xml version="1.0"?>
 <methodCall>
@@ -407,7 +420,7 @@ class Session:
 <member><name>first</name><value>{esc(first)}</value></member>
 <member><name>last</name><value>{esc(last)}</value></member>
 <member><name>passwd</name><value>{esc(passwd)}</value></member>
-<member><name>start</name><value>last</value></member>
+<member><name>start</name><value>{esc(start)}</value></member>
 <member><name>channel</name><value>craftstorm-web</value></member>
 <member><name>version</name><value>0.1</value></member>
 <member><name>platform</name><value>Web</value></member>
@@ -450,11 +463,11 @@ class Session:
             return [self._xmlrpc_value(v) for v in child[0].find("data").findall("value")]
         return (child[0].text or "").strip()
 
-    async def do_login(self, login_uri, first, last, passwd):
-        _log(f"login attempt {first} {last} @ {login_uri} from browser")
+    async def do_login(self, login_uri, first, last, passwd, start="last"):
+        _log(f"login attempt {first} {last} @ {login_uri} (start={start}) from browser")
         loop = asyncio.get_event_loop()
         try:
-            result = await loop.run_in_executor(None, self.xmlrpc_login, login_uri, first, last, passwd)
+            result = await loop.run_in_executor(None, self.xmlrpc_login, login_uri, first, last, passwd, start)
         except Exception as e:
             _log(f"login failed (xmlrpc) {first} {last} @ {login_uri}: {e}")
             await self.to_browser({"type": "error", "message": f"could not reach {login_uri}: {e}"})
@@ -466,6 +479,8 @@ class Session:
         _log(f"login ok {result.get('first_name')} {result.get('last_name')} -> {result.get('sim_ip')}:{result.get('sim_port')} region {result.get('where')} agent {result.get('agent_id')}")
 
         self.agent_id = result["agent_id"]
+        self.first_name = result.get("first_name", first)
+        self.last_name = result.get("last_name", last)
         self.session_id = result["session_id"]
         self.circuit_code = int(result["circuit_code"])
         sim_ip = result["sim_ip"]
@@ -496,8 +511,11 @@ class Session:
         if seed_cap:
             asyncio.ensure_future(self._negotiate_caps(seed_cap))
 
+    CAPS_WANTED = ("GetTexture", "SetDisplayName")
+
     def _negotiate_caps_blocking(self, seed_cap):
-        body = b'<?xml version="1.0" encoding="UTF-8"?><llsd><array><string>GetTexture</string></array></llsd>'
+        names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
+        body = f'<?xml version="1.0" encoding="UTF-8"?><llsd><array>{names}</array></llsd>'.encode()
         host = seed_cap.split("://", 1)[1]
         hostname, _, rest = host.partition(":")
         port_str, _, path = rest.partition("/")
@@ -518,29 +536,79 @@ class Session:
         # LLSD-XML map is a flat <key>/<value> child sequence; walk it in pairs.
         map_el = root.find(".//map")
         children = list(map_el) if map_el is not None else []
+        found = {}
         for i in range(0, len(children) - 1, 2):
-            if children[i].tag == "key" and children[i].text == "GetTexture":
-                return children[i + 1].text, None
-        return None, None
+            if children[i].tag == "key" and children[i].text in self.CAPS_WANTED:
+                found[children[i].text] = children[i + 1].text
+        return found, None
 
     async def _negotiate_caps(self, seed_cap):
         loop = asyncio.get_event_loop()
         for _attempt in range(6):
             try:
-                url, retry_after = await loop.run_in_executor(None, self._negotiate_caps_blocking, seed_cap)
+                found, retry_after = await loop.run_in_executor(None, self._negotiate_caps_blocking, seed_cap)
             except Exception as e:
                 _log(f"CAPS negotiation failed: {e}")
                 return
-            if url:
-                self.get_texture_url = url
-                _log(f"GetTexture capability: {url}")
+            if found:
+                self.get_texture_url = found.get("GetTexture")
+                self.set_display_name_url = found.get("SetDisplayName")
+                _log(f"capabilities: GetTexture={bool(self.get_texture_url)} SetDisplayName={bool(self.set_display_name_url)}")
                 return
             if retry_after is None:
-                _log("CAPS negotiation: sim answered 200 but no GetTexture")
-                return  # sim answered 200 but didn't offer GetTexture; nothing to retry
+                _log("CAPS negotiation: sim answered 200 but offered none of the requested capabilities")
+                return
             _log(f"CAPS 503 retry after {retry_after}s (attempt {_attempt+1}/6)")
             await asyncio.sleep(retry_after)
         _log("CAPS negotiation gave up after repeated retries")
+
+    def _set_display_name_blocking(self, cap_url, old_name, new_name):
+        # Mirrors LLViewerDisplayName::set (indra/newview/llviewerdisplayname.cpp):
+        # POST {"display_name": [old, new]} to the SetDisplayName capability.
+        # The People API wants both values to apply the change; the sim answers
+        # this POST with just a status (any real success/failure detail comes
+        # back later over the event queue, which this bridge doesn't poll --
+        # not needed for the change to actually take effect for other viewers).
+        esc = saxutils.escape
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?><llsd><map>'
+            '<key>display_name</key><array>'
+            f'<string>{esc(old_name)}</string><string>{esc(new_name)}</string>'
+            '</array></map></llsd>'
+        ).encode()
+        host = cap_url.split("://", 1)[1]
+        hostname, _, rest = host.partition(":")
+        port_str, _, path = rest.partition("/")
+        port = int(port_str) if port_str else 80
+        conn = http.client.HTTPConnection(hostname, port, timeout=15)
+        conn.request("POST", "/" + path, body=body, headers={"Content-Type": "application/llsd+xml"})
+        resp = conn.getresponse()
+        data = resp.read()
+        status = resp.status
+        conn.close()
+        return status, data
+
+    async def set_display_name(self, new_name):
+        if not self.set_display_name_url:
+            _log(f"set_display_name '{new_name}' failed: grid has no SetDisplayName capability")
+            await self.to_browser({"type": "display_name_result", "ok": False,
+                                    "message": "This grid doesn't support display names."})
+            return
+        old_name = self.display_name or f"{self.first_name} {self.last_name}"
+        loop = asyncio.get_event_loop()
+        try:
+            status, data = await loop.run_in_executor(
+                None, self._set_display_name_blocking, self.set_display_name_url, old_name, new_name)
+        except Exception as e:
+            _log(f"set_display_name '{new_name}' request failed: {e}")
+            await self.to_browser({"type": "display_name_result", "ok": False, "message": str(e)})
+            return
+        ok = 200 <= status < 300
+        _log(f"set_display_name '{old_name}' -> '{new_name}': HTTP {status}")
+        if ok:
+            self.display_name = new_name
+        await self.to_browser({"type": "display_name_result", "ok": ok,
+                                "message": "" if ok else f"sim returned HTTP {status}"})
 
     async def _handshake(self):
         _log(f"handshake UseCircuitCode->{self.sim_host} circuit {self.circuit_code}")
@@ -945,6 +1013,47 @@ class Session:
             return None
 
     @staticmethod
+    def _shape_from_path_profile(path_curve, profile_curve):
+        """Basic-prim shape hint from raw PathCurve/ProfileCurve bytes, per the
+        real constants in indra/llmath/llvolume.h: profile low nibble is
+        CIRCLE=0x00, SQUARE=0x01, ISOTRI/EQUALTRI/RIGHTTRI=0x02-0x04,
+        CIRCLE_HALF=0x05; path (ignoring the 0x80 flexible flag) is LINE=0x10
+        for straight-extruded prims or CIRCLE/CIRCLE2=0x20/0x21/0x30 for the
+        swept-round shapes (sphere/torus/tube/ring)."""
+        ptype = profile_curve & 0x0F
+        path_base = path_curve & 0x7F
+        if path_base == 0x10:  # LINE: straight-extruded prims
+            if ptype == 0x00:
+                return "cylinder"
+            if ptype in (0x02, 0x03, 0x04):
+                return "prism"
+            return "box"  # 0x01 SQUARE (box) or unknown
+        if path_base in (0x20, 0x21, 0x30):  # CIRCLE-ish: swept-round prims
+            return "sphere"
+        return "box"
+
+    @staticmethod
+    def _parse_avatar_name(nv_blob):
+        """Avatar objects (unlike generic prims) carry FirstName/LastName in
+        their NameValue field, one 'name type class sendto value' record per
+        line -- see the format comment atop indra/llmessage/llnamevalue.cpp
+        ("AvatarCharacter STRING RW DSV male1") and getNVPair("FirstName")/
+        ("LastName") in llvoavatar.cpp. Returns (first, last) or (None, None)."""
+        if not nv_blob:
+            return None, None
+        text = nv_blob.rstrip(b"\x00").decode("utf-8", "replace")
+        first = last = None
+        for line in text.split("\n"):
+            parts = line.split(" ", 4)
+            if len(parts) < 5:
+                continue
+            if parts[0] == "FirstName":
+                first = parts[4]
+            elif parts[0] == "LastName":
+                last = parts[4]
+        return first, last
+
+    @staticmethod
     def _extract_texture_ids(te_blob, max_faces=32):
         """Return list of per-face texture UUID strs from a TextureEntry blob."""
         if not te_blob or len(te_blob) < 16:
@@ -1013,6 +1122,9 @@ class Session:
             # propagate shape hint if present (from extra params)
             if extras.get("shape"):
                 obj["shape"] = extras["shape"]
+            if extras.get("firstName") or extras.get("lastName"):
+                obj["firstName"] = extras["firstName"]
+                obj["lastName"] = extras["lastName"]
         except Exception:
             obj["textureId"] = None
             obj["textureIds"] = []
@@ -1096,11 +1208,31 @@ class Session:
             if flags & 0x10:
                 if p + 25 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
                 p += 16 + 4 + 1 + 4  # SoundUUID, Gain, SoundFlags, SoundRadius
+            first_name = last_name = None
             if flags & 0x100:
                 try:
-                    _, p = self._read_cstring(b, p)  # NameValue
+                    nv, p = self._read_cstring(b, p)  # NameValue
+                    first_name, last_name = self._parse_avatar_name(nv)
                 except Exception:
                     return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
+            # LLVolumeMessage::unpackVolumeParams(&volume_params, *dp), called from
+            # LLVOVolume::processUpdateMessage right after the base class's own
+            # processUpdateMessage (everything above this point) returns: PathParams
+            # (Curve U8, Begin U16, End U16, ScaleX/Y U8, ShearX/Y U8, Twist S8,
+            # TwistBegin S8, RadiusOffset S8, TaperX/Y S8, Revolutions U8, Skew S8 =
+            # 16 bytes) then ProfileParams (Curve U8, Begin U16, End U16, Hollow U16
+            # = 7 bytes) -- 23 unprefixed bytes that a prior version of this parser
+            # skipped straight past, reading them as if they were the TE length
+            # prefix below and desyncing every field after (texture always missed,
+            # shape always fell back to the ExtraParams-only sculpt/mesh check).
+            if p + 23 <= len(b):
+                path_curve = b[p]
+                profile_curve = b[p + 16]
+                if shape is None:
+                    shape = self._shape_from_path_profile(path_curve, profile_curve)
+                p += 23
+            else:
+                return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
             if p + 4 > len(b):
                 return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape}
             te_len = struct.unpack_from("<I", b, p)[0]; p += 4
@@ -1111,7 +1243,8 @@ class Session:
             texture_id = bytes_to_uuid(texture_blob[0:16]) if te_len >=16 else None
             if texture_id == ZERO_UUID_STR:
                 texture_id = texture_ids[0] if texture_ids else None
-            return {"parentId": parent_id, "textureId": texture_id, "textureIds": texture_ids, "particle": particle, "shape": shape}
+            return {"parentId": parent_id, "textureId": texture_id, "textureIds": texture_ids, "particle": particle, "shape": shape,
+                    "firstName": first_name, "lastName": last_name}
         except Exception as e:
             print(f"[bridge] _extract_compressed_extras truncated: {e}")
             return {"parentId": 0, "textureId": None, "textureIds": [], "particle": None, "shape": None}
@@ -1149,16 +1282,11 @@ class Session:
             # ProfileBegin,ProfileEnd,ProfileHollow(2*3)
             # keep path/profile for shape hint (box/cylinder/sphere)
             path_curve = data[pos]; profile_curve = data[pos+1]
-            # shape mapping: square profile (0) + line path (0x10) -> box
-            # circle profile (1) -> sphere/cylinder; heuristic
-            shape = "box"
-            if profile_curve == 0x01:  # circle
-                if (path_curve & 0x0F) == 0x0A or path_curve in (0x20, 0x21):
-                    shape = "sphere"
-                else:
-                    shape = "cylinder"
-            elif profile_curve == 0x02:
-                shape = "prism"
+            # A prior version of this heuristic had profile CIRCLE/SQUARE
+            # backwards, which showed every cube as a cylinder and every real
+            # cylinder as a box -- see _shape_from_path_profile for the real
+            # indra/llmath/llvolume.h constants.
+            shape = self._shape_from_path_profile(path_curve, profile_curve)
             pos += 2 + 4 + 4 + 7 + 6
             _te, pos = self._read_variable(data, pos, 2)   # TextureEntry
             _ta, pos = self._read_variable(data, pos, 1)   # TextureAnim
@@ -1205,6 +1333,11 @@ class Session:
                 "parentId": parent_id,
                 "shape": shape,
             }
+            if obj["isAvatar"]:
+                first, last = self._parse_avatar_name(_nv)
+                if first or last:
+                    obj["firstName"] = first
+                    obj["lastName"] = last
             # Avatars (and any object new/edited within the last 5min, or
             # physical/attached/mesh) arrive here rather than over
             # ObjectUpdateCompressed -- see SceneObjectGroup.IsViewerCachable
@@ -1328,7 +1461,14 @@ async def serve_static(path, writer):
         return
     with open(full, "rb") as f:
         body = f.read()
-    ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+    # Browsers reject <script type="module"> and dynamic import() unless the
+    # response has a JS MIME type; mimetypes.guess_type() is registry-driven
+    # on Windows and some machines have .js mapped to text/plain, which fails
+    # module loading silently (no console error, script body just never runs).
+    if full.endswith((".js", ".mjs")):
+        ctype = "text/javascript"
+    else:
+        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
     header = (
         f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n"
         f"Cache-Control: no-store\r\n"
@@ -1350,7 +1490,20 @@ def _fetch_and_decode_texture(get_texture_url, texture_id):
     conn.close()
     if resp.status != 200:
         raise RuntimeError(f"GetTexture returned {resp.status}")
-    im = Image.open(io.BytesIO(raw)).convert("RGBA")
+    # See the module docstring: this grid's J2K textures can carry more
+    # components than Pillow's own reader supports, so decode via
+    # imagecodecs/OpenJPEG directly and keep only the leading RGB(A) planes.
+    arr = imagecodecs.jpeg2k_decode(raw)
+    if arr.ndim == 2:
+        im = Image.fromarray(arr, "L").convert("RGBA")
+    else:
+        n = arr.shape[2]
+        if n >= 4:
+            im = Image.fromarray(arr[:, :, :4], "RGBA")
+        elif n == 3:
+            im = Image.fromarray(arr[:, :, :3], "RGB").convert("RGBA")
+        else:
+            im = Image.fromarray(arr[:, :, 0], "L").convert("RGBA")
     out = io.BytesIO()
     im.save(out, format="PNG")
     return out.getvalue()
@@ -1492,10 +1645,26 @@ async def dispatch(session: Session, cmd: dict):
     t = cmd.get("type")
     if t == "login":
         _log(f"dispatch login {cmd.get('first')} {cmd.get('last')} @ {cmd.get('loginUri')}")
-        await session.do_login(cmd["loginUri"], cmd["first"], cmd["last"], cmd["passwd"])
+        reg = cmd.get("region", "").strip()
+        start_type = cmd.get("startType", "custom")
+        if start_type == "home":
+            start_val = "home"
+        elif start_type == "custom" and reg:
+            sx = float(cmd.get("startX", 128))
+            sy = float(cmd.get("startY", 128))
+            sz = float(cmd.get("startZ", 25))
+            start_val = f"uri:{reg}&{sx:.0f}&{sy:.0f}&{sz:.0f}"
+        else:
+            start_val = "last"
+        await session.do_login(cmd["loginUri"], cmd["first"], cmd["last"], cmd["passwd"], start_val)
     elif t == "chat":
         _log(f"dispatch chat '{cmd.get('message','')[:40]}'")
         await session.send_chat(cmd.get("message", ""), cmd.get("channel", 0))
+    elif t == "set_display_name":
+        name = (cmd.get("name") or "").strip()
+        if name:
+            _log(f"dispatch set_display_name '{name}'")
+            await session.set_display_name(name)
     elif t == "move":
         session.keys = int(cmd.get("keys", 0))
         session.yaw = float(cmd.get("yaw", 0.0))
@@ -1511,11 +1680,18 @@ async def dispatch(session: Session, cmd: dict):
 
 
 async def main():
-    _log(f"starting bridge on http://0.0.0.0:{PORT}/")
-    server = await asyncio.start_server(handle_conn, "0.0.0.0", PORT)
-    _log(f"serving page + websocket on http://0.0.0.0:{PORT}/")
-    async with server:
-        await server.serve_forever()
+    servers = []
+    for p in (8080, 8088):
+        try:
+            s = await asyncio.start_server(handle_conn, "0.0.0.0", p)
+            servers.append(s)
+            _log(f"serving page + websocket on http://0.0.0.0:{p}/")
+        except Exception as e:
+            _log(f"could not bind port {p}: {e}")
+    if not servers:
+        _log("fatal: no ports could be bound")
+        return
+    await asyncio.gather(*(s.serve_forever() for s in servers))
 
 
 if __name__ == "__main__":

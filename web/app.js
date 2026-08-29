@@ -3,7 +3,7 @@ import * as THREE from './vendor/three.module.js';
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
 // cached/in-memory copy from before a fix.
-console.log('[craftstorm] app.js build: real-avatar-mesh-orient-fix-2');
+console.log('[craftstorm] app.js build: v17.3 (2026-08-29 17:46) - region-nexus-pakkio-xyz-support');
 window.addEventListener('error', (e) => {
   console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
 });
@@ -20,7 +20,11 @@ scene.background = new THREE.Color(0x87b9e8);
 // lighter fog so distant prims/avatars stay visible (was too dense after upgrade)
 scene.fog = new THREE.FogExp2(0x9fc7e8, 0.0035);
 
-const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 2000);
+// 60deg matches the real viewer's default vertical FOV exactly: indra/llmath/llcamera.h
+// DEFAULT_FIELD_OF_VIEW (60 * DEG_TO_RAD) and app_settings/camera/TPP.xml's CameraAngle
+// (1.047197551 rad = 60deg) are both consumed by LLViewerCamera::setView(vertical_fov_rads)
+// -- same vertical-FOV convention THREE.PerspectiveCamera's fov parameter uses.
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2000);
 camera.position.set(0, 20, 0);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -129,7 +133,6 @@ function repositionGroundWater() {
   // hole showing bare sky/water.
   ground.position.y = minTerrainHeight === null ? worldFloorY + 0.8 : minTerrainHeight - 2;
   skyRim.position.y = waterHeight - 60;
-  if (window.debugCube) window.debugCube.position.y = worldFloorY + 2.5;
 }
 repositionGroundWater();
 
@@ -149,76 +152,125 @@ const terrainPatches = new Map();   // "pi,pj" -> {pi,pj,size,heights}
 const terrainMeshes = new Map();    // "pi,pj" -> THREE.Mesh
 const terrainGroup = new THREE.Group();
 scene.add(terrainGroup);
-const terrainMaterial = new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.DoubleSide });
+// FrontSide, not DoubleSide: at only 1 height sample/meter, real multi-
+// meter grade changes between adjacent samples put some triangles' actual
+// screen-space winding on the far side of 90 degrees from the camera at
+// certain viewing angles (mostly near ridgelines) -- normal, correct
+// backface behavior for a low-poly curved surface, not a bug, and no
+// normal-attribute fix changes it (backface culling is decided by
+// triangle winding, not by whatever's in the "normal" buffer -- confirmed
+// by testing forced-uniform normals against this exact pattern with no
+// effect; see buildTerrainPatchGeometry's normal-computation comment).
+// The only real choice is which failure mode to accept: DoubleSide
+// renders those triangles anyway, but three.js flips the *effective*
+// fragment normal for back-facing triangles, and under this scene's
+// HemisphereLight that flip swaps in the dark ground-color term, reading
+// as bold dark seams along ridgelines; FrontSide just culls them,
+// producing thin gaps that show whatever's behind (usually sky, or the
+// flat placeholder ground) instead. A/B tested both directly -- the thin
+// FrontSide gaps are markedly less objectionable than DoubleSide's dark
+// creases, so that's the tradeoff taken here.
+const terrainMaterial = new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.FrontSide });
+// buildTerrainPatchGeometry's uv attribute already encodes world-scale
+// tiling directly (see TILE_WORLD_SIZE there), so the texture's own
+// repeat -- meant for the flat placeholder ground's simple 0..1 plane UV
+// -- would double-apply here and must be reset to identity.
+terrainMaterial.map.repeat.set(1, 1);
+
+function getGridHeight(gx, gy, fallbackPatch) {
+  const pi = Math.floor(gx / terrainPatchSize);
+  const pj = Math.floor(gy / terrainPatchSize);
+  const patch = terrainPatches.get(`${pi},${pj}`);
+  if (patch) {
+    const ix = Math.max(0, Math.min(patch.size - 1, gx - pi * terrainPatchSize));
+    const iy = Math.max(0, Math.min(patch.size - 1, gy - pj * terrainPatchSize));
+    return patch.heights[iy * patch.size + ix];
+  }
+  if (fallbackPatch) {
+    const fpi = fallbackPatch.pi, fpj = fallbackPatch.pj;
+    const localX = Math.max(0, Math.min(fallbackPatch.size - 1, gx - fpi * terrainPatchSize));
+    const localY = Math.max(0, Math.min(fallbackPatch.size - 1, gy - fpj * terrainPatchSize));
+    return fallbackPatch.heights[localY * fallbackPatch.size + localX];
+  }
+  return worldFloorY;
+}
 
 function buildTerrainPatchGeometry(pi, pj, size, heights) {
-  // (size-1) quads stretched to span exactly `size` meters so neighboring
-  // patches meet edge-to-edge with no seam gap.
-  const step = size / (size - 1);
-  const positions = new Float32Array(size * size * 3);
-  for (let iy = 0; iy < size; iy++) {
-    for (let ix = 0; ix < size; ix++) {
-      const n = iy * size + ix;
-      const simX = pi * size + ix * step;
-      const simY = pj * size + iy * step;
+  // Second Life / OpenSim terrain patches provide `size × size` samples (typically 16×16,
+  // 1m sample spacing covering local grid offsets 0..15m). A patch's full extent is
+  // `size` meters wide (0..16m), which requires `(size + 1) × (size + 1)` vertices (17×17)
+  // so that the East and North boundaries at offset `size` (16m) share the exact sample
+  // heights of adjacent patches.
+  const verts = size + 1;
+  const thisPatch = { pi, pj, size, heights };
+  const positions = new Float32Array(verts * verts * 3);
+  const uvs = new Float32Array(verts * verts * 2);
+  const norms = new Float32Array(verts * verts * 3);
+
+  // TILE_WORLD_SIZE matches the flat placeholder ground's density
+  // (512-unit plane, repeat=250 -> ~2.05m per tile)
+  const TILE_WORLD_SIZE = 512 / 250;
+
+  for (let iy = 0; iy < verts; iy++) {
+    for (let ix = 0; ix < verts; ix++) {
+      const gx = pi * size + ix;
+      const gy = pj * size + iy;
+      const simX = gx;
+      const simY = gy;
+      const h = getGridHeight(gx, gy, thisPatch);
+      const n = iy * verts + ix;
+
       positions[n * 3 + 0] = simX;
-      positions[n * 3 + 1] = heights[n];
+      positions[n * 3 + 1] = h;
       positions[n * 3 + 2] = -simY;
+
+      uvs[n * 2 + 0] = simX / TILE_WORLD_SIZE;
+      uvs[n * 2 + 1] = simY / TILE_WORLD_SIZE;
+
+      // Analytic central difference gradient from continuous heightfield samples.
+      // In Three.js world coordinates (Y up, +Z is decreasing simY):
+      const hL = getGridHeight(gx - 1, gy, thisPatch);
+      const hR = getGridHeight(gx + 1, gy, thisPatch);
+      const hD = getGridHeight(gx, gy - 1, thisPatch); // decreasing simY -> +Z world
+      const hU = getGridHeight(gx, gy + 1, thisPatch); // increasing simY -> -Z world
+      const dhdx = (hR - hL) * 0.5;
+      const dhdz = (hD - hU) * 0.5;
+      const len = Math.hypot(dhdx, 1, dhdz) || 1;
+
+      norms[n * 3 + 0] = -dhdx / len;
+      norms[n * 3 + 1] = 1.0 / len;
+      norms[n * 3 + 2] = -dhdz / len;
     }
   }
+
   const indices = [];
-  for (let iy = 0; iy < size - 1; iy++) {
-    for (let ix = 0; ix < size - 1; ix++) {
-      const a = iy * size + ix;
-      const b = iy * size + ix + 1;
-      const c = (iy + 1) * size + ix;
-      const d = (iy + 1) * size + ix + 1;
+  for (let iy = 0; iy < size; iy++) {
+    for (let ix = 0; ix < size; ix++) {
+      const a = iy * verts + ix;
+      const b = iy * verts + ix + 1;
+      const c = (iy + 1) * verts + ix;
+      const d = (iy + 1) * verts + ix + 1;
       indices.push(a, b, c, b, d, c);
     }
   }
+
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('normal', new THREE.BufferAttribute(norms, 3));
   geo.setIndex(indices);
-  geo.computeVertexNormals();
   return geo;
 }
 
-// Each patch computes geo.computeVertexNormals() from only its own
-// triangles, so a vertex shared with a neighboring patch's edge gets two
-// independently-computed normals -- close, but rarely identical -- and the
-// difference reads as a faint (or, at grazing sun angles, not-so-faint)
-// lighting-discontinuity line running along every patch seam. Since both
-// patches already carry the exact same edge vertex *positions* (see
-// buildTerrainPatchGeometry's comment on step sizing), the shared vertices
-// can be identified by grid row/column and their normals averaged and
-// written back into both geometries so the seam disappears.
-function stitchTerrainNormals(pi, pj, size) {
-  const mine = terrainMeshes.get(`${pi},${pj}`);
-  if (!mine) return;
-  const myNorm = mine.geometry.attributes.normal;
-
-  function blend(otherKey, mineIndexAt, otherIndexAt) {
-    const other = terrainMeshes.get(otherKey);
-    if (!other || other.geometry.userData.size !== size) return;
-    const otherNorm = other.geometry.attributes.normal;
-    for (let k = 0; k < size; k++) {
-      const a = mineIndexAt(k), b = otherIndexAt(k);
-      const ax = myNorm.getX(a), ay = myNorm.getY(a), az = myNorm.getZ(a);
-      const bx = otherNorm.getX(b), by = otherNorm.getY(b), bz = otherNorm.getZ(b);
-      let nx = ax + bx, ny = ay + by, nz = az + bz;
-      const len = Math.hypot(nx, ny, nz) || 1;
-      nx /= len; ny /= len; nz /= len;
-      myNorm.setXYZ(a, nx, ny, nz);
-      otherNorm.setXYZ(b, nx, ny, nz);
-    }
-    otherNorm.needsUpdate = true;
-  }
-
-  blend(`${pi + 1},${pj}`, (k) => k * size + (size - 1), (k) => k * size + 0);           // east edge
-  blend(`${pi - 1},${pj}`, (k) => k * size + 0, (k) => k * size + (size - 1));           // west edge
-  blend(`${pi},${pj + 1}`, (k) => (size - 1) * size + k, (k) => 0 * size + k);           // north edge
-  blend(`${pi},${pj - 1}`, (k) => 0 * size + k, (k) => (size - 1) * size + k);           // south edge
-  myNorm.needsUpdate = true;
+function updatePatchMeshGeometry(pi, pj) {
+  const key = `${pi},${pj}`;
+  const patch = terrainPatches.get(key);
+  const mesh = terrainMeshes.get(key);
+  if (!patch || !mesh) return;
+  const newGeo = buildTerrainPatchGeometry(patch.pi, patch.pj, patch.size, patch.heights);
+  newGeo.userData.size = patch.size;
+  mesh.geometry.dispose();
+  mesh.geometry = newGeo;
 }
 
 function applyTerrainPatch(msg) {
@@ -242,46 +294,34 @@ function applyTerrainPatch(msg) {
     terrainMeshes.set(key, mesh);
     terrainGroup.add(mesh);
   }
-  stitchTerrainNormals(msg.pi, msg.pj, msg.size);
+
+  // When a new patch arrives, refresh its adjacent neighbors (which previously
+  // may have extrapolated heights along their shared boundaries).
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      updatePatchMeshGeometry(msg.pi + dx, msg.pj + dy);
+    }
+  }
 }
 
-function sampleHeightsBilinear(heights, size, fx, fy) {
-  const x0 = Math.max(0, Math.min(size - 1, Math.floor(fx)));
-  const y0 = Math.max(0, Math.min(size - 1, Math.floor(fy)));
-  const x1 = Math.min(size - 1, x0 + 1);
-  const y1 = Math.min(size - 1, y0 + 1);
-  const tx = fx - x0, ty = fy - y0;
-  const h00 = heights[y0 * size + x0], h10 = heights[y0 * size + x1];
-  const h01 = heights[y1 * size + x0], h11 = heights[y1 * size + x1];
+// simX/simY are region-local sim coordinates (see simToThree). Bilinear interpolation
+// across the continuous heightfield grid with fallback to worldFloorY.
+function terrainHeightAt(simX, simY) {
+  if (terrainPatches.size === 0) return worldFloorY;
+  const gx0 = Math.floor(simX);
+  const gy0 = Math.floor(simY);
+  const tx = simX - gx0;
+  const ty = simY - gy0;
+  const h00 = getGridHeight(gx0, gy0, null);
+  const h10 = getGridHeight(gx0 + 1, gy0, null);
+  const h01 = getGridHeight(gx0, gy0 + 1, null);
+  const h11 = getGridHeight(gx0 + 1, gy0 + 1, null);
   const h0 = h00 + (h10 - h00) * tx;
   const h1 = h01 + (h11 - h01) * tx;
   return h0 + (h1 - h0) * ty;
 }
 
-// simX/simY are region-local sim coordinates (see simToThree). Falls back
-// to the flat-placeholder guess wherever real terrain hasn't loaded yet.
-function terrainHeightAt(simX, simY) {
-  if (terrainPatches.size === 0) return worldFloorY;
-  const pi = Math.floor(simX / terrainPatchSize);
-  const pj = Math.floor(simY / terrainPatchSize);
-  const patch = terrainPatches.get(`${pi},${pj}`);
-  if (!patch) return worldFloorY;
-  const localX = simX - pi * terrainPatchSize;
-  const localY = simY - pj * terrainPatchSize;
-  const fx = (localX / terrainPatchSize) * (patch.size - 1);
-  const fy = (localY / terrainPatchSize) * (patch.size - 1);
-  return sampleHeightsBilinear(patch.heights, patch.size, fx, fy);
-}
-
-// debug test island & prims to verify renderer even without bridge objects
-(() => {
-  const testCube = new THREE.Mesh(new THREE.BoxGeometry(2,2,2), new THREE.MeshStandardMaterial({ color: 0xff4444 }));
-  testCube.position.set(5, worldFloorY+2, -5);
-  testCube.castShadow = true; testCube.receiveShadow = true;
-  testCube.name = 'debugCube';
-  scene.add(testCube);
-  window.debugCube = testCube;
-})();
 
 const playerPos = new THREE.Vector3(0, 20, 0);
 
@@ -570,16 +610,32 @@ function poseAvatar(bones, phase, mode) {
 
   if (mode === 'walk') {
     const swing = Math.sin(phase);
+    // Swinging a limb fore/aft has to happen on local Z, not local X: the
+    // bodyGroup's 90-degree yaw correction (see makeAvatarMesh) means local
+    // X now lines up with world Z (forward/back for a yaw=0 avatar) only
+    // after that correction, but a raw hip/knee/elbow bone still has its
+    // OWN local X/Z from the unrotated skeleton data, and rotating those
+    // about local X moves the limb in the world X/Y (lateral/vertical)
+    // plane -- sideways, not forward -- while local Z moves it in world
+    // Y/Z (vertical/fore-aft), which is the walk swing we actually want.
+    // Verified by measuring world-space bone displacement per axis rather
+    // than guessing from the geometry (see conversation). The shoulder's
+    // base "hang down" offset is a separate, one-time transition from the
+    // T-pose's sideways-extended arm and genuinely does belong on local X
+    // (confirmed the same way); once hanging, the fore/aft swing on top of
+    // it has to go on local Y instead, by the same axis-remapping logic.
+    hipL.rotation.z = -swing * 0.55;
+    hipR.rotation.z = swing * 0.55;
+    kneeL.rotation.z = Math.max(0, swing) * 0.8;
+    kneeR.rotation.z = Math.max(0, -swing) * 0.8;
     // arms swing opposite the same-side leg, elbows bend a bit on the
     // forward swing so the arc doesn't look like a stiff pendulum
-    shoulderL.rotation.x = SHOULDER_DOWN_L + swing * 0.5;
-    shoulderR.rotation.x = SHOULDER_DOWN_R - swing * 0.5;
-    elbowL.rotation.x = 0.15 + Math.max(0, -swing) * 0.35;
-    elbowR.rotation.x = -(0.15 + Math.max(0, swing) * 0.35);
-    hipL.rotation.x = -swing * 0.55;
-    hipR.rotation.x = swing * 0.55;
-    kneeL.rotation.x = Math.max(0, swing) * 0.8;
-    kneeR.rotation.x = Math.max(0, -swing) * 0.8;
+    shoulderL.rotation.x = SHOULDER_DOWN_L;
+    shoulderR.rotation.x = SHOULDER_DOWN_R;
+    shoulderL.rotation.y = -swing * 0.5;
+    shoulderR.rotation.y = swing * 0.5;
+    elbowL.rotation.y = 0.15 + Math.max(0, -swing) * 0.35;
+    elbowR.rotation.y = -(0.15 + Math.max(0, swing) * 0.35);
     if (chest) chest.rotation.x = Math.abs(swing) * 0.04;
   } else if (mode === 'fly') {
     shoulderL.rotation.x = SHOULDER_DOWN_L * 0.35;
@@ -605,13 +661,38 @@ function poseAvatar(bones, phase, mode) {
 function applyBakedTextures(mesh, tex) {
   if (!mesh.userData.isRealAvatar) return;
   const { headMat, upperMat, lowerMat } = mesh.userData;
-  if (tex.head) loadTexture(tex.head, (t) => { headMat.map = t; headMat.needsUpdate = true; });
-  if (tex.upper) loadTexture(tex.upper, (t) => { upperMat.map = t; upperMat.needsUpdate = true; });
-  if (tex.lower) loadTexture(tex.lower, (t) => { lowerMat.map = t; lowerMat.needsUpdate = true; });
+  // The baked texture is already the fully-composited skin+clothing color
+  // from the sim -- the material's placeholder skin tint (set in
+  // makeAvatarMesh so the body isn't blank white before the bake arrives)
+  // must be cleared to white here, otherwise it keeps multiplying against
+  // the real bake and tints/darkens every avatar toward its placeholder color.
+  if (tex.head) loadTexture(tex.head, (t) => { headMat.map = t; headMat.color.set(0xffffff); headMat.needsUpdate = true; });
+  if (tex.upper) loadTexture(tex.upper, (t) => { upperMat.map = t; upperMat.color.set(0xffffff); upperMat.needsUpdate = true; });
+  if (tex.lower) loadTexture(tex.lower, (t) => { lowerMat.map = t; lowerMat.color.set(0xffffff); lowerMat.needsUpdate = true; });
 }
 
 const avatarMeshByFullId = new Map();
+const avatarNameSprites = new Map(); // localId -> { sprite, name }
 const avatarTexByFullId = new Map();
+// A linkset's child prims report a position relative to their root, and the
+// sim doesn't guarantee the root prim's own update arrives first -- when a
+// child's parent hasn't rezzed yet we park it here (still visible, sitting
+// at its raw offset near scene origin) and re-parent it for real once the
+// root mesh actually gets created. Without this a linkset whose child
+// happens to arrive first (e.g. a door frame before the door itself) stays
+// misplaced at the wrong spot forever, since nothing else ever revisits it.
+const pendingChildren = new Map(); // parentLocalId -> Set(childLocalId)
+function reconcileChildren(parentLocalId) {
+  const kids = pendingChildren.get(parentLocalId);
+  if (!kids) return;
+  const parentMesh = objectMeshes.get(parentLocalId);
+  if (!parentMesh) return;
+  for (const childId of kids) {
+    const childMesh = objectMeshes.get(childId);
+    if (childMesh && childMesh.parent !== parentMesh) parentMesh.add(childMesh);
+  }
+  pendingChildren.delete(parentLocalId);
+}
 
 // sex selection persisted — chooser in login form
 function getSelectedSex() {
@@ -626,26 +707,174 @@ scene.add(selfAvatarMesh);
 window.selfAvatarMesh = selfAvatarMesh; // expose for console
 window.scene = scene;
 window.camera = camera;
+
+// Swaps selfAvatarMesh for a freshly-built one of the given sex, preserving
+// position/rotation, any already-received baked textures, and the current
+// cosmetic hat (see cycleCosmeticLook below). Shared by the login-form sex
+// dropdown and the touch-a-box cosmetic cycle so both paths stay consistent.
+function rebuildSelfAvatar(sex) {
+  const pos = selfAvatarMesh.position.clone();
+  const rot = selfAvatarMesh.rotation.clone();
+  scene.remove(selfAvatarMesh);
+  // body-part geometries are shared across all avatar instances (see
+  // loadAvatarPartGeometry) -- only dispose per-instance geometry/materials
+  selfAvatarMesh.traverse(n=>{ if(n.geometry && !n.geometry.userData.shared) n.geometry.dispose(); if(n.material){ if(Array.isArray(n.material)) n.material.forEach(m=>m.dispose()); else n.material.dispose(); }});
+  selfAvatarMesh = makeAvatarMesh(0x4a90d9, sex);
+  selfAvatarMesh.position.copy(pos);
+  selfAvatarMesh.rotation.y = rot.y;
+  scene.add(selfAvatarMesh);
+  window.selfAvatarMesh = selfAvatarMesh;
+  // re-apply baked textures if we had them (self avatar)
+  const cached = avatarTexByFullId.get('self');
+  if (cached) applyBakedTextures(selfAvatarMesh, cached);
+  applySelfHat();
+}
+
 if (sexEl) {
   sexEl.value = selectedSex;
   sexEl.addEventListener('change', () => {
     selectedSex = sexEl.value;
     localStorage.setItem('craftstorm_sex', selectedSex);
-    const pos = selfAvatarMesh.position.clone();
-    const rot = selfAvatarMesh.rotation.clone();
-    scene.remove(selfAvatarMesh);
-    // body-part geometries are shared across all avatar instances (see
-    // loadAvatarPartGeometry) -- only dispose per-instance geometry/materials
-    selfAvatarMesh.traverse(n=>{ if(n.geometry && !n.geometry.userData.shared) n.geometry.dispose(); if(n.material){ if(Array.isArray(n.material)) n.material.forEach(m=>m.dispose()); else n.material.dispose(); }});
-    selfAvatarMesh = makeAvatarMesh(0x4a90d9, selectedSex);
-    selfAvatarMesh.position.copy(pos);
-    selfAvatarMesh.rotation.y = rot.y;
-    scene.add(selfAvatarMesh);
-    window.selfAvatarMesh = selfAvatarMesh;
-    // re-apply baked textures if we had them (self avatar)
-    const cached = avatarTexByFullId.get('self');
-    if (cached) applyBakedTextures(selfAvatarMesh, cached);
+    rebuildSelfAvatar(selectedSex);
   });
+}
+
+// --------------------------------------------------------------------
+// Cosmetic-only "changing room" flow: touching any non-avatar prim cycles
+// your own look (sex, floating name tag, a worn accessory). Purely local --
+// nothing here is sent to the sim, so other viewers never see it.
+// --------------------------------------------------------------------
+function makeNameSprite(text) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256; canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  ctx.font = 'bold 26px system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(0, 16, 256, 32);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(text, 128, 32);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  sprite.scale.set(1.4, 0.35, 1);
+  sprite.renderOrder = 999;
+  return sprite;
+}
+let selfNameSprite = makeNameSprite('Guest User');
+scene.add(selfNameSprite);
+function setSelfName(name) {
+  scene.remove(selfNameSprite);
+  selfNameSprite.material.map.dispose();
+  selfNameSprite.material.dispose();
+  selfNameSprite = makeNameSprite(name);
+  scene.add(selfNameSprite);
+}
+
+let selfHat = null, selfHatColor = null;
+function applySelfHat() {
+  if (selfHat) {
+    selfAvatarMesh.remove(selfHat);
+    selfHat.geometry.dispose(); selfHat.material.dispose();
+    selfHat = null;
+  }
+  if (selfHatColor == null) return;
+  selfHat = new THREE.Mesh(
+    new THREE.ConeGeometry(0.12, 0.22, 12),
+    new THREE.MeshStandardMaterial({ color: selfHatColor, roughness: 0.5, metalness: 0.15 })
+  );
+  selfHat.position.set(0, 1.78, 0); // approx head-top, avatar-local space
+  selfHat.castShadow = true;
+  selfAvatarMesh.add(selfHat);
+}
+
+const COSMETIC_LOOKS = [
+  { sex: 'U', name: 'Guest User', hatColor: null },
+  { sex: 'M', name: 'Max Power', hatColor: 0xd94a4a },
+  { sex: 'F', name: 'Fiona Frost', hatColor: 0x4ad98f },
+  { sex: 'U', name: 'Robo Unit', hatColor: 0xd9c94a },
+];
+let cosmeticIndex = 0;
+function cycleCosmeticLook() {
+  cosmeticIndex = (cosmeticIndex + 1) % COSMETIC_LOOKS.length;
+  const look = COSMETIC_LOOKS[cosmeticIndex];
+  selectedSex = look.sex;
+  localStorage.setItem('craftstorm_sex', selectedSex);
+  if (sexEl) sexEl.value = selectedSex;
+  selfHatColor = look.hatColor;
+  rebuildSelfAvatar(selectedSex);
+  setSelfName(look.name);
+  addChatLine('System', `You are now ${look.name}.`);
+}
+
+// Confirm popup shown after touching a non-avatar prim, since we have no real
+// way to know whether it actually contains a skin/shape/clothes (this bridge
+// doesn't implement inventory) -- ask instead of guessing or always-wearing.
+const wearConfirmEl = document.getElementById('wear-confirm');
+const wearConfirmTouchBtn = document.getElementById('wear-confirm-touch');
+const wearConfirmWearBtn = document.getElementById('wear-confirm-wear');
+function hideWearConfirm() {
+  wearConfirmEl.style.display = 'none';
+}
+function showWearConfirm() {
+  // buttons need the real cursor, not the pointer-locked look-around capture
+  if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+  wearConfirmEl.style.display = 'block';
+}
+wearConfirmTouchBtn.addEventListener('click', hideWearConfirm);
+wearConfirmWearBtn.addEventListener('click', () => {
+  hideWearConfirm();
+  cycleCosmeticLook();
+});
+
+// Centralizes every touch trigger (T/E, double-click, right-click, Touch
+// button, mouse-pick) so the wear-confirm popup fires consistently regardless
+// of which input path the player used.
+function touchObject(localId) {
+  if (localId == null) return;
+  send({ type: 'touch', localId });
+  const st = objectState.get(localId);
+  if (st && !st.isAvatar) showWearConfirm();
+}
+
+// Real, everybody-sees display name change via the sim's SetDisplayName
+// capability (see bridge.py Session.set_display_name) -- unlike the sex/hat
+// cosmetic cycle above, this is not local-only. Falls back to a chat message
+// (via display_name_result) if the grid doesn't offer the capability.
+const namePromptEl = document.getElementById('name-prompt');
+const namePromptInput = document.getElementById('name-prompt-input');
+const namePromptCancelBtn = document.getElementById('name-prompt-cancel');
+const namePromptConfirmBtn = document.getElementById('name-prompt-confirm');
+function hideNamePrompt() {
+  namePromptEl.style.display = 'none';
+}
+function showNamePrompt() {
+  if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+  namePromptEl.style.display = 'block';
+  namePromptInput.value = '';
+  namePromptInput.focus();
+}
+function submitNamePrompt() {
+  const name = namePromptInput.value.trim();
+  hideNamePrompt();
+  if (name) send({ type: 'set_display_name', name });
+}
+namePromptCancelBtn.addEventListener('click', hideNamePrompt);
+namePromptConfirmBtn.addEventListener('click', submitNamePrompt);
+namePromptInput.addEventListener('keydown', (e) => {
+  if (e.code === 'Enter') submitNamePrompt();
+  else if (e.code === 'Escape') hideNamePrompt();
+  e.stopPropagation(); // don't let Enter/Escape also reach the game's own keydown handler
+});
+
+const SEX_ORDER = ['U', 'M', 'F'];
+const SEX_LABEL = { U: 'Androgynous', M: 'Male', F: 'Female' };
+function cycleSex() {
+  selectedSex = SEX_ORDER[(SEX_ORDER.indexOf(selectedSex) + 1) % SEX_ORDER.length];
+  localStorage.setItem('craftstorm_sex', selectedSex);
+  if (sexEl) sexEl.value = selectedSex;
+  rebuildSelfAvatar(selectedSex);
+  addChatLine('System', `Appearance: ${SEX_LABEL[selectedSex]}.`);
 }
 
 // --------------------------------------------------------------------
@@ -675,17 +904,23 @@ function makePrimMaterial(faceTextureId, defaultTextureId) {
   return mat;
 }
 
-function makePrimGeometry(shape, scale) {
+// 'high'/'low' only actually changes anything for the round shapes (cylinder/
+// sphere) -- those are exactly what sculpted prims render as (see the sculpt
+// shape heuristic in bridge.py), since this minimal client approximates a
+// sculpt map as one of these basic primitives rather than sampling the real
+// sculpt texture. Box/prism are already minimal-poly, so 'low' is a no-op there.
+function makePrimGeometry(shape, scale, detail = 'high') {
   const sx = Math.max(scale[0], 0.05), sy = Math.max(scale[2], 0.05), sz = Math.max(scale[1], 0.05);
+  const lod = detail === 'low';
   // shape hint from bridge: 0=box,1=cylinder,2=prism,3=sphere,4=torus etc simplified
   switch (shape) {
     case 'cylinder': {
-      const geo = new THREE.CylinderGeometry(0.5, 0.5, 1, 16);
+      const geo = new THREE.CylinderGeometry(0.5, 0.5, 1, lod ? 8 : 16);
       geo.scale(sx, sy, sz);
       return geo;
     }
     case 'sphere': {
-      const geo = new THREE.SphereGeometry(0.5, 16, 12);
+      const geo = new THREE.SphereGeometry(0.5, lod ? 8 : 16, lod ? 6 : 12);
       geo.scale(sx, sy, sz);
       return geo;
     }
@@ -736,15 +971,25 @@ function upsertObject(msg) {
       mesh = new THREE.Mesh(geom, materials);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
+      mesh.userData._shape = shape;
+      mesh.userData._scale = scale;
+      mesh.userData._detail = 'high';
+      mesh.userData._scaleKey = `${shape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:high`;
     }
     objectMeshes.set(msg.localId, mesh);
+    // This object may itself be the root a previously-arrived child prim was
+    // waiting on -- re-parent any of those now that this mesh actually exists.
+    reconcileChildren(msg.localId);
   } else if (!isAvatar && msg.scale) {
     // update scale via geometry recreate if shape changed or scale large delta
     const shape = msg.shape || 'box';
+    const detail = mesh.userData._detail || 'high'; // preserve whatever LOD tier updatePrimCulling last picked
     const prevScale = mesh.userData._scaleKey;
-    const newKey = `${shape}:${msg.scale[0].toFixed(3)},${msg.scale[1].toFixed(3)},${msg.scale[2].toFixed(3)}`;
+    const newKey = `${shape}:${msg.scale[0].toFixed(3)},${msg.scale[1].toFixed(3)},${msg.scale[2].toFixed(3)}:${detail}`;
+    mesh.userData._shape = shape;
+    mesh.userData._scale = msg.scale;
     if (prevScale !== newKey) {
-      const geom = makePrimGeometry(shape, msg.scale);
+      const geom = makePrimGeometry(shape, msg.scale, detail);
       mesh.geometry.dispose();
       mesh.geometry = geom;
       mesh.userData._scaleKey = newKey;
@@ -768,8 +1013,13 @@ function upsertObject(msg) {
   }
 
   // Parenting for linked sets / seated avatars
-  const desiredParent = msg.parentId ? (objectMeshes.get(msg.parentId) || scene) : scene;
+  const parentMeshNow = msg.parentId ? objectMeshes.get(msg.parentId) : null;
+  const desiredParent = parentMeshNow || scene;
   if (mesh.parent !== desiredParent) desiredParent.add(mesh);
+  if (msg.parentId && !parentMeshNow) {
+    if (!pendingChildren.has(msg.parentId)) pendingChildren.set(msg.parentId, new Set());
+    pendingChildren.get(msg.parentId).add(msg.localId);
+  }
 
   const pos = simToThree(msg.pos);
   if (isAvatar) {
@@ -795,6 +1045,21 @@ function upsertObject(msg) {
     // Do not immediately kill — particles fade out
   }
 
+  // Floating name tag, from the FirstName/LastName the avatar carries in its
+  // NameValue field (see bridge.py _parse_avatar_name) -- only sent on full/
+  // compressed updates, not terse ones, so this may arrive a beat after the
+  // mesh itself and needs to be able to update an already-shown tag too.
+  if (isAvatar && (msg.firstName || msg.lastName)) {
+    const name = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
+    const existing = avatarNameSprites.get(msg.localId);
+    if (!existing || existing.name !== name) {
+      if (existing) { scene.remove(existing.sprite); existing.sprite.material.map.dispose(); existing.sprite.material.dispose(); }
+      const sprite = makeNameSprite(name);
+      scene.add(sprite);
+      avatarNameSprites.set(msg.localId, { sprite, name });
+    }
+  }
+
   const prev = objectState.get(msg.localId);
   objectState.set(msg.localId, { fullId: msg.fullId, pcode: msg.pcode, isAvatar, textureId: msg.textureId, textureIds: msg.textureIds, shape: msg.shape, particle: msg.particle });
   // update hud counts
@@ -807,6 +1072,9 @@ function upsertObject(msg) {
 
 function applyAvatarTextures(msg) {
   avatarTexByFullId.set(msg.avatarId, msg);
+  // rebuildSelfAvatar looks the cache up under the literal key 'self' (it has
+  // no other way to know its own agent UUID client-side), so mirror it there too.
+  if (msg.isSelf) avatarTexByFullId.set('self', msg);
   const mesh = msg.isSelf ? selfAvatarMesh : avatarMeshByFullId.get(msg.avatarId);
   if (mesh) applyBakedTextures(mesh, msg);
 }
@@ -821,7 +1089,11 @@ function killObject(localId) {
   }
   const st = objectState.get(localId);
   if (st?.fullId) avatarMeshByFullId.delete(st.fullId);
+  const ns = avatarNameSprites.get(localId);
+  if (ns) { scene.remove(ns.sprite); ns.sprite.material.map.dispose(); ns.sprite.material.dispose(); avatarNameSprites.delete(localId); }
   objectState.delete(localId);
+  pendingChildren.delete(localId);
+  for (const kids of pendingChildren.values()) kids.delete(localId);
   const ps = particleSystems.get(localId);
   if (ps) { scene.remove(ps.points); particleSystems.delete(localId); }
   _objCount = [...objectState.values()].filter(v=>!v.isAvatar).length;
@@ -952,18 +1224,31 @@ let loggedIn = false;
 function connectBridge() {
   return new Promise((resolve, reject) => {
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${scheme}//${location.host}/`;
+    const host = location.host || 'localhost:8088';
+    const url = `${scheme}//${host}/`;
+    console.log('[craftstorm] connecting to bridge at', url);
     ws = new WebSocket(url);
-    ws.onopen = () => resolve();
-    ws.onerror = (e) => reject(e);
+    ws.onopen = () => {
+      console.log('[craftstorm] websocket connected');
+      resolve();
+    };
+    ws.onerror = (e) => {
+      console.error('[craftstorm] websocket error', e);
+      reject(e);
+    };
     ws.onmessage = (ev) => handleBridgeMessage(JSON.parse(ev.data));
-    ws.onclose = () => { loggedIn = false; };
+    ws.onclose = (ev) => {
+      console.log('[craftstorm] websocket closed', ev.code, ev.reason);
+      loggedIn = false;
+    };
   });
 }
 
 function send(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
+
+let customStartPos = null;
 
 function handleBridgeMessage(msg) {
   switch (msg.type) {
@@ -974,9 +1259,17 @@ function handleBridgeMessage(msg) {
     case 'error':
       setLoginStatus(msg.message || 'login failed');
       break;
+    case 'display_name_result':
+      addChatLine('System', msg.ok ? 'Display name changed -- everyone should see it.' : `Display name not changed: ${msg.message || 'unknown error'}`);
+      break;
     case 'self_pos': {
       const p = simToThree(msg.pos);
-      playerPos.copy(p);
+      if (customStartPos) {
+        playerPos.copy(customStartPos);
+        customStartPos = null;
+      } else {
+        playerPos.copy(p);
+      }
       if (!haveRealWaterHeight) {
         // before the region handshake arrives, use the agent's own terrain
         // height as a rough guess for the flat placeholder ground
@@ -1020,7 +1313,17 @@ function handleBridgeMessage(msg) {
 const loginDiv = document.getElementById('login');
 const loginForm = document.getElementById('login-form');
 const loginStatus = document.getElementById('login-status');
-function setLoginStatus(text) { loginStatus.textContent = text; }
+const startTypeSelect = document.getElementById('start-type');
+const startCoordsRow = document.getElementById('start-coords-row');
+if (startTypeSelect && startCoordsRow) {
+  startTypeSelect.addEventListener('change', () => {
+    startCoordsRow.style.display = startTypeSelect.value === 'custom' ? 'flex' : 'none';
+  });
+}
+
+function setLoginStatus(msg) {
+  if (loginStatus) loginStatus.textContent = msg;
+}
 
 loginForm.addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1036,16 +1339,76 @@ loginForm.addEventListener('submit', async (e) => {
     return;
   }
   setLoginStatus('Logging in...');
+
+  const region = document.getElementById('region-name')?.value.trim() || 'Nexus';
+  const startType = startTypeSelect ? startTypeSelect.value : 'custom';
+  const startX = parseFloat(document.getElementById('start-x')?.value) || 128;
+  const startY = parseFloat(document.getElementById('start-y')?.value) || 128;
+  const startZ = parseFloat(document.getElementById('start-z')?.value) || 25;
+
+  if (startType === 'custom') {
+    customStartPos = new THREE.Vector3(startX, startZ, -startY);
+    playerPos.copy(customStartPos);
+  } else {
+    customStartPos = null;
+  }
+
   send({
     type: 'login',
     loginUri: document.getElementById('login-uri').value.trim(),
     first: document.getElementById('first').value.trim(),
     last: document.getElementById('last').value.trim(),
     passwd: document.getElementById('passwd').value,
+    region,
+    startType,
+    startX,
+    startY,
+    startZ,
   });
 });
 
+// Prefill (and, if enough is present, auto-submit) the login form from URL
+// query params, e.g.:
+//   ?first=Guest&last=User&pass=guest&grid=http%3A%2F%2Fedu3d.it%3A9000%2F
+//   &region=Nexus&x=128&y=128&z=25
+// so a bookmark/link can drop straight into a specific grid+region+spot
+// instead of retyping the form every time. Accepts `grid` or `uri` for the
+// login URI, `start=last`/`start=home` as an alternative to x/y/z, `sex`,
+// and `auto=0` to only prefill without submitting.
+// NOTE: a password in the URL lands in browser history -- fine for a shared
+// guest-style login, not for anything you actually care about keeping secret.
+(function applyLoginParamsFromURL() {
+  const p = new URLSearchParams(location.search);
+  const setVal = (id, key) => {
+    const v = p.get(key);
+    if (v == null) return;
+    const el = document.getElementById(id);
+    if (el) el.value = v;
+  };
+  setVal('login-uri', 'grid');
+  setVal('login-uri', 'uri'); // alias; if both given, this one wins
+  setVal('first', 'first');
+  setVal('last', 'last');
+  setVal('passwd', 'pass');
+  setVal('region-name', 'region');
+  setVal('sex', 'sex');
+  if (p.has('x') || p.has('y') || p.has('z')) {
+    setVal('start-x', 'x');
+    setVal('start-y', 'y');
+    setVal('start-z', 'z');
+    if (startTypeSelect) { startTypeSelect.value = 'custom'; startTypeSelect.dispatchEvent(new Event('change')); }
+  } else if (p.has('start') && startTypeSelect) {
+    startTypeSelect.value = p.get('start');
+    startTypeSelect.dispatchEvent(new Event('change'));
+  }
+  const hasEnough = p.has('region') || (p.has('first') && p.has('last'));
+  if (hasEnough && p.get('auto') !== '0') {
+    loginForm.requestSubmit();
+  }
+})();
+
 function onLoggedIn(msg) {
+  setLoginStatus('');
   loginDiv.style.display = 'none';
   document.getElementById('hud').style.display = 'block';
   document.getElementById('chatlog').style.display = 'block';
@@ -1084,7 +1447,10 @@ chatInput.addEventListener('keydown', (e) => {
 // Mouse look (pointer lock) + WASD/arrows + touch/sit
 // --------------------------------------------------------------------
 const CTRL_AT_POS = 0x1, CTRL_AT_NEG = 0x2;
-const CTRL_UP_POS = 0x10, CTRL_UP_NEG = 0x20, CTRL_FLY = 0x2000;
+const CTRL_UP_POS = 0x10, CTRL_UP_NEG = 0x20;
+// indra/llcommon/indra_constants.h AGENT_CONTROL_FAST_AT/FLY -- FAST_AT is a
+// modifier bit sent alongside AT_POS/AT_NEG (not a separate fast-backward flag).
+const CTRL_FAST_AT = 0x400, CTRL_FLY = 0x2000;
 const TURN_RATE = 2.2;
 
 const keyState = { w: false, a: false, s: false, d: false, space: false, shift: false, pgdn: false };
@@ -1095,6 +1461,9 @@ const keyState = { w: false, a: false, s: false, d: false, space: false, shift: 
 const mouseState = { left: false, right: false };
 let flying = false;
 let yawEuler = 0, pitchEuler = 0;
+let jumpRequested = false;
+let verticalVel = 0;
+let cameraMode = 'rear'; // 'rear' (default over-the-shoulder) | 'front' (selfie view)
 
 function setFlying(on) {
   if (on === flying) return;
@@ -1108,7 +1477,7 @@ renderer.domElement.addEventListener('click', () => {
 // double-click to touch pointed object without needing T
 renderer.domElement.addEventListener('dblclick', (e) => {
   if (selectedLocalId != null) {
-    send({ type: 'touch', localId: selectedLocalId });
+    touchObject(selectedLocalId);
     addChatLine('System', `Touched ${selectedLocalId}`);
     e.preventDefault();
   }
@@ -1123,7 +1492,7 @@ renderer.domElement.addEventListener('contextmenu', (e) => {
     return;
   }
   if (selectedLocalId != null && loggedIn) {
-    send({ type: 'touch', localId: selectedLocalId });
+    touchObject(selectedLocalId);
     e.preventDefault();
   }
 });
@@ -1144,22 +1513,49 @@ document.addEventListener('mousemove', (e) => {
   pitchEuler = Math.max(-1.4, Math.min(1.4, pitchEuler));
 });
 
+// True whenever focus is on any editable field -- login form inputs, chat,
+// the name prompt, region/position boxes, the sex/start-type dropdowns, etc.
+// A hardcoded chatInput/namePromptInput-only check here used to let game
+// shortcuts (W/A/S/D/Space and others call e.preventDefault()) swallow those
+// keystrokes while typing in, say, the login form's First/Last name fields.
+function isTypingTarget(el) {
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+}
+
 window.addEventListener('keydown', (e) => {
-  if (document.activeElement === chatInput) return;
+  if (isTypingTarget(document.activeElement)) return;
   switch (e.code) {
     case 'Enter': chatInput.focus(); e.preventDefault(); break;
     case 'KeyW': case 'ArrowUp': keyState.w = true; e.preventDefault(); break;
     case 'KeyS': case 'ArrowDown': keyState.s = true; e.preventDefault(); break;
     case 'KeyA': case 'ArrowLeft': keyState.a = true; e.preventDefault(); break;
     case 'KeyD': case 'ArrowRight': keyState.d = true; e.preventDefault(); break;
-    case 'Space': case 'PageUp': keyState.space = true; if (!flying) setFlying(true); e.preventDefault(); break;
+    // Numpad9/Numpad3 cover the PgUp/PgDn legends on a numeric keypad --
+    // e.code reports the physical key regardless of NumLock, so those never
+    // match 'PageUp'/'PageDown' on keyboards where PgUp/PgDn live there.
+    // Space is jump-on-ground / ascend-while-flying (matches the real viewer,
+    // where AGENT_CONTROL_UP_POS serves both roles); PageUp is the dedicated
+    // start-flying-and-ascend key, kept separate so tapping Space to jump
+    // never yanks you into fly mode.
+    case 'Space': keyState.space = true; if (!flying) jumpRequested = true; e.preventDefault(); break;
+    case 'PageUp': case 'Numpad9': keyState.space = true; if (!flying) setFlying(true); e.preventDefault(); break;
     case 'ShiftLeft': case 'ShiftRight': keyState.shift = true; e.preventDefault(); break;
-    case 'PageDown': keyState.pgdn = true; e.preventDefault(); break;
+    case 'PageDown': case 'Numpad3': keyState.pgdn = true; e.preventDefault(); break;
     case 'KeyF': setFlying(!flying); break;
-    case 'KeyT': if (selectedLocalId != null) send({ type: 'touch', localId: selectedLocalId }); break;
+    case 'KeyX': cycleSex(); break;
+    case 'KeyN': showNamePrompt(); e.preventDefault(); break;
+    case 'KeyT': if (selectedLocalId != null) touchObject(selectedLocalId); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
-    case 'KeyE': if (selectedLocalId != null) send({ type: 'touch', localId: selectedLocalId }); break;
+    case 'KeyE': if (selectedLocalId != null) touchObject(selectedLocalId); break;
     case 'Escape': send({ type: 'stand' }); document.exitPointerLock(); break;
+    // Front View / Rear View camera presets, matching the real viewer's
+    // app_settings/camera/Front.xml and TPP.xml (see cameraMode below).
+    // Numpad7/Numpad1 cover the Home/End legends on a numeric keypad, same
+    // NumLock-independent e.code quirk as the PgUp/PgDn numpad fix above.
+    case 'Home': case 'Numpad7': cameraMode = 'front'; break;
+    case 'End': case 'Numpad1': cameraMode = 'rear'; break;
   }
 });
 window.addEventListener('keyup', (e) => {
@@ -1168,9 +1564,9 @@ window.addEventListener('keyup', (e) => {
     case 'KeyS': case 'ArrowDown': keyState.s = false; break;
     case 'KeyA': case 'ArrowLeft': keyState.a = false; break;
     case 'KeyD': case 'ArrowRight': keyState.d = false; break;
-    case 'Space': case 'PageUp': keyState.space = false; break;
+    case 'Space': case 'PageUp': case 'Numpad9': keyState.space = false; break;
     case 'ShiftLeft': case 'ShiftRight': keyState.shift = false; break;
-    case 'PageDown': keyState.pgdn = false; break;
+    case 'PageDown': case 'Numpad3': keyState.pgdn = false; break;
   }
 });
 window.addEventListener('blur', () => {
@@ -1189,7 +1585,7 @@ if (!touchBtn) {
   touchBtn.id = 'touch-btn';
   touchBtn.className = 'tbtn';
   touchBtn.textContent = 'Touch';
-  touchBtn.addEventListener('click', () => { if (selectedLocalId!=null) send({ type:'touch', localId:selectedLocalId}); });
+  touchBtn.addEventListener('click', () => { if (selectedLocalId!=null) touchObject(selectedLocalId); });
   document.getElementById('toolbar').prepend(touchBtn);
 }
 let sitBtn = document.getElementById('sit-btn');
@@ -1207,6 +1603,7 @@ const raycaster = new THREE.Raycaster();
 let selectedLocalId = null, selectedFullId = null;
 const TOUCH_RANGE = 40;
 const targetHint = document.getElementById('target-hint');
+const crosshairEl = document.getElementById('crosshair');
 let mouseUV = new THREE.Vector2(0,0);
 let useMousePick = false;
 renderer.domElement.addEventListener('mousemove', (e) => {
@@ -1232,7 +1629,7 @@ renderer.domElement.addEventListener('click', (e) => {
     const meshes = [...objectMeshes.values()];
     const hits = raycaster.intersectObjects(meshes, true);
     if (hits.length && hits[0].distance < TOUCH_RANGE) {
-      send({ type: 'touch', localId: selectedLocalId });
+      touchObject(selectedLocalId);
     }
   }
 });
@@ -1257,6 +1654,7 @@ function pickObject() {
           const name = st?.isAvatar ? 'Avatar' : 'Object';
           targetHint.textContent = `${name} ${dist}m — Click/DblClick/E/T touch · G sit`;
           targetHint.style.display = 'block';
+          crosshairEl.classList.add('target');
           if (touchBtn) touchBtn.disabled = false;
           if (sitBtn) sitBtn.disabled = false;
           return;
@@ -1267,6 +1665,7 @@ function pickObject() {
   selectedLocalId = null;
   selectedFullId = null;
   targetHint.style.display = 'none';
+  crosshairEl.classList.remove('target');
   if (touchBtn) touchBtn.disabled = true;
   if (sitBtn) sitBtn.disabled = true;
 }
@@ -1276,12 +1675,81 @@ function pickObject() {
 // --------------------------------------------------------------------
 const MOVE_SPEED = 4.0;
 const EYE_HEIGHT = 1.62;
-const CAM_DISTANCE = 4.8;
+// Matches the real viewer's default rear-view third-person distance:
+// app_settings/camera/TPP.xml CameraOffsetRearView (-3, -0.4, -0.2) magnitude
+// (~3.03) * CameraOffsetScale (1.1) = ~3.34m. The web viewer previously sat
+// noticeably further back (4.8m), which alongside the too-wide FOV made the
+// world read as smaller/more distant than in the real client.
+const CAM_DISTANCE = 3.34;
+// Front View preset (indra/newview/app_settings/camera/Front.xml
+// CameraOffsetRearView (2.2, 0, 0) * CameraOffsetScale 1 -- avatar-local +X is
+// "in front of the avatar", so this puts the camera facing back at them.
+const FRONT_DISTANCE = 2.2;
 const NEAR_FLOOR_EPS = 0.05;
+const GRAVITY = 20;
+const JUMP_SPEED = 6;
+// Holding a movement key past this long switches to a run pace, matching the
+// "hold to run" convention (distinct from SL's own double-tap Always Run).
+const RUN_HOLD_MS = 600;
+const RUN_MULTIPLIER = 1.8;
 const clock = new THREE.Clock();
 let sendTimer = 0;
 let walkPhase = 0;
 let isMoving = false;
+let moveHoldStart = 0;
+
+// --------------------------------------------------------------------
+// Draw distance, frustum culling, and a lightweight LOD.
+//
+// Frustum culling: THREE already skips the GPU draw call for any mesh whose
+// bounding sphere falls outside the camera frustum -- Object3D.frustumCulled
+// defaults to true and nothing here turns it off, so that half is already
+// free. What THREE does *not* do on its own is distance-based draw distance,
+// or stop paying the CPU cost of animating something the GPU is about to
+// throw away anyway -- both handled below.
+// --------------------------------------------------------------------
+const DRAW_DISTANCE = 50;
+// Beyond this, avatars still render (bone pose is a one-time-per-update cost,
+// not worth hiding someone over) but stop re-posing every single frame --
+// the walk-cycle refresh rate drops instead of the geometry itself, since
+// every prim/avatar here is already low-poly with no separate LOD meshes to
+// swap between.
+const LOD_DISTANCE = 20;
+const LOD_SKIP_FRAMES = 4;
+const _cullFrustum = new THREE.Frustum();
+const _cullMatrix = new THREE.Matrix4();
+let cullTimer = 0;
+const CULL_INTERVAL = 0.25; // prim visibility doesn't need per-frame precision
+let frameCount = 0;
+
+// Non-avatar prims aren't otherwise touched every frame (they just sit where
+// they were last placed), so their distance culling runs as its own
+// throttled pass instead of piggybacking on the avatar loop below. Frustum
+// culling isn't done manually here -- THREE's renderer already does the
+// equivalent per-object bounding-sphere/frustum test for free every draw
+// call, so duplicating it here would only cost CPU without changing what
+// actually gets drawn.
+function updatePrimCulling() {
+  for (const [lid, mesh] of objectMeshes) {
+    const st = objectState.get(lid);
+    if (st?.isAvatar) continue;
+    const dist = mesh.position.distanceTo(playerPos);
+    mesh.visible = dist <= DRAW_DISTANCE;
+    // Geometry LOD: only round shapes (cylinder/sphere -- what sculpts render
+    // as, see makePrimGeometry) actually have a lower-segment variant worth
+    // swapping to; box/prism are already minimal-poly.
+    const shape = mesh.userData._shape;
+    if (shape !== 'cylinder' && shape !== 'sphere') continue;
+    const wantDetail = dist <= LOD_DISTANCE ? 'high' : 'low';
+    if (mesh.userData._detail === wantDetail) continue;
+    const scale = mesh.userData._scale || [1, 1, 1];
+    const geom = makePrimGeometry(shape, scale, wantDetail);
+    mesh.geometry.dispose();
+    mesh.geometry = geom;
+    mesh.userData._detail = wantDetail;
+    mesh.userData._scaleKey = `${shape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:${wantDetail}`;
+  }
+}
 
 function animate() {
   requestAnimationFrame(animate);
@@ -1312,8 +1780,14 @@ function animate() {
     if (keyState.s || mouseBackward) move.sub(forward);
     isMoving = move.lengthSq() > 0;
     if (isMoving) {
-      move.normalize().multiplyScalar(MOVE_SPEED * dt);
-      walkPhase += dt * (flying ? 4 : 8);
+      if (!moveHoldStart) moveHoldStart = performance.now();
+    } else {
+      moveHoldStart = 0;
+    }
+    const running = isMoving && moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS;
+    if (isMoving) {
+      move.normalize().multiplyScalar(MOVE_SPEED * (running ? RUN_MULTIPLIER : 1) * dt);
+      walkPhase += dt * (flying ? 4 : (running ? 12 : 8));
     }
     playerPos.add(move);
 
@@ -1326,40 +1800,87 @@ function animate() {
       }
     }
     if (flying) {
+      verticalVel = 0;
       if (keyState.space) playerPos.y += MOVE_SPEED * dt;
       if (keyState.shift) playerPos.y -= MOVE_SPEED * dt;
     } else {
-      // follow real terrain height under the avatar as it moves (WASD)
-      playerPos.y = groundY;
+      // Grounded: simple gravity arc so Space can jump instead of just
+      // snapping straight to terrain height every frame. jumpRequested is a
+      // one-shot flag set by the Space keydown handler and consumed here.
+      if (jumpRequested && playerPos.y <= groundY + NEAR_FLOOR_EPS) {
+        verticalVel = JUMP_SPEED;
+      }
+      jumpRequested = false;
+      verticalVel -= GRAVITY * dt;
+      playerPos.y += verticalVel * dt;
+      if (playerPos.y <= groundY) {
+        playerPos.y = groundY;
+        verticalVel = 0;
+      }
     }
 
     selfAvatarMesh.position.copy(playerPos);
     selfAvatarMesh.rotation.y = yawEuler;
+    selfNameSprite.position.set(playerPos.x, playerPos.y + EYE_HEIGHT + 0.55, playerPos.z);
     if (selfAvatarMesh.userData.ready) {
       const mode = flying ? 'fly' : (isMoving ? 'walk' : 'idle');
       poseAvatar(selfAvatarMesh.userData.bones, walkPhase, mode);
     }
 
+    // Camera goes first so the frustum test right after it, used below to
+    // skip posing off-screen avatars, reflects *this* frame's camera pose
+    // rather than lagging a frame behind.
+    const lookTarget = playerPos.clone();
+    lookTarget.y += EYE_HEIGHT;
+    if (cameraMode === 'front') {
+      // Camera in front of the avatar looking back at their face -- fixed to
+      // avatar yaw only (no mouse pitch), matching Front.xml's non-orbiting preset.
+      const faceOffset = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(0, yawEuler, 0)).multiplyScalar(FRONT_DISTANCE);
+      camera.position.copy(lookTarget).add(faceOffset);
+    } else {
+      const camOffset = new THREE.Vector3(0, 0, CAM_DISTANCE).applyEuler(new THREE.Euler(pitchEuler, yawEuler, 0, 'YXZ'));
+      camera.position.copy(lookTarget).add(camOffset);
+    }
+    camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
+    camera.lookAt(lookTarget);
+    camera.updateMatrixWorld();
+    _cullMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    _cullFrustum.setFromProjectionMatrix(_cullMatrix);
+
     // Other avatars: no server-side velocity is sent over this bridge, so
     // movement (for picking walk vs. idle pose) is inferred from how far
-    // they've moved since the last frame.
+    // they've moved since the last frame. Draw distance hides them outright;
+    // within range, posing (the real per-frame cost here, not the geometry
+    // itself) is skipped for anyone off-screen, and throttled to a lower
+    // refresh rate -- the LOD lever -- once they're far enough that a choppier
+    // walk cycle won't be noticed.
+    frameCount++;
     for (const [lid, mesh] of objectMeshes) {
       const st = objectState.get(lid);
       if (!st?.isAvatar || !mesh.userData.ready) continue;
+      const ns = avatarNameSprites.get(lid);
+      const dist = mesh.position.distanceTo(playerPos);
+      const visible = dist <= DRAW_DISTANCE;
+      mesh.visible = visible;
+      if (ns) ns.sprite.visible = visible;
+      if (!visible) continue;
+      const isFar = dist > LOD_DISTANCE;
+      if (isFar && frameCount % LOD_SKIP_FRAMES !== 0) continue;
+      if (!_cullFrustum.intersectsObject(mesh)) continue;
       const ud = mesh.userData;
       const moved = ud._lastPos ? mesh.position.distanceTo(ud._lastPos) : 0;
       ud._lastPos = (ud._lastPos || new THREE.Vector3()).copy(mesh.position);
       const otherMoving = moved > 0.005;
       ud._walkPhase = (ud._walkPhase || 0) + (otherMoving ? dt * 8 : 0);
       poseAvatar(ud.bones, ud._walkPhase, otherMoving ? 'walk' : 'idle');
+      if (ns) ns.sprite.position.set(mesh.position.x, mesh.position.y + EYE_HEIGHT + 0.55, mesh.position.z);
     }
 
-    const lookTarget = playerPos.clone();
-    lookTarget.y += EYE_HEIGHT;
-    const camOffset = new THREE.Vector3(0, 0, CAM_DISTANCE).applyEuler(new THREE.Euler(pitchEuler, yawEuler, 0, 'YXZ'));
-    camera.position.copy(lookTarget).add(camOffset);
-    camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
-    camera.lookAt(lookTarget);
+    cullTimer += dt;
+    if (cullTimer > CULL_INTERVAL) {
+      cullTimer = 0;
+      updatePrimCulling();
+    }
 
     pickObject();
     for (const ps of particleSystems.values()) ps.update(dt);
@@ -1370,9 +1891,13 @@ function animate() {
       let keys = 0;
       if (keyState.w || mouseForward) keys |= CTRL_AT_POS;
       if (keyState.s || mouseBackward) keys |= CTRL_AT_NEG;
+      if (running) keys |= CTRL_FAST_AT;
+      // AGENT_CONTROL_UP_POS serves double duty in the real protocol: ascend
+      // while flying, jump/pre-jump while grounded -- so it's sent for
+      // Space regardless of flying, not just while airborne.
+      if (keyState.space) keys |= CTRL_UP_POS;
       if (flying) {
         keys |= CTRL_FLY;
-        if (keyState.space) keys |= CTRL_UP_POS;
         if (keyState.shift || keyState.pgdn) keys |= CTRL_UP_NEG;
       }
       send({ type: 'move', keys, yaw: yawEuler });

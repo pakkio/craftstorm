@@ -40,9 +40,11 @@ import os
 import posixpath
 import socket
 import struct
+import urllib.parse
 import uuid as uuidlib
 import xml.etree.ElementTree as ET
 import xml.sax.saxutils as saxutils
+import zlib
 
 from PIL import Image
 import imagecodecs
@@ -68,8 +70,11 @@ LAST_LOGGED_IN_SESSION = None
 TEXTURE_PNG_CACHE = {}  # texture uuid -> PNG bytes
 MESH_JSON_CACHE = {}  # mesh uuid -> JSON bytes
 
-TEXTURE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="texfetch")
-MESH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="meshfetch")
+IN_FLIGHT_MESHES = {}    # mesh uuid -> asyncio.Future
+IN_FLIGHT_TEXTURES = {}  # texture uuid -> asyncio.Future
+
+TEXTURE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="texfetch")
+MESH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="meshfetch")
 TEXTURE_FETCH_TIMEOUT = 25
 
 # --------------------------------------------------------------------------
@@ -108,6 +113,7 @@ MSG = {
     "AgentMovementComplete": (FREQ_LOW, 250),
     "RegionHandshake": (FREQ_LOW, 148),
     "RegionHandshakeReply": (FREQ_LOW, 149),
+    "AgentThrottle": (FREQ_LOW, 81),
     "AvatarAppearance": (FREQ_LOW, 158),
     "LayerData": (FREQ_HIGH, 11),
     "RequestObjectPropertiesFamily": (FREQ_MEDIUM, 5),
@@ -351,11 +357,16 @@ def zero_decode(data: bytes) -> bytes:
         i += 1
         out.append(b)
         if b == 0:
+            while i < n and data[i] == 0:
+                out.append(0)
+                out.extend(b"\x00" * 255)
+                i += 1
             if i >= n:
-                break  # truncated packet: no count byte follows the zero
+                break
             count = data[i]
             i += 1
-            out.extend(b"\x00" * (count - 1))
+            if count > 0:
+                out.extend(b"\x00" * (count - 1))
     return bytes(out)
 
 
@@ -398,6 +409,7 @@ class Session:
         self.objects = {}  # local_id -> dict(full_id, pcode, pos, rot, scale)
         self.keys = 0       # current AgentUpdate control-flag bitmask from browser
         self.yaw = 0.0
+        self.cam_pos = [128.0, 128.0, 25.0]
         self.alive = False
         self._send_task = None
         self.get_texture_url = None
@@ -648,7 +660,8 @@ class Session:
         body += body_rot
         body += head_rot
         body += struct.pack("<B", 0)  # State
-        body += struct.pack("<fff", 0.0, 0.0, 0.0)      # CameraCenter (sim ignores if 0; kept minimal)
+        cx, cy, cz = self.cam_pos if getattr(self, "cam_pos", None) else (0.0, 0.0, 0.0)
+        body += struct.pack("<fff", cx, cy, cz)      # CameraCenter
         body += struct.pack("<fff", cam_at_x, cam_at_y, 0.0)  # CameraAtAxis
         body += struct.pack("<fff", cam_at_y, -cam_at_x, 0.0)  # CameraLeftAxis
         body += struct.pack("<fff", 0.0, 0.0, 1.0)      # CameraUpAxis
@@ -826,6 +839,7 @@ class Session:
         pos += 16 + 16  # AgentID, SessionID
         x, y, z = struct.unpack_from("<fff", data, pos)
         _log(f"movement complete pos=({x:.1f},{y:.1f},{z:.1f})")
+        self.cam_pos = [x, y, z]
         asyncio.ensure_future(self.to_browser({"type": "self_pos", "pos": [x, y, z]}))
 
     def _handle_layer_data(self, data, pos):
@@ -875,6 +889,14 @@ class Session:
         }))
         agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
         asyncio.ensure_future(self.send("RegionHandshakeReply", agent + struct.pack("<I", 0), reliable=True))
+
+        # Send AgentThrottle so the simulator allocates bandwidth to the Land/terrain queue
+        agent_bytes = agent + struct.pack("<I", self.circuit_code)
+        gen = struct.pack("<I", 0)
+        # 7 floats in BPS: Resend, Land, Wind, Cloud, Task, Texture, Asset
+        throttles = struct.pack("<fffffff", 150000.0, 150000.0, 20000.0, 20000.0, 400000.0, 400000.0, 200000.0)
+        throttle_block = gen + bytes([len(throttles)]) + throttles
+        asyncio.ensure_future(self.send("AgentThrottle", agent_bytes + throttle_block, reliable=True))
 
     def _handle_avatar_appearance(self, data, pos):
         avatar_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
@@ -1738,12 +1760,10 @@ async def serve_static(path, writer):
 
 
 def _fetch_and_decode_texture(get_texture_url, texture_id):
-    conn_host = get_texture_url.split("://", 1)[1]
-    hostname, _, rest = conn_host.partition(":")
-    port_str, _, path = rest.partition("/")
-    port = int(port_str) if port_str else 80
-    conn = http.client.HTTPConnection(hostname, port, timeout=20)
-    conn.request("GET", f"/{path}?texture_id={texture_id}")
+    parsed = urllib.parse.urlsplit(get_texture_url)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    conn = http.client.HTTPConnection(parsed.hostname, port, timeout=20)
+    conn.request("GET", f"{parsed.path}?texture_id={texture_id}")
     resp = conn.getresponse()
     raw = resp.read()
     conn.close()
@@ -1796,7 +1816,7 @@ def _decode_mesh_asset(raw_bytes):
     try:
         if raw_bytes[:2] == b"\x1f\x8b":
             raw_bytes = gzip.decompress(raw_bytes)
-        elif raw_bytes[:2] in (b"\x78\x9c", b"\x78\x01", b"\x78\xda"):
+        elif raw_bytes[:2] in (b"\x78\x9c", b"\x78\x01", b"\x78\xda", b"\x78\x5e"):
             raw_bytes = zlib.decompress(raw_bytes)
     except Exception:
         pass
@@ -1829,13 +1849,15 @@ def _decode_mesh_asset(raw_bytes):
                 size = int(val.get("size", 0))
                 if size > 0:
                     slice_data = raw_bytes[header_len + offset : header_len + offset + size]
-                    try:
-                        decomp = zlib.decompress(slice_data)
-                    except Exception:
+                    decomp = None
+                    for wbits in (15 + 32, -15):
                         try:
-                            decomp = gzip.decompress(slice_data)
+                            decomp = zlib.decompress(slice_data, wbits)
+                            break
                         except Exception:
-                            decomp = slice_data
+                            pass
+                    if decomp is None:
+                        decomp = slice_data
                     try:
                         lod_model = llsd.parse(decomp)
                     except Exception:
@@ -1932,20 +1954,18 @@ def _decode_mesh_asset(raw_bytes):
 def _fetch_and_decode_mesh(session, mesh_id):
     urls_to_try = []
     if getattr(session, "get_mesh_url", None):
-        urls_to_try.append((session.get_mesh_url, f"?mesh_id={mesh_id}"))
+        urls_to_try.append((session.get_mesh_url, f"?mesh_id={mesh_id}", True))
     if getattr(session, "get_texture_url", None):
-        urls_to_try.append((session.get_texture_url, f"?texture_id={mesh_id}"))
-        urls_to_try.append((session.get_texture_url, f"?mesh_id={mesh_id}"))
+        urls_to_try.append((session.get_texture_url, f"?texture_id={mesh_id}", False))
+        urls_to_try.append((session.get_texture_url, f"?mesh_id={mesh_id}", False))
 
     last_err = None
-    for base_url, query in urls_to_try:
+    for base_url, query, is_mesh_cap in urls_to_try:
         try:
-            conn_host = base_url.split("://", 1)[1]
-            hostname, _, rest = conn_host.partition(":")
-            port_str, _, path = rest.partition("/")
-            port = int(port_str) if port_str else 80
-            conn = http.client.HTTPConnection(hostname, port, timeout=20)
-            conn.request("GET", f"/{path}{query}")
+            parsed = urllib.parse.urlsplit(base_url)
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=20)
+            conn.request("GET", f"{parsed.path}{query}")
             resp = conn.getresponse()
             raw = resp.read()
             conn.close()
@@ -1953,6 +1973,9 @@ def _fetch_and_decode_mesh(session, mesh_id):
                 decoded = _decode_mesh_asset(raw)
                 if decoded and decoded.get("faces"):
                     return json.dumps(decoded).encode("utf-8")
+                elif is_mesh_cap:
+                    _log(f"GetMesh 200 returned invalid/unsupported mesh data ({len(raw)} bytes) for {mesh_id[:8]}")
+                    break
         except Exception as e:
             last_err = e
             continue
@@ -1968,14 +1991,32 @@ async def serve_mesh(mesh_id, writer):
             writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
-        _log(f"mesh fetch {mesh_id[:8]}...")
+
         loop = asyncio.get_event_loop()
+        future = IN_FLIGHT_MESHES.get(mesh_id)
+        if future is None:
+            future = loop.create_future()
+            IN_FLIGHT_MESHES[mesh_id] = future
+            async def _do_mesh_fetch():
+                try:
+                    _log(f"mesh fetch {mesh_id[:8]}...")
+                    data = await asyncio.wait_for(
+                        loop.run_in_executor(MESH_EXECUTOR, _fetch_and_decode_mesh, session, mesh_id),
+                        TEXTURE_FETCH_TIMEOUT,
+                    )
+                    MESH_JSON_CACHE[mesh_id] = data
+                    _log(f"mesh ok {mesh_id[:8]} {len(data)} bytes")
+                    if not future.done():
+                        future.set_result(data)
+                except Exception as ex:
+                    if not future.done():
+                        future.set_exception(ex)
+                finally:
+                    IN_FLIGHT_MESHES.pop(mesh_id, None)
+            asyncio.create_task(_do_mesh_fetch())
+
         try:
-            json_bytes = await asyncio.wait_for(
-                loop.run_in_executor(MESH_EXECUTOR, _fetch_and_decode_mesh, session, mesh_id),
-                TEXTURE_FETCH_TIMEOUT,
-            )
-            _log(f"mesh ok {mesh_id[:8]} {len(json_bytes)} bytes")
+            json_bytes = await future
         except asyncio.TimeoutError:
             _log(f"mesh fetch timed out for {mesh_id}")
             writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -1986,7 +2027,6 @@ async def serve_mesh(mesh_id, writer):
             writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
-        MESH_JSON_CACHE[mesh_id] = json_bytes
     else:
         _log(f"mesh cache hit {mesh_id[:8]}")
     header = (
@@ -2006,14 +2046,32 @@ async def serve_texture(texture_id, writer):
             writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
-        _log(f"texture fetch {texture_id[:8]}...")
+
         loop = asyncio.get_event_loop()
+        future = IN_FLIGHT_TEXTURES.get(texture_id)
+        if future is None:
+            future = loop.create_future()
+            IN_FLIGHT_TEXTURES[texture_id] = future
+            async def _do_tex_fetch():
+                try:
+                    _log(f"texture fetch {texture_id[:8]}...")
+                    data = await asyncio.wait_for(
+                        loop.run_in_executor(TEXTURE_EXECUTOR, _fetch_and_decode_texture, session.get_texture_url, texture_id),
+                        TEXTURE_FETCH_TIMEOUT,
+                    )
+                    TEXTURE_PNG_CACHE[texture_id] = data
+                    _log(f"texture ok {texture_id[:8]} {len(data)} bytes")
+                    if not future.done():
+                        future.set_result(data)
+                except Exception as ex:
+                    if not future.done():
+                        future.set_exception(ex)
+                finally:
+                    IN_FLIGHT_TEXTURES.pop(texture_id, None)
+            asyncio.create_task(_do_tex_fetch())
+
         try:
-            png = await asyncio.wait_for(
-                loop.run_in_executor(TEXTURE_EXECUTOR, _fetch_and_decode_texture, session.get_texture_url, texture_id),
-                TEXTURE_FETCH_TIMEOUT,
-            )
-            _log(f"texture ok {texture_id[:8]} {len(png)} bytes")
+            png = await future
         except asyncio.TimeoutError:
             _log(f"texture fetch timed out for {texture_id} (leaked worker thread, not retried)")
             writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -2024,7 +2082,6 @@ async def serve_texture(texture_id, writer):
             writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
-        TEXTURE_PNG_CACHE[texture_id] = png
     else:
         _log(f"texture cache hit {texture_id[:8]}")
     header = (
@@ -2078,41 +2135,55 @@ class WSConn:
 
 
 async def handle_conn(reader, writer):
-    req = await read_http_request(reader)
-    if req is None:
-        writer.close()
-        return
-    method, path, headers = req
-    if headers.get("upgrade", "").lower() != "websocket":
-        try:
-            clean_path = path.split("?", 1)[0]
-            if clean_path.startswith("/texture/"):
-                texture_id = clean_path[len("/texture/"):]
-                try:
-                    texture_id = str(uuidlib.UUID(texture_id))
-                except ValueError:
-                    writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    await writer.drain()
+    try:
+        req = await read_http_request(reader)
+        if req is None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return
+        method, path, headers = req
+        if headers.get("upgrade", "").lower() != "websocket":
+            try:
+                clean_path = path.split("?", 1)[0]
+                if clean_path.startswith("/texture/"):
+                    texture_id = clean_path[len("/texture/"):]
+                    try:
+                        texture_id = str(uuidlib.UUID(texture_id))
+                    except ValueError:
+                        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                    else:
+                        await serve_texture(texture_id, writer)
+                elif clean_path.startswith("/mesh/"):
+                    mesh_id = clean_path[len("/mesh/"):]
+                    try:
+                        mesh_id = str(uuidlib.UUID(mesh_id))
+                    except ValueError:
+                        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                    else:
+                        await serve_mesh(mesh_id, writer)
                 else:
-                    await serve_texture(texture_id, writer)
-            elif clean_path.startswith("/mesh/"):
-                mesh_id = clean_path[len("/mesh/"):]
+                    await serve_static(path, writer)
+            finally:
                 try:
-                    mesh_id = str(uuidlib.UUID(mesh_id))
-                except ValueError:
-                    writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    await writer.drain()
-                else:
-                    await serve_mesh(mesh_id, writer)
-            else:
-                await serve_static(path, writer)
-        finally:
-            writer.close()
-        return
-    if not await ws_handshake(headers, writer):
-        writer.close()
-        return
-    await handle_ws_client(reader, writer)
+                    writer.close()
+                except Exception:
+                    pass
+            return
+        if not await ws_handshake(headers, writer):
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return
+        await handle_ws_client(reader, writer)
+    except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
+        pass
+    except Exception as e:
+        _log(f"handle_conn unhandled error: {e}")
 
 
 async def handle_ws_client(reader, writer):
@@ -2173,6 +2244,9 @@ async def dispatch(session: Session, cmd: dict):
     elif t == "move":
         session.keys = int(cmd.get("keys", 0))
         session.yaw = float(cmd.get("yaw", 0.0))
+        cp = cmd.get("cameraPos")
+        if cp and len(cp) == 3:
+            session.cam_pos = [float(cp[0]), float(cp[1]), float(cp[2])]
     elif t == "touch":
         _log(f"dispatch touch {cmd.get('localId')}")
         await session.send_touch(int(cmd["localId"]))

@@ -1542,7 +1542,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
         const waiting = pendingMeshFetches.get(meshId) || [];
         pendingMeshFetches.delete(meshId);
         for (const targetMesh of waiting) {
-          if (!targetMesh || !targetMesh.parent) continue;
+          if (!targetMesh) continue;
           const targetScale = targetMesh.userData._scale || scale;
           const targetTexIds = targetMesh.userData._textureIds || textureIds;
           const geo = buildMeshAssetGeometry(meshData, targetScale);
@@ -1820,15 +1820,19 @@ function upsertObject(msg) {
     mesh.userData._shape = shape;
     mesh.userData._scale = msg.scale;
     if (prevScale !== newKey) {
-      const geom = makePrimGeometry(shape, msg.scale, detail);
-      mesh.geometry.dispose();
-      mesh.geometry = geom;
-      mesh.userData._scaleKey = newKey;
-      if (!mesh.material.map && (shape === 'tree' || shape === 'grass')) {
-        if (!Array.isArray(mesh.material)) mesh.material.color.set(0x3e7a44);
-      } else if (!mesh.material.map && shape === 'rock') {
-        if (!Array.isArray(mesh.material)) mesh.material.color.set(0x7e7873);
+      if (mesh.userData._isMeshAsset && mesh.userData._meshId) {
+        applyMeshAssetToMesh(mesh, mesh.userData._meshId, msg.scale, mesh.userData._textureIds);
+      } else if (!mesh.userData._isMeshAsset) {
+        const geom = makePrimGeometry(shape, msg.scale, detail);
+        mesh.geometry.dispose();
+        mesh.geometry = geom;
+        if (!mesh.material.map && (shape === 'tree' || shape === 'grass')) {
+          if (!Array.isArray(mesh.material)) mesh.material.color.set(0x3e7a44);
+        } else if (!mesh.material.map && shape === 'rock') {
+          if (!Array.isArray(mesh.material)) mesh.material.color.set(0x7e7873);
+        }
       }
+      mesh.userData._scaleKey = newKey;
     }
     if (msg.textureIds || msg.textureId) {
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
@@ -2350,7 +2354,21 @@ function addChatLine(from, text) {
 
 chatInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && chatInput.value.trim()) {
-    send({ type: 'chat', message: chatInput.value.trim(), channel: 0 });
+    const text = chatInput.value.trim();
+    if (text.startsWith('/tp ') || text.startsWith('/goto ')) {
+      const parts = text.split(/\s+/).slice(1).map(Number);
+      if (parts.length >= 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+        const targetSimX = parts[0];
+        const targetSimY = parts[1];
+        const targetSimZ = parts.length >= 3 && !isNaN(parts[2]) ? parts[2] : (terrainHeightAt(targetSimX, targetSimY) + 1.5);
+        playerPos.set(targetSimX, targetSimZ, -targetSimY);
+        addChatLine('system', `Teleported to (${targetSimX.toFixed(1)}, ${targetSimY.toFixed(1)}, ${targetSimZ.toFixed(1)})`);
+        chatInput.value = '';
+        chatInput.blur();
+        return;
+      }
+    }
+    send({ type: 'chat', message: text, channel: 0 });
     chatInput.value = '';
     chatInput.blur();
   }
@@ -2721,6 +2739,11 @@ function updatePrimCulling() {
   for (const [lid, mesh] of objectMeshes) {
     const st = objectState.get(lid);
     if (st?.isAvatar) continue;
+    // For child prims in a linkset, visibility is governed by the root prim
+    if (st?.parentId && st.parentId !== 0) {
+      mesh.visible = true;
+      continue;
+    }
     const dist = mesh.position.distanceTo(playerPos);
     mesh.visible = dist <= DRAW_DISTANCE;
     if (mesh.userData._isMeshAsset || mesh.userData._meshId) continue;
@@ -2907,7 +2930,7 @@ function animate() {
         keys |= CTRL_FLY;
         if (keyState.shift || keyState.pgdn) keys |= CTRL_UP_NEG;
       }
-      send({ type: 'move', keys, yaw: yawEuler });
+      send({ type: 'move', keys, yaw: yawEuler, cameraPos: [camera.position.x, -camera.position.z, camera.position.y] });
     }
   } else {
     for (const ps of particleSystems.values()) ps.update(dt);

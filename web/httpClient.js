@@ -9,7 +9,16 @@ const http = require('http');
 function httpRequest({ hostname, port, path, method = 'GET', body = null, headers = {}, timeoutMs = 15000 }) {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname, port, path, method, headers, timeout: timeoutMs },
+      {
+        hostname, port, path, method, headers, timeout: timeoutMs,
+        // OpenSim's built-in web server (OSWebServer) sends responses that
+        // are technically non-conformant (observed: extra bytes after a
+        // `Connection: close` response Node's strict llhttp parser treats
+        // as message-complete). Python's http.client tolerates this fine;
+        // Node's default parser throws "Parse Error: Data after
+        // `Connection: close`". insecureHTTPParser relaxes Node to match.
+        insecureHTTPParser: true,
+      },
       (res) => {
         const chunks = [];
         res.on('data', (d) => chunks.push(d));

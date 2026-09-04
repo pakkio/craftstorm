@@ -66,6 +66,170 @@ def _log(msg):
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = 8088  # single port for both the static page and the WebSocket
 
+# --------------------------------------------------------------------------
+# On-disk caches (the viewer equivalent is indra/newview/llvocache.cpp).
+#
+# Everything below used to live only in this process, so every restart paid the
+# full cost again: ~11k RequestMultipleObjects ids and a JPEG2000 decode per
+# texture. Both are keyed so that stale entries can never be served:
+#   textures - by UUID, under a format version, because the encoder's output
+#              changed (512px cap, JPEG when opaque) and older files would
+#              otherwise be served forever;
+#   objects  - by grid host + region name, and each entry carries the CRC the
+#              sim announced. Local ids and CRCs are only meaningful within one
+#              region session, so after a region restart the CRCs simply stop
+#              matching and every object falls back to a normal request.
+# --------------------------------------------------------------------------
+CACHE_DIR = os.path.expanduser(os.environ.get("CRAFTSTORM_CACHE_DIR", "~/.craftstorm-cache"))
+TEXTURE_CACHE_VERSION = "v2"  # bump whenever _encode_for_browser changes
+MESH_CACHE_VERSION = "v1"     # bump whenever _decode_mesh_asset's output changes
+TEXTURE_CACHE_DIR = os.path.join(CACHE_DIR, "textures", TEXTURE_CACHE_VERSION)
+MESH_CACHE_DIR = os.path.join(CACHE_DIR, "meshes", MESH_CACHE_VERSION)
+OBJECT_CACHE_DIR = os.path.join(CACHE_DIR, "objects")
+OBJECT_CACHE_SAVE_INTERVAL = 60.0
+CACHE_MAX_AGE_DAYS = float(os.environ.get("CRAFTSTORM_CACHE_MAX_AGE_DAYS", "7"))
+
+
+def _cache_touch(path):
+    """Mark an entry as used.
+
+    Eviction is by last *use*, not creation, so a texture that is still being
+    looked at every day must never age out. atime is unreliable (relatime and
+    noatime mounts both lie about it), so refresh mtime explicitly on each hit
+    and treat mtime as the last-used stamp everywhere.
+    """
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _cache_sweep():
+    """Delete cache entries untouched for CACHE_MAX_AGE_DAYS. Returns (files, bytes)."""
+    if CACHE_MAX_AGE_DAYS <= 0:
+        return 0, 0
+    cutoff = time.time() - CACHE_MAX_AGE_DAYS * 86400
+    removed = freed = 0
+    for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR):
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(path)
+                    if st.st_mtime >= cutoff:
+                        continue
+                    size = st.st_size
+                    os.remove(path)
+                except OSError:
+                    continue
+                removed += 1
+                freed += size
+        # Leave the tree tidy: drop shard directories the sweep emptied.
+        for dirpath, _dirnames, filenames in os.walk(root, topdown=False):
+            if dirpath != root and not os.listdir(dirpath):
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+    return removed, freed
+
+
+def _texture_cache_path(texture_id, ext):
+    # Shard on the first byte so a busy grid does not build one flat directory
+    # with tens of thousands of entries in it.
+    return os.path.join(TEXTURE_CACHE_DIR, texture_id[:2], f"{texture_id}.{ext}")
+
+
+def _texture_cache_load(texture_id):
+    for ext in ("jpg", "png"):
+        path = _texture_cache_path(texture_id, ext)
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        _cache_touch(path)
+        return data
+    return None
+
+
+def _texture_cache_store(texture_id, data):
+    ext = "png" if data[:4] == b"\x89PNG" else "jpg"
+    path = _texture_cache_path(texture_id, ext)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # Write-then-rename so a crash mid-write cannot leave a truncated image
+        # that would be served as valid on the next run.
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError as e:
+        _log(f"texture cache write failed for {texture_id[:8]}: {e}")
+
+
+def _mesh_cache_path(mesh_id):
+    return os.path.join(MESH_CACHE_DIR, mesh_id[:2], f"{mesh_id}.json.gz")
+
+
+def _mesh_cache_load(mesh_id):
+    path = _mesh_cache_path(mesh_id)
+    try:
+        with gzip.open(path, "rb") as f:
+            data = f.read()
+    except (OSError, EOFError):
+        return None
+    _cache_touch(path)
+    return data
+
+
+def _mesh_cache_store(mesh_id, data):
+    path = _mesh_cache_path(mesh_id)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with gzip.open(tmp, "wb", compresslevel=6) as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError as e:
+        _log(f"mesh cache write failed for {mesh_id[:8]}: {e}")
+
+
+def _object_cache_path(region_key):
+    safe = "".join(c if c.isalnum() or c in "-._" else "_" for c in region_key)
+    # gzip: a full region is ~20MB of JSON and the file is rewritten whenever
+    # the cache is dirty, so the compression pays for itself in I/O alone.
+    return os.path.join(OBJECT_CACHE_DIR, f"{safe}.json.gz")
+
+
+def _object_cache_load(region_key):
+    path = _object_cache_path(region_key)
+    try:
+        with gzip.open(path, "rt") as f:
+            raw = json.load(f)
+    except (OSError, ValueError, EOFError):
+        return {}
+    _cache_touch(path)
+    out = {}
+    for lid, entry in raw.items():
+        try:
+            out[int(lid)] = entry
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _object_cache_store(region_key, entries):
+    path = _object_cache_path(region_key)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with gzip.open(tmp, "wt", compresslevel=6) as f:
+            json.dump(entries, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except (OSError, TypeError) as e:
+        _log(f"object cache write failed for {region_key}: {e}")
+
 LAST_LOGGED_IN_SESSION = None
 TEXTURE_PNG_CACHE = {}  # texture uuid -> PNG bytes
 MESH_JSON_CACHE = {}  # mesh uuid -> JSON bytes
@@ -103,8 +267,10 @@ MSG = {
     "CompletePingCheck": (FREQ_HIGH, 2),
     "ObjectUpdate": (FREQ_HIGH, 12),
     "ObjectUpdateCompressed": (FREQ_HIGH, 13),
+    "ObjectUpdateCached": (FREQ_HIGH, 14),
     "ImprovedTerseObjectUpdate": (FREQ_HIGH, 15),
     "KillObject": (FREQ_HIGH, 16),
+    "RequestMultipleObjects": (FREQ_MEDIUM, 3),
     "ObjectGrab": (FREQ_LOW, 117),
     "ObjectDeGrab": (FREQ_LOW, 119),
     "AgentRequestSit": (FREQ_HIGH, 6),
@@ -407,9 +573,28 @@ class Session:
         self.sim_host = None
         self.self_local_id = None
         self.objects = {}  # local_id -> dict(full_id, pcode, pos, rot, scale)
+        # ObjectUpdateCached bookkeeping: the sim announces static content by
+        # local id + CRC only, expecting the viewer to have it on disk. This
+        # bridge has no such cache, so every announcement is a miss that has
+        # to be turned back into a RequestMultipleObjects. See
+        # _handle_object_update_cached.
+        self.object_crcs = {}        # local_id -> CRC of the data we asked for
+        self._cache_miss_queue = []  # local ids waiting to be requested
+        self._cache_miss_sent = {}   # local_id -> monotonic time of last request
+        self._cache_miss_task = None
+        # Objects known to the bridge but withheld from the browser because
+        # they are out of draw distance. Measured arrival order from the sim is
+        # *not* distance-sorted (flat mean distance across every decile of the
+        # stream), so the nearest-first ordering has to be imposed here.
+        self._sent_to_browser = set()  # local ids the browser currently holds
+        self._visibility_task = None
+        self.region_key = None       # grid host + region name, once known
+        self.disk_objects = {}       # local_id -> {"crc": n, "obj": {...}} from disk
+        self._cache_task = None
+        self._cache_dirty = False
         self.keys = 0       # current AgentUpdate control-flag bitmask from browser
         self.yaw = 0.0
-        self.cam_pos = [128.0, 128.0, 25.0]
+        self.cam_pos = None  # set once the browser reports its camera
         self.alive = False
         self._send_task = None
         self.get_texture_url = None
@@ -528,6 +713,7 @@ class Session:
         asyncio.ensure_future(self._recv_loop())
         await self._handshake()
         self._send_task = asyncio.ensure_future(self._agent_update_loop())
+        self._visibility_task = asyncio.ensure_future(self._visibility_loop())
 
         seed_cap = result.get("seed_capability")
         if seed_cap:
@@ -660,16 +846,24 @@ class Session:
         body += body_rot
         body += head_rot
         body += struct.pack("<B", 0)  # State
-        cx, cy, cz = self.cam_pos if getattr(self, "cam_pos", None) else (0.0, 0.0, 0.0)
+        # CameraCenter drives the sim's own update-queue priority: OpenSim sorts
+        # pending object updates by distance from this point. Falling back to a
+        # hardcoded region centre meant that until the browser sent its first
+        # move, the sim prioritised objects ~178m from an avatar spawned near a
+        # corner -- so the initial flood, the part that actually hurts, arrived
+        # in an order uncorrelated with what was in front of you. Track the
+        # avatar until the browser reports a real camera.
+        cx, cy, cz = self.cam_pos if self.cam_pos else self._ref_pos()
         body += struct.pack("<fff", cx, cy, cz)      # CameraCenter
         body += struct.pack("<fff", cam_at_x, cam_at_y, 0.0)  # CameraAtAxis
         body += struct.pack("<fff", cam_at_y, -cam_at_x, 0.0)  # CameraLeftAxis
         body += struct.pack("<fff", 0.0, 0.0, 1.0)      # CameraUpAxis
-        # Feeds ScenePresence.DrawDistance, which gates ObjectsCullingByDistance
-        # (off by default, but not guaranteed) -- keep it well past the
-        # client's own fog/render distance so a region with culling enabled
-        # doesn't silently shrink the world to less than what's on screen.
-        body += struct.pack("<f", 512.0)                 # Far
+        # Feeds ScenePresence.DrawDistance, which gates ObjectsCullingByDistance.
+        # Matching it to our own draw distance lets the sim cull upstream instead
+        # of us paying to receive, parse and then discard the far half of the
+        # region -- with a margin so objects just past the edge are already in
+        # flight by the time walking forward brings them into range.
+        body += struct.pack("<f", self.DROP_DISTANCE)    # Far
         body += struct.pack("<I", self.keys)             # ControlFlags
         body += struct.pack("<B", 0)                      # Flags
         await self.send("AgentUpdate", body)
@@ -723,6 +917,23 @@ class Session:
         if self._send_task:
             self._send_task.cancel()
             self._send_task = None
+        if self._cache_miss_task:
+            self._cache_miss_task.cancel()
+            self._cache_miss_task = None
+        if self._visibility_task:
+            self._visibility_task.cancel()
+            self._visibility_task = None
+        if self._cache_task:
+            self._cache_task.cancel()
+            self._cache_task = None
+        if self.region_key and self._cache_dirty:
+            try:
+                snapshot = self._cache_snapshot()
+                await asyncio.get_event_loop().run_in_executor(
+                    None, _object_cache_store, self.region_key, snapshot)
+                _log(f"object cache saved {len(snapshot)} entries for {self.region_key}")
+            except Exception as e:
+                _log(f"object cache save on logout failed: {e}")
         if self.agent_id and self.sock:
             body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
             try:
@@ -779,6 +990,8 @@ class Session:
                 self._handle_chat(data, pos)
             elif name == "ObjectUpdateCompressed":
                 self._handle_object_update_compressed(data, pos)
+            elif name == "ObjectUpdateCached":
+                self._handle_object_update_cached(data, pos)
             elif name == "ImprovedTerseObjectUpdate":
                 self._handle_terse_update(data, pos)
             elif name == "ObjectUpdate":
@@ -882,6 +1095,10 @@ class Session:
         water_height = struct.unpack_from("<f", data, pos)[0]
         sname = sim_name.rstrip(b"\x00").decode("utf-8", "replace")
         _log(f"region handshake sim='{sname}' water={water_height:.1f}")
+        # The region name is the first point at which the object cache can be
+        # keyed, so load it here rather than at login.
+        self.region_key = f"{self.sim_host[0]}_{sname}"
+        asyncio.ensure_future(self._load_object_cache())
         asyncio.ensure_future(self.to_browser({
             "type": "region",
             "simName": sname,
@@ -1227,25 +1444,306 @@ class Session:
                 continue
             if obj:
                 self.objects[obj["localId"]] = obj
-                asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
+                self._publish_object(obj)
+
+    # Batch size and pacing for the cache-miss pump. ObjectData is a Variable
+    # block (U8 count), so 255 entries is the protocol ceiling, but at 5 bytes
+    # each that overruns the ~1200-byte datagram the sim expects; 100 keeps a
+    # request near 550 bytes including the 32-byte AgentData block.
+    # Request fast, release slow. These ids cost 5 bytes each upstream and only
+    # populate self.objects, so pulling the whole region in quickly is cheap --
+    # and it is what lets _visibility_loop actually do its job: it can only
+    # release nearest-first if it has a backlog to sort. Throttling here instead
+    # starved that sort and objects reached the browser in raw sim order.
+    CACHE_MISS_BATCH = 100
+    CACHE_MISS_INTERVAL = 0.05
+    CACHE_MISS_RETRY = 15.0
+
+    def _handle_object_update_cached(self, data, pos):
+        """Turn the sim's "you already have these" announcements into requests.
+
+        A real viewer keeps an on-disk object cache per region and answers
+        ObjectUpdateCached by looking each local id up by CRC, only asking the
+        sim for the ones it is missing or has a stale CRC for. Everything
+        static in a region -- buildings, signs, columns, pathways, trees,
+        grass, rocks -- is announced this way and *never* sent as a full
+        ObjectUpdate unless asked for, which is why ignoring this message left
+        exactly that class of object invisible while avatars and recently
+        edited prims (which the sim considers non-cachable, see
+        SceneObjectGroup.IsViewerCachable) still rendered.
+
+        With no cache of our own every announcement is a CacheMissType 0
+        ("viewer doesn't have it") miss, so the ids are queued and drained by
+        _cache_miss_loop rather than answered inline: a busy region announces
+        hundreds of objects per second and one datagram per object would just
+        get dropped by the sim's inbound throttle.
+        """
+        pos += 8 + 2  # RegionHandle(U64) + TimeDilation(U16)
+        num_objects = data[pos]; pos += 1
+        queued = 0
+        from_disk = 0
+        for _ in range(num_objects):
+            local_id, crc, _flags = struct.unpack_from("<III", data, pos); pos += 12
+            # Already have the object at this CRC -> nothing to ask for. A
+            # changed CRC means the sim edited it since, so re-request.
+            if local_id in self.objects and self.object_crcs.get(local_id) == crc:
+                continue
+            # This is the point a real viewer's disk cache pays off: the sim has
+            # told us the id and CRC, and if last session stored that exact CRC
+            # the object is unchanged and needs no round-trip at all.
+            cached = self.disk_objects.get(local_id)
+            if cached and cached.get("crc") == crc:
+                self.objects[local_id] = cached["obj"]
+                self.object_crcs[local_id] = crc
+                from_disk += 1
+                continue
+            last = self._cache_miss_sent.get(local_id)
+            if last is not None and (time.monotonic() - last) < self.CACHE_MISS_RETRY:
+                continue
+            self.object_crcs[local_id] = crc
+            self._cache_miss_sent[local_id] = time.monotonic()
+            self._cache_miss_queue.append(local_id)
+            queued += 1
+        if from_disk:
+            self._cache_dirty = True
+        if queued or from_disk:
+            _log(f"ObjectUpdateCached {num_objects} objs, {queued} misses queued, "
+                 f"{from_disk} served from disk cache")
+        if queued:
+            if self._cache_miss_task is None or self._cache_miss_task.done():
+                self._cache_miss_task = asyncio.ensure_future(self._cache_miss_loop())
+
+    # Draw distance, in metres, and the hysteresis band before an object that
+    # drifted out of range is dropped from the browser again -- without the gap
+    # an object sitting exactly at the boundary would churn (and re-fetch its
+    # textures) on every step the avatar takes.
+    # Tunable without editing code: CRAFTSTORM_DRAW_DISTANCE=120 python3 bridge.py
+    # Nexus is a 1024m varregion (64x64 terrain patches) whose build sits well
+    # away from the 5,5 spawn corner -- measured median object distance is 380m,
+    # so a tight radius here shows an almost empty world. 50m is the default
+    # because it is what keeps the browser responsive; raise it for a fuller
+    # scene at the cost of frame rate.
+    DRAW_DISTANCE = float(os.environ.get("CRAFTSTORM_DRAW_DISTANCE", "50"))
+    DROP_DISTANCE = DRAW_DISTANCE * 1.5
+    VISIBILITY_INTERVAL = 0.25
+    VISIBILITY_BUDGET = 60  # objects released to the browser per tick
+
+    def _ref_pos(self):
+        """Reference point for distance tests: the avatar if we know it, else
+        the browser's reported camera (which starts at a region-centre guess)."""
+        me = self.objects.get(self.self_local_id)
+        if me and me.get("pos"):
+            return me["pos"]
+        return self.cam_pos or [128.0, 128.0, 25.0]
+
+    @staticmethod
+    def _dist(a, b):
+        return math.dist(a[:3], b[:3])
+
+    @staticmethod
+    def _rotate(v, q):
+        """Rotate vector v by quaternion q=(x,y,z,w)."""
+        qx, qy, qz, qw = q
+        tx = 2.0 * (qy * v[2] - qz * v[1])
+        ty = 2.0 * (qz * v[0] - qx * v[2])
+        tz = 2.0 * (qx * v[1] - qy * v[0])
+        return [v[0] + qw * tx + (qy * tz - qz * ty),
+                v[1] + qw * ty + (qz * tx - qx * tz),
+                v[2] + qw * tz + (qx * ty - qy * tx)]
+
+    def _abs_pos(self, obj, _depth=0):
+        """Absolute region position of an object.
+
+        Only root prims carry region coordinates; a child prim's Pos is an
+        offset in its parent's frame. Distance-testing the raw field treats
+        every child prim as if it sat at the region origin -- which on this
+        grid is 85% of all objects, and made the draw-distance gate a no-op
+        that passed everything. Returns None while the parent is still unknown,
+        so the object stays held rather than being placed at a wrong distance.
+        """
+        pos = obj.get("pos")
+        if not pos:
+            return None
+        parent_id = obj.get("parentId") or 0
+        if not parent_id or _depth > 4:
+            return pos
+        parent = self.objects.get(parent_id)
+        if not parent:
+            return None
+        ppos = self._abs_pos(parent, _depth + 1)
+        if ppos is None:
+            return None
+        prot = parent.get("rot") or [0.0, 0.0, 0.0, 1.0]
+        off = self._rotate(pos[:3], prot)
+        return [ppos[0] + off[0], ppos[1] + off[1], ppos[2] + off[2]]
+
+    def _publish_object(self, obj):
+        """Send an object to the browser now, or leave it for _visibility_loop.
+
+        Avatars are never withheld: there are only a handful of them, and an
+        invisible-but-audible NPC is worse than a slightly heavier scene.
+        """
+        local_id = obj["localId"]
+        if obj.get("isSelf"):
+            # Only place this is learned; without it _ref_pos's avatar branch
+            # is dead and the gate depends entirely on the browser's camera.
+            self.self_local_id = local_id
+        if obj.get("isAvatar") or obj.get("isSelf"):
+            self._sent_to_browser.add(local_id)
+            asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
+            return
+        if local_id in self._sent_to_browser:
+            # Already on screen: movement and property updates go straight out.
+            asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
+            return
+        # First sighting: hold it. Releasing here would republish in sim arrival
+        # order, which measurement showed is unrelated to distance -- the whole
+        # point of _visibility_loop is that the *first* things the browser
+        # builds are the ones the avatar is standing next to.
+
+    async def _load_object_cache(self):
+        loop = asyncio.get_event_loop()
+        self.disk_objects = await loop.run_in_executor(
+            None, _object_cache_load, self.region_key)
+        if self.disk_objects:
+            _log(f"object cache loaded {len(self.disk_objects)} entries for {self.region_key}")
+        if self._cache_task is None:
+            self._cache_task = asyncio.ensure_future(self._object_cache_loop())
+
+    async def _object_cache_loop(self):
+        """Flush the object cache periodically so a crash costs at most a minute."""
+        loop = asyncio.get_event_loop()
+        while self.alive:
+            await asyncio.sleep(OBJECT_CACHE_SAVE_INTERVAL)
+            if self._cache_dirty:
+                self._cache_dirty = False
+                await loop.run_in_executor(None, _object_cache_store,
+                                           self.region_key, self._cache_snapshot())
+
+    def _cache_snapshot(self):
+        """Objects worth persisting: those whose CRC the sim actually told us.
+
+        Without a CRC an entry can never be validated against a future
+        ObjectUpdateCached, so storing it would only grow the file.
+        """
+        out = {}
+        for local_id, obj in self.objects.items():
+            crc = self.object_crcs.get(local_id)
+            if crc is None or obj.get("isAvatar"):
+                continue
+            out[str(local_id)] = {"crc": crc, "obj": obj}
+        return out
+
+    def _release_with_parents(self, local_id, _depth=0):
+        """Send an object, its root first.
+
+        app.js attaches a child prim to its parent's mesh so the linkset's
+        transforms compose; a child whose parent never arrives is parked in
+        pendingChildren and never renders. A radius cut across a large linkset
+        does exactly that -- a child can sit inside the draw distance while its
+        root is outside -- so ancestors ride along regardless of their own
+        distance, and are sent before the child that pulled them in.
+        """
+        obj = self.objects.get(local_id)
+        if not obj or local_id in self._sent_to_browser or _depth > 4:
+            return
+        parent_id = obj.get("parentId") or 0
+        if parent_id:
+            self._release_with_parents(parent_id, _depth + 1)
+        self._sent_to_browser.add(local_id)
+        asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
+
+    async def _visibility_loop(self):
+        """Release withheld objects nearest-first as the avatar moves.
+
+        Everything the sim sends is kept in self.objects; this decides what the
+        browser is actually asked to render. Objects that fall outside
+        DROP_DISTANCE are killed so walking around a region keeps the scene
+        bounded instead of accumulating every prim ever seen.
+        """
+        while self.alive:
+            await asyncio.sleep(self.VISIBILITY_INTERVAL)
+            try:
+                ref = self._ref_pos()
+                # Roots that still have visible children must stay: killing one
+                # would strand its subtree in the browser's scene graph.
+                held_parents = set()
+                for lid in self._sent_to_browser:
+                    o = self.objects.get(lid)
+                    if o and o.get("parentId"):
+                        held_parents.add(o["parentId"])
+                pending = []
+                for local_id, obj in self.objects.items():
+                    if obj.get("isAvatar"):
+                        continue
+                    pos = self._abs_pos(obj)
+                    if not pos:
+                        continue  # parent not known yet; retry next tick
+                    d = self._dist(pos, ref)
+                    if local_id in self._sent_to_browser:
+                        if d > self.DROP_DISTANCE and local_id not in held_parents:
+                            self._sent_to_browser.discard(local_id)
+                            asyncio.ensure_future(
+                                self.to_browser({"type": "kill", "localId": local_id}))
+                    elif d <= self.DRAW_DISTANCE:
+                        pending.append((d, local_id))
+                if not pending:
+                    continue
+                pending.sort()  # nearest first
+                for _d, local_id in pending[:self.VISIBILITY_BUDGET]:
+                    self._release_with_parents(local_id)
+            except Exception as e:
+                _log(f"visibility loop error: {e}")
+
+    async def _cache_miss_loop(self):
+        """Drain queued cache misses as paced RequestMultipleObjects packets."""
+        while self.alive and self._cache_miss_queue:
+            batch = self._cache_miss_queue[:self.CACHE_MISS_BATCH]
+            del self._cache_miss_queue[:self.CACHE_MISS_BATCH]
+            body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+            body += struct.pack("<B", len(batch))
+            for local_id in batch:
+                body += struct.pack("<BI", 0, local_id)  # CacheMissType 0 = full
+            try:
+                await self.send("RequestMultipleObjects", body, reliable=True)
+            except Exception as e:
+                _log(f"RequestMultipleObjects send failed: {e}")
+                return
+            await asyncio.sleep(self.CACHE_MISS_INTERVAL)
 
     def _parse_compressed_blob(self, b):
         """Parse one 100+-byte record from an ObjectUpdateCompressed message.
-        Unpacks flags, scale, pos, rot, then delegates trailing variable blocks
-        to _extract_compressed_extras for TE/particle/parent data."""
-        if len(b) < 56:
+        Unpacks the fixed header, then delegates the trailing variable blocks
+        to _extract_compressed_extras for TE/particle/parent data.
+
+        Field order is the OUT_FULL_COMPRESSED branch of
+        LLViewerObject::processUpdateMessage (indra/newview/llviewerobject.cpp):
+        the block's own UpdateFlags field is read by the caller, so the Data
+        blob itself starts at FullID and runs
+            FullID(16) LocalID(4) PCode(1) State(1) CRC(4) Material(1)
+            ClickAction(1) Scale(12) Pos(12) Rot(12)
+        with Rot packed as a 3-float vector (the w is recovered from the norm).
+        Note the ordering: Scale comes *before* Pos, and there is no velocity
+        in this format at all.
+        """
+        if len(b) < 64:
             return None
         p = 0
-        update_flags = struct.unpack_from("<I", b, p)[0]; p += 4
         full_id = bytes_to_uuid(b[p:p + 16]); p += 16
         local_id = struct.unpack_from("<I", b, p)[0]; p += 4
         pcode = b[p]; p += 1
-        pos_mode = b[p]; p += 1
+        state = b[p]; p += 1
+        crc = struct.unpack_from("<I", b, p)[0]; p += 4
+        material = b[p]; p += 1
+        click_action = b[p]; p += 1
+        scale_raw = struct.unpack_from("<fff", b, p); p += 12
         pos_raw = struct.unpack_from("<fff", b, p); p += 12
-        vel_raw = struct.unpack_from("<fff", b, p); p += 12
         rot_raw = struct.unpack_from("<fff", b, p); p += 12
         rot = self._quat_from_vec3(*rot_raw)
-        scale_raw = struct.unpack_from("<fff", b, p); p += 12
+        # Remember the CRC we actually hold, so a later ObjectUpdateCached
+        # announcing the same value is recognised as a hit and not re-requested.
+        self.object_crcs[local_id] = crc
+        self._cache_dirty = True
         # Default shape from pcode
         shape = self._shape_from_pcode(pcode)
         obj = {
@@ -1639,7 +2137,7 @@ class Session:
                 if particle:
                     obj["particle"] = particle
             self.objects[local_id] = obj
-            asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
+            self._publish_object(obj)
 
     def _handle_terse_update(self, data, pos):
         pos += 8 + 2
@@ -1668,7 +2166,7 @@ class Session:
             if "fullId" not in obj:
                 continue
             self.objects[local_id] = obj
-            asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
+            self._publish_object(obj)
 
     @staticmethod
     def _u16_to_f32(ival, lower, upper):
@@ -1680,6 +2178,10 @@ class Session:
             local_id = struct.unpack_from("<I", data, pos)[0]; pos += 4
             _log(f"kill object localId={local_id}")
             self.objects.pop(local_id, None)
+            # Forget the cached-update bookkeeping too, so a later
+            # ObjectUpdateCached for this id counts as a fresh miss.
+            self.object_crcs.pop(local_id, None)
+            self._cache_miss_sent.pop(local_id, None)
             asyncio.ensure_future(self.to_browser({"type": "kill", "localId": local_id}))
 
 
@@ -1783,8 +2285,32 @@ def _fetch_and_decode_texture(get_texture_url, texture_id):
             im = Image.fromarray(arr[:, :, :3], "RGB").convert("RGBA")
         else:
             im = Image.fromarray(arr[:, :, 0], "L").convert("RGBA")
+    return _encode_for_browser(im)
+
+
+# Sim textures are authored at up to 2048x2048 and re-encoding them 1:1 as PNG
+# produced a median 478KB / p90 1.9MB / max 8.8MB per texture -- 807MB across a
+# single session, which is what actually starves the browser (and leaves nearby
+# surfaces untextured while it chews through the backlog). Cap the long edge and
+# pick the cheaper of the two encodings instead.
+MAX_TEXTURE_EDGE = 512
+JPEG_QUALITY = 85
+
+
+def _encode_for_browser(im):
+    """Downscale to MAX_TEXTURE_EDGE and encode as JPEG unless alpha is needed."""
+    w, h = im.size
+    if max(w, h) > MAX_TEXTURE_EDGE:
+        scale = MAX_TEXTURE_EDGE / float(max(w, h))
+        im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+    # A fully opaque alpha channel is pure overhead, and JPEG is several times
+    # smaller than PNG for the photographic content most prim faces carry.
+    alpha = im.getchannel("A") if im.mode == "RGBA" else None
     out = io.BytesIO()
-    im.save(out, format="PNG")
+    if alpha is not None and alpha.getextrema()[0] < 255:
+        im.save(out, format="PNG", optimize=True)
+    else:
+        im.convert("RGB").save(out, format="JPEG", quality=JPEG_QUALITY, optimize=True)
     return out.getvalue()
 
 
@@ -1985,6 +2511,14 @@ def _fetch_and_decode_mesh(session, mesh_id):
 async def serve_mesh(mesh_id, writer):
     json_bytes = MESH_JSON_CACHE.get(mesh_id)
     if json_bytes is None:
+        # Decoded LLSD mesh geometry is expensive to rebuild and was previously
+        # memory-only, so every restart re-fetched and re-decoded every asset.
+        json_bytes = await asyncio.get_event_loop().run_in_executor(
+            MESH_EXECUTOR, _mesh_cache_load, mesh_id)
+        if json_bytes:
+            MESH_JSON_CACHE[mesh_id] = json_bytes
+            _log(f"mesh disk hit {mesh_id[:8]} {len(json_bytes)} bytes")
+    if json_bytes is None:
         session = LAST_LOGGED_IN_SESSION
         if not session or (not getattr(session, "get_mesh_url", None) and not getattr(session, "get_texture_url", None)):
             _log(f"mesh miss {mesh_id[:8]} no GetMesh/GetTexture CAP yet -> 503")
@@ -2006,6 +2540,7 @@ async def serve_mesh(mesh_id, writer):
                     )
                     MESH_JSON_CACHE[mesh_id] = data
                     _log(f"mesh ok {mesh_id[:8]} {len(data)} bytes")
+                    loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_store, mesh_id, data)
                     if not future.done():
                         future.set_result(data)
                 except Exception as ex:
@@ -2040,6 +2575,14 @@ async def serve_mesh(mesh_id, writer):
 async def serve_texture(texture_id, writer):
     png = TEXTURE_PNG_CACHE.get(texture_id)
     if png is None:
+        # Disk before network: this survives a bridge restart and skips the
+        # JPEG2000 decode, which is the expensive half.
+        png = await asyncio.get_event_loop().run_in_executor(
+            TEXTURE_EXECUTOR, _texture_cache_load, texture_id)
+        if png:
+            TEXTURE_PNG_CACHE[texture_id] = png
+            _log(f"texture disk hit {texture_id[:8]} {len(png)} bytes")
+    if png is None:
         session = LAST_LOGGED_IN_SESSION
         if not session or not session.get_texture_url:
             _log(f"texture miss {texture_id[:8]} no CAPS yet -> 503")
@@ -2061,6 +2604,7 @@ async def serve_texture(texture_id, writer):
                     )
                     TEXTURE_PNG_CACHE[texture_id] = data
                     _log(f"texture ok {texture_id[:8]} {len(data)} bytes")
+                    loop.run_in_executor(TEXTURE_EXECUTOR, _texture_cache_store, texture_id, data)
                     if not future.done():
                         future.set_result(data)
                 except Exception as ex:
@@ -2084,8 +2628,12 @@ async def serve_texture(texture_id, writer):
             return
     else:
         _log(f"texture cache hit {texture_id[:8]}")
+    # _encode_for_browser picks PNG or JPEG per texture, so sniff rather than
+    # hardcode: a JPEG served as image/png decodes in browsers but not in every
+    # canvas/WebGL path, and three.js texture loading is one of the strict ones.
+    ctype = "image/png" if png[:4] == b"\x89PNG" else "image/jpeg"
     header = (
-        f"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
+        f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n"
         f"Cache-Control: max-age=86400\r\nContent-Length: {len(png)}\r\nConnection: close\r\n\r\n"
     ).encode()
     writer.write(header + png)
@@ -2247,6 +2795,17 @@ async def dispatch(session: Session, cmd: dict):
         cp = cmd.get("cameraPos")
         if cp and len(cp) == 3:
             session.cam_pos = [float(cp[0]), float(cp[1]), float(cp[2])]
+    elif t == "set_draw_distance":
+        try:
+            meters = max(10.0, min(256.0, float(cmd.get("meters", 50))))
+        except (TypeError, ValueError):
+            return
+        # Instance attributes shadow the class defaults, so this is per-session
+        # and takes effect on the visibility loop's next tick: widening releases
+        # more objects nearest-first, narrowing kills what fell out of range.
+        session.DRAW_DISTANCE = meters
+        session.DROP_DISTANCE = meters * 1.5
+        _log(f"dispatch set_draw_distance {meters:.0f}m")
     elif t == "touch":
         _log(f"dispatch touch {cmd.get('localId')}")
         await session.send_touch(int(cmd["localId"]))
@@ -2263,6 +2822,10 @@ async def dispatch(session: Session, cmd: dict):
 
 
 async def main():
+    removed, freed = await asyncio.get_event_loop().run_in_executor(None, _cache_sweep)
+    if removed:
+        _log(f"cache sweep: evicted {removed} entries unused for "
+             f"{CACHE_MAX_AGE_DAYS:g} days ({freed / 1048576:.1f} MB freed)")
     servers = []
     for p in (PORT,):
         try:

@@ -1232,6 +1232,7 @@ function updateHudStats() {
   if (!el) return;
   const simX = playerPos.x.toFixed(1);
   const simY = (-playerPos.z).toFixed(1);
+  const simZ = playerPos.y.toFixed(1);
   const pendingMeshes = pendingMeshFetches.size + pendingSculptFetches.size;
   const fetching = pendingMeshes > 0 ? ` &nbsp;|&nbsp; <b>Downloading:</b> ${pendingMeshes}` : '';
   el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span> &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount}${fetching} &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;

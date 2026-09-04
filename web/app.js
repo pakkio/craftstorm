@@ -3624,7 +3624,7 @@ let camDistance = 3.34;
 document.addEventListener('wheel', (e) => {
   if (cameraMode !== 'rear') return;
   camDistance += e.deltaY * 0.005;
-  camDistance = Math.max(1.0, Math.min(30, camDistance));
+  camDistance = Math.max(2.0, Math.min(30, camDistance));
 });
 // Front View preset (indra/newview/app_settings/camera/Front.xml
 // CameraOffsetRearView (2.2, 0, 0) * CameraOffsetScale 1 -- avatar-local +X is
@@ -3762,7 +3762,7 @@ function animate() {
     // both mouse buttons held together always means forward (matches SL's
     // own both-buttons-down convention), so it overrides a lone right-button
     // backward rather than the two canceling out.
-    const mouseForward = mouseState.left || (mouseState.left && mouseState.right);
+    const mouseForward = mouseState.left && mouseState.right;
     const mouseBackward = mouseState.right && !mouseState.left;
     if (keyState.w || mouseForward) move.add(forward);
     if (keyState.s || mouseBackward) move.sub(forward);

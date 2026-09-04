@@ -199,16 +199,21 @@
     <input id="passwd" type="password" value="guest">
     <button type="submit">Log In</button>
     <div id="login-status"></div>
-    <div style="margin-top: 14px; text-align: center; font-size: 11px; color: #6a8a9a; font-family: monospace;">
-      Build: v99.9 &middot; 2026-09-04 21:45 &middot; Enhancements
+    <div id="login-build" style="margin-top: 14px; text-align: center; font-size: 11px; color: #6a8a9a; font-family: monospace;">
+      Build: loading&hellip;
     </div>
   </form>
 </div>
 
+<!-- Both build labels are filled in by app.js from its own APP_BUILD
+     constant. They used to be typed out here by hand, which meant the badge
+     on screen kept claiming v99.9 for several releases after the code had
+     moved on -- the one thing a build badge exists to rule out. Left empty
+     on purpose: a blank badge means app.js did not run, which is worth
+     seeing. -->
 <div id="version-badge" style="position: absolute; top: 10px; right: 10px; font-size: 11px; color: #9bb; background: rgba(10,15,20,0.7); border: 1px solid rgba(100,160,200,0.25); padding: 4px 8px; border-radius: 4px; pointer-events: none; z-index: 100; font-family: monospace;">
-  v99.9 &middot; 2026-09-04 21:45 &middot; Enhancements
 </div>
 
-<script type="module" src="app.js?v=99.9"></script>
+<script type="module" src="app.js?v=100.4"></script>
 </body>
 </html>

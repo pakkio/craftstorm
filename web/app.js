@@ -3,7 +3,26 @@ import * as THREE from './vendor/three.module.js';
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
 // cached/in-memory copy from before a fix.
-console.log('[craftstorm] app.js build: v99.9 (2026-09-04 21:45) - enhancements');
+// One place, so the console banner and the diagnostic sent to the bridge can
+// never disagree about which build is running (they did: the diag string was
+// left at v99.9 for several releases, which makes a stale-cache check useless).
+const APP_BUILD = 'v100.4 (2026-09-04 23:30) - fitted mesh: collision volumes + bind frames';
+// Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
+// max-age, so the browser holds its own copy of every decoded asset and will
+// happily keep serving one from before the decoder learned to read skin
+// weights -- a reload does not help, and the symptom is a rigged outfit that
+// silently stays static and prim-sized. Putting the version in the URL makes
+// a decoder change a different cache key, so the browser refetches exactly
+// when the format has actually moved. Bump this together with
+// MESH_CACHE_VERSION in bridge.py.
+const MESH_FORMAT = 'v3';
+console.log(`[craftstorm] app.js build: ${APP_BUILD}`);
+// Stamp the on-screen badge and the login-form line from the same constant,
+// so what the page claims to be running is what is actually running.
+for (const [id, prefix] of [['version-badge', ''], ['login-build', 'Build: ']]) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = prefix + APP_BUILD;
+}
 window.addEventListener('error', (e) => {
   console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
 });
@@ -584,13 +603,30 @@ function loadSkeletonData() {
   return skeletonDataPromise;
 }
 
+// skeleton.json carries two kinds of joint. The <bone> tree is rotation-free
+// at rest and needs only a position (the extractor asserts that). The 26
+// collision volumes -- PELVIS, CHEST, L_UPPER_ARM, LEFT_PEC and the rest --
+// additionally carry their own rest rotation and per-volume scale, and both
+// matter: they are the joints "fitted mesh" rigs to, so a garment that
+// follows the wearer's shape hangs almost entirely off them. Positions in
+// the file are already in three's frame; rotation and scale are still in
+// SL's, and are converted here the same way every other SL transform in this
+// file is.
 function buildBoneHierarchy(skeletonData) {
   const byName = new Map();
   for (const name of skeletonData.order) {
     const bone = new THREE.Bone();
     bone.name = name;
-    const [x, y, z] = skeletonData.joints[name].pos;
+    const j = skeletonData.joints[name];
+    const [x, y, z] = j.pos;
     bone.position.set(x, y, z);
+    if (j.rotDeg) {
+      const q = slEulerToQuat(j.rotDeg[0], j.rotDeg[1], j.rotDeg[2]);
+      bone.quaternion.set(q[0], q[2], -q[1], q[3]);
+    }
+    // Scale swaps axes with the frame but never changes sign: it is a size,
+    // not a direction.
+    if (j.scale) bone.scale.set(j.scale[0], j.scale[2], j.scale[1]);
     byName.set(name, bone);
   }
   let root = null;
@@ -725,12 +761,81 @@ function getAttachPivot(avatarLocalId, avatarMesh, attachPoint) {
 // was ever wrong.
 function rehomeAttachments(avatarLocalId, avatarMesh) {
   for (const [lid, st] of objectState) {
-    if (st.isAvatar || st.parentId !== avatarLocalId || !st.attachPoint) continue;
-    const pivot = getAttachPivot(avatarLocalId, avatarMesh, st.attachPoint);
-    if (!pivot) continue;
+    if (st.isAvatar || st.parentId !== avatarLocalId) continue;
     const child = objectMeshes.get(lid);
-    if (child && child.parent !== pivot) pivot.add(child);
+    if (child) attachToAvatar(lid, child, avatarLocalId, avatarMesh, st.attachPoint);
   }
+  // Rigged meshes (outfits, mesh bodies, hair) can only be skinned once the
+  // bones exist, so anything worn on this avatar -- including child prims of
+  // a worn linkset, whose parent is the attachment's root prim rather than
+  // the avatar itself -- was built as a static prim so far. Upgrade them.
+  for (const [lid, st] of objectState) {
+    if (st.isAvatar) continue;
+    const m = objectMeshes.get(lid);
+    if (m && m.userData._meshId && riggedHostFor(lid) === avatarMesh) refreshRiggedMesh(m);
+  }
+}
+
+// HUD attachments (avatar_lad.xml points 31-38: Center 2, Top Right, ...,
+// Bottom Left) are drawn on the wearer's own screen, never on the body. A
+// sim normally withholds other people's HUDs, but anything that does arrive
+// -- an NPC's, or the player's own once its attachments resolve -- must not
+// be rendered as a prim glued to the avatar: that is exactly the "giant
+// panel stuck to the NPC" look.
+const HUD_ATTACH_MIN = 31, HUD_ATTACH_MAX = 38;
+// Points that sit on the head: once real hair/hat/mask geometry is worn
+// there, the stand-in hair blob makeAvatarMesh puts on mSkull only pokes
+// through it.
+const HEAD_JOINTS = new Set(['mHead', 'mSkull']);
+
+// The player's own avatar never gets an objectMeshes entry (upsertObject
+// bails out early for isSelf), yet its attachments still arrive with
+// parentId set to that avatar's localId -- so they used to sit at their raw
+// joint offset next to the region origin. Both lookups below make the self
+// avatar answer as a parent like any other.
+function isAvatarLocalId(id) {
+  if (!id) return false;
+  if (selfLocalId && id === selfLocalId) return true;
+  return !!objectState.get(id)?.isAvatar;
+}
+function avatarMeshForLocalId(id) {
+  if (!id) return null;
+  if (selfLocalId && id === selfLocalId) return selfAvatarMesh;
+  return objectMeshes.get(id) || null;
+}
+
+// Parent a worn object onto its avatar: the joint pivot for a known point
+// when the bones exist, the avatar root otherwise (rehomeAttachments fixes
+// that up later). Returns the container actually used.
+function attachToAvatar(childId, childMesh, avatarLocalId, avatarMesh, attachPoint) {
+  const pivot = attachPoint ? getAttachPivot(avatarLocalId, avatarMesh, attachPoint) : null;
+  const target = pivot || avatarMesh;
+  if (childMesh.parent !== target) target.add(childMesh);
+  const info = ATTACHMENT_POINTS[attachPoint];
+  if (info && HEAD_JOINTS.has(info.joint) && avatarMesh.userData.hairMesh) avatarMesh.userData.hairMesh.visible = false;
+  childMesh.userData._hud = attachPoint >= HUD_ATTACH_MIN && attachPoint <= HUD_ATTACH_MAX;
+  if (childMesh.userData._hud) childMesh.visible = false;
+  return target;
+}
+
+// The avatar a rigged mesh should be skinned to, or null when it isn't worn
+// (rezzed in-world a rigged mesh renders as a plain static mesh, exactly as
+// in SL) or the wearer's bones aren't built yet. Walks up the linkset: a
+// child prim of a worn linkset is parented to the attachment's root prim,
+// which in turn is parented to the avatar.
+function riggedHostFor(localId) {
+  let id = localId;
+  for (let depth = 0; depth < 8; depth++) {
+    const st = objectState.get(id);
+    const parentId = st ? st.parentId : 0;
+    if (!parentId) return null;
+    if (isAvatarLocalId(parentId)) {
+      const av = avatarMeshForLocalId(parentId);
+      return av && av.userData.ready && av.userData.bones ? av : null;
+    }
+    id = parentId;
+  }
+  return null;
 }
 
 // Client-Side Avatar Texture Baker: bakes high quality clothing + skin onto HTML5 canvas
@@ -982,12 +1087,18 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
   const upperTex = getDefaultAvatarTexture('upper', sex);
   const lowerTex = getDefaultAvatarTexture('lower', sex);
 
+  // alphaTest: a server bake carries the wearer's alpha layers -- the parts
+  // of the system body hidden under a mesh body or mesh clothing are baked
+  // fully transparent. Ignoring that alpha drew the system skin straight
+  // through the outfit, so a mesh-body avatar showed a bare classic body
+  // overlapping its real one.
   const headMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: headTex,
     roughness: 0.6,
     metalness: 0.0,
     side: THREE.DoubleSide,
+    alphaTest: 0.5,
   });
   const upperMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -995,6 +1106,7 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
     roughness: 0.65,
     metalness: 0.0,
     side: THREE.DoubleSide,
+    alphaTest: 0.5,
   });
   const lowerMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -1002,6 +1114,7 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
     roughness: 0.75,
     metalness: 0.0,
     side: THREE.DoubleSide,
+    alphaTest: 0.5,
   });
   const hairMat = new THREE.MeshStandardMaterial({ color: sex==='F' ? 0x5a3a1a : sex==='M' ? 0x3a2a1a : 0x4a3520, roughness: 0.8 });
   const eyeWhiteMat = new THREE.MeshStandardMaterial({ color: 0xfafafa, roughness: 0.3 });
@@ -1063,6 +1176,7 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
     hair.position.set(0.005, sex === 'F' ? 0.024 : 0.028, 0);
     hair.castShadow = true;
     byName.get('mSkull').add(hair);
+    ud.hairMesh = hair;
 
     const eyeWhiteGeo = new THREE.SphereGeometry(0.014, 10, 8);
     const irisGeo = new THREE.SphereGeometry(0.007, 8, 6);
@@ -1216,12 +1330,15 @@ function prepareParentForChildren(parentLocalId, parentMesh) {
 function reconcileChildren(parentLocalId) {
   const kids = pendingChildren.get(parentLocalId);
   if (!kids) return;
-  const parentMesh = objectMeshes.get(parentLocalId);
+  const parentMesh = avatarMeshForLocalId(parentLocalId);
   if (!parentMesh) return;
   prepareParentForChildren(parentLocalId, parentMesh);
+  const parentIsAvatar = isAvatarLocalId(parentLocalId);
   for (const childId of kids) {
     const childMesh = objectMeshes.get(childId);
-    if (childMesh && childMesh.parent !== parentMesh) parentMesh.add(childMesh);
+    if (!childMesh) continue;
+    if (parentIsAvatar) attachToAvatar(childId, childMesh, parentLocalId, parentMesh, objectState.get(childId)?.attachPoint || 0);
+    else if (childMesh.parent !== parentMesh) parentMesh.add(childMesh);
   }
   pendingChildren.delete(parentLocalId);
 }
@@ -1234,7 +1351,12 @@ function getSelectedSex() {
 }
 let selectedSex = localStorage.getItem('craftstorm_sex') || 'U';
 const sexEl = document.getElementById('sex');
-let selfAvatarMesh = makeAvatarMesh(0x4a90d9, selectedSex);
+// The sim's localId for the player's own avatar, learned from its first
+// ObjectUpdate (see upsertObject); 0 until then. Attachments name their
+// wearer by this id.
+let selfLocalId = 0;
+function onSelfBodyReady() { if (selfLocalId) rehomeAttachments(selfLocalId, selfAvatarMesh); }
+let selfAvatarMesh = makeAvatarMesh(0x4a90d9, selectedSex, onSelfBodyReady);
 scene.add(selfAvatarMesh);
 window.selfAvatarMesh = selfAvatarMesh; // expose for console
 window.scene = scene;
@@ -1247,6 +1369,18 @@ window.camera = camera;
 function rebuildSelfAvatar(sex, preserveServerBake = false) {
   const pos = selfAvatarMesh.position.clone();
   const rot = selfAvatarMesh.rotation.clone();
+  // Worn objects live inside the old mesh tree; lift them out before the
+  // disposal sweep below frees their geometry, and forget the old bones'
+  // pivots so they get rebuilt on the new skeleton.
+  const worn = [];
+  if (selfLocalId) {
+    for (const [lid, st] of objectState) {
+      if (st.isAvatar || st.parentId !== selfLocalId) continue;
+      const m = objectMeshes.get(lid);
+      if (m) { worn.push([lid, m, st.attachPoint || 0]); scene.add(m); }
+    }
+    for (const key of attachPivots.keys()) if (key.startsWith(`${selfLocalId}:`)) attachPivots.delete(key);
+  }
   scene.remove(selfAvatarMesh);
   // body-part geometries are shared across all avatar instances (see
   // loadAvatarPartGeometry) -- only dispose per-instance geometry/materials
@@ -1256,11 +1390,15 @@ function rebuildSelfAvatar(sex, preserveServerBake = false) {
       disposePrimMaterial(n.material);
     }
   });
-  selfAvatarMesh = makeAvatarMesh(0x4a90d9, sex);
+  selfAvatarMesh = makeAvatarMesh(0x4a90d9, sex, onSelfBodyReady);
   selfAvatarMesh.position.copy(pos);
   selfAvatarMesh.rotation.y = rot.y;
   scene.add(selfAvatarMesh);
   window.selfAvatarMesh = selfAvatarMesh;
+  for (const [lid, m, ap] of worn) {
+    attachToAvatar(lid, m, selfLocalId, selfAvatarMesh, ap);
+    refreshRiggedMesh(m);   // its skeleton pointed at the bones just thrown away
+  }
   // re-apply baked textures if we had them (self avatar) ONLY if explicitly requested
   if (preserveServerBake) {
     const cached = avatarTexByFullId.get('self');
@@ -1841,10 +1979,64 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
 const meshAssetCache = new Map();
 const pendingMeshFetches = new Map();
 
-function buildMeshAssetGeometry(meshData, scale) {
-  const sx = scale ? Math.max(scale[0], 0.001) : 1;
-  const sy = scale ? Math.max(scale[2], 0.001) : 1;
-  const sz = scale ? Math.max(scale[1], 0.001) : 1;
+// SL is Z-up, three.js Y-up: simToThree's (x, y, z) -> (x, z, -y) as a
+// matrix, so an affine transform expressed in SL's frame can be carried over
+// as C * M * C^-1 (C is a pure axis permutation, so its inverse is its
+// transpose).
+const SL_TO_THREE_M = new THREE.Matrix4().set(
+  1, 0, 0, 0,
+  0, 0, 1, 0,
+  0, -1, 0, 0,
+  0, 0, 0, 1);
+const THREE_TO_SL_M = SL_TO_THREE_M.clone().transpose();
+// LLMatrix4 serialises row-major, [i*4+j] = mMatrix[i][j], with the
+// translation in row 3 (elements 12..14) -- the row-vector convention
+// (v' = v * M). Read column-major that same layout is exactly the
+// column-vector matrix three.js wants (M^T, translation in column 3), so a
+// plain fromArray is the whole conversion between matrix conventions. Only
+// the axis frame is left, and where that conversion belongs differs between
+// the asset's two matrices, because they meet our skeleton at different
+// points:
+//
+//   bind shape  maps the asset's own model space into SL bind space, and
+//               its input is the decoder's already-swapped vertices, so the
+//               swap is undone on the way in.
+//   inverse bind maps SL bind space into a JOINT's local space, and its
+//               output feeds a THREE.Bone whose local axes are three's, not
+//               SL's (buildBoneHierarchy gives every bone an identity
+//               rotation), so the swap is applied on the way out.
+//
+// Conjugating both -- the obvious-looking C*M*C^-1 for each -- composes to
+// the same total transform, which is why a self-consistent synthetic test
+// cannot tell the two apart. Against a real worn asset it is not the same:
+// it leaves every joint rotated by exactly the frame swap at rest, and the
+// garment lands on the avatar turned a quarter turn. Verified by measuring
+// bone.matrixWorld * inverseBind against identity across all 52 joints of a
+// real fitted-mesh attachment.
+function slBindShapeToThree(arr16) {
+  return new THREE.Matrix4().multiplyMatrices(
+    new THREE.Matrix4().fromArray(arr16), THREE_TO_SL_M);
+}
+function slInverseBindToThree(arr16) {
+  return new THREE.Matrix4().multiplyMatrices(
+    SL_TO_THREE_M, new THREE.Matrix4().fromArray(arr16));
+}
+
+// `rigged`: build the geometry for skinning rather than as a static prim.
+// A mesh asset stores its vertices normalised into a unit cube; for a static
+// mesh the prim's scale sizes it back up (the uploader set that scale to the
+// model's real extents). A rigged one is different: the skin block's
+// bind_shape_matrix already carries the un-normalisation and maps the unit
+// cube straight into the skeleton's bind space in metres, and the prim's
+// scale, position and rotation are never applied at all
+// (LLDrawPoolAvatar::renderRigged / LLSkinningUtil). Applying the prim scale
+// on top -- what happened when every mesh was treated as static -- is what
+// blew worn mesh up to the wrong size and dropped it at the attachment
+// offset instead of around the body.
+function buildMeshAssetGeometry(meshData, scale, rigged = false) {
+  const sx = !rigged && scale ? Math.max(scale[0], 0.001) : 1;
+  const sy = !rigged && scale ? Math.max(scale[2], 0.001) : 1;
+  const sz = !rigged && scale ? Math.max(scale[1], 0.001) : 1;
 
   let totalVerts = 0;
   let totalIndices = 0;
@@ -1857,6 +2049,8 @@ function buildMeshAssetGeometry(meshData, scale) {
   const normArr = new Float32Array(totalVerts * 3);
   const uvArr = new Float32Array(totalVerts * 2);
   const indexArr = totalVerts > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices);
+  const skinIdxArr = rigged ? new Uint16Array(totalVerts * 4) : null;
+  const skinWArr = rigged ? new Float32Array(totalVerts * 4) : null;
 
   let vOffset = 0;
   let iOffset = 0;
@@ -1883,6 +2077,20 @@ function buildMeshAssetGeometry(meshData, scale) {
         uvArr[(vOffset + i) * 2 + 0] = f.uvs[i * 2 + 0];
         uvArr[(vOffset + i) * 2 + 1] = f.uvs[i * 2 + 1];
       }
+      if (rigged) {
+        const o = (vOffset + i) * 4;
+        if (f.skinIndex && f.skinWeight && f.skinIndex.length >= (i + 1) * 4) {
+          for (let k = 0; k < 4; k++) {
+            skinIdxArr[o + k] = f.skinIndex[i * 4 + k];
+            skinWArr[o + k] = f.skinWeight[i * 4 + k];
+          }
+        } else {
+          // A face without weights in an otherwise rigged asset: pin it to
+          // joint 0 rather than leaving zero weights, which would collapse
+          // the vertex to the origin.
+          skinIdxArr[o] = 0; skinWArr[o] = 1;
+        }
+      }
     }
 
     for (let j = 0; j < indexCount; j++) {
@@ -1902,35 +2110,124 @@ function buildMeshAssetGeometry(meshData, scale) {
   }
   geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
   geo.setIndex(new THREE.BufferAttribute(indexArr, 1));
+  if (rigged) {
+    geo.setAttribute('skinIndex', new THREE.BufferAttribute(skinIdxArr, 4));
+    geo.setAttribute('skinWeight', new THREE.BufferAttribute(skinWArr, 4));
+    // Bake bind_shape_matrix in once; positions and normals both.
+    geo.applyMatrix4(slBindShapeToThree(meshData.skin.bindShapeMatrix));
+    geo.userData.rigged = true;
+  }
   return geo;
+}
+
+// A rigged mesh worn by `avatarMesh`: skinned to that avatar's live bones.
+// three.js's skinning is bone.matrixWorld * boneInverse * bindMatrix * v, so
+// with the bind-shape transform already baked into the geometry, bindMatrix
+// = identity and boneInverse = the asset's inverse_bind_matrix per joint,
+// the result is SL's own formula. The default 'attached' bind mode cancels
+// the SkinnedMesh's own world transform out again, so it can hang under the
+// placeholder prim (wherever the attachment offset puts that) and still land
+// exactly on the skeleton. A joint the asset names that this skeleton lacks
+// falls back to the root with an identity inverse: the vertex then stays at
+// its bind-pose spot relative to the avatar, which is the least-wrong
+// answer available.
+function buildRiggedSkinnedMesh(geo, mats, meshData, avatarMesh) {
+  const bones = avatarMesh.userData.bones;
+  const rootBone = avatarMesh.userData.rootBone;
+  const skin = meshData.skin;
+  const boneList = [], inverses = [];
+  skin.jointNames.forEach((name, i) => {
+    const b = bones.get(name);
+    if (b) { boneList.push(b); inverses.push(slInverseBindToThree(skin.inverseBindMatrix[i])); }
+    else { boneList.push(rootBone); inverses.push(new THREE.Matrix4()); }
+  });
+  const sm = new THREE.SkinnedMesh(geo, mats);
+  sm.bind(new THREE.Skeleton(boneList, inverses), new THREE.Matrix4());
+  sm.frustumCulled = false;   // its bounds live wherever the bones are, not at the placeholder
+  sm.castShadow = true;
+  sm.receiveShadow = true;
+  // THREE.SkinnedMesh computes a bounding sphere from the *current* pose and
+  // then caches it forever, so on a walking avatar it goes stale within a
+  // frame and the raycaster starts rejecting the mesh before it ever runs
+  // the exact per-triangle test -- worn mesh would stop being clickable as
+  // soon as its wearer moved. Both bind mode and the placeholder prim's
+  // transform are rigid here (no scaling anywhere on the path), so local
+  // distances are true metres: a sphere at the placeholder's origin wide
+  // enough to hold any avatar-sized rig is always conservative. Missing it
+  // costs nothing -- Mesh's own triangle test is bone-aware (getVertexPosition
+  // applies the skin), so accuracy comes from there, not from this.
+  sm.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 6);
+  sm.boundingBox = null;
+  return sm;
+}
+
+// Zero-vertex stand-in for the object mesh itself while a skinned child does
+// the drawing: keeps every code path that reads mesh.geometry happy and
+// draws (and raycasts) nothing.
+function emptyGeometry() {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+  return g;
+}
+
+function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) {
+  const host = meshData.skin ? riggedHostFor(targetMesh.userData._localId) : null;
+  const mats = meshData.faces.map((f, faceIdx) => {
+    const tid = textureIds[faceIdx] || textureIds[0];
+    return makePrimMaterial(tid, null, priority, 'mesh');
+  });
+  const old = targetMesh.userData._riggedMesh;
+  if (old) {
+    targetMesh.remove(old);
+    disposeGeometry(old.geometry);
+    if (old.skeleton) old.skeleton.dispose();
+    targetMesh.userData._riggedMesh = null;
+  }
+  disposeGeometry(targetMesh.geometry);
+  disposePrimMaterial(targetMesh.material);
+  if (host) {
+    const sm = buildRiggedSkinnedMesh(buildMeshAssetGeometry(meshData, scale, true), mats, meshData, host);
+    targetMesh.geometry = emptyGeometry();
+    // Same material objects on both, so a later per-face texture update on
+    // the object reaches the skinned body too.
+    targetMesh.material = mats;
+    targetMesh.add(sm);
+    targetMesh.userData._riggedMesh = sm;
+  } else {
+    targetMesh.geometry = buildMeshAssetGeometry(meshData, scale, false);
+    targetMesh.material = mats.length === 1 ? mats[0] : mats;
+  }
+  targetMesh.userData._riggedHost = host;
+  targetMesh.userData._isMeshAsset = true;
+}
+
+// Re-skin (or un-skin) a mesh object when what it is attached to changes:
+// its wearer's bones just finished building, it arrived before its wearer
+// did, the wearer was rebuilt, or it was detached. No-op unless the answer
+// to "which skeleton should drive this" actually changed.
+function refreshRiggedMesh(mesh) {
+  const meshId = mesh.userData._meshId;
+  if (!meshId) return;
+  const data = meshAssetCache.get(meshId);
+  if (!data || !data.skin) return;
+  const host = riggedHostFor(mesh.userData._localId);
+  if ((host || null) === (mesh.userData._riggedHost || null)) return;
+  applyMeshDataToMesh(mesh, data, mesh.userData._scale || [1, 1, 1],
+                      mesh.userData._textureIds || [], textureDistancePriority(mesh.position));
 }
 
 function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
   if (!meshId || meshId === '00000000-0000-0000-0000-000000000000') return;
   const priority = textureDistancePriority(mesh.position);
 
-  function applyData(meshData) {
-    const geo = buildMeshAssetGeometry(meshData, scale);
-    disposeGeometry(mesh.geometry);
-    mesh.geometry = geo;
-    const mats = meshData.faces.map((f, faceIdx) => {
-      const tid = textureIds[faceIdx] || textureIds[0];
-      return makePrimMaterial(tid, null, priority, 'mesh');
-    });
-    disposePrimMaterial(mesh.material);
-    mesh.material = mats.length === 1 ? mats[0] : mats;
-    mesh.userData._isMeshAsset = true;
-  }
-
   if (meshAssetCache.has(meshId)) {
-    const cached = meshAssetCache.get(meshId);
-    applyData(cached);
+    applyMeshDataToMesh(mesh, meshAssetCache.get(meshId), scale, textureIds, priority);
     return;
   }
 
   if (!pendingMeshFetches.has(meshId)) {
     pendingMeshFetches.set(meshId, new Set());
-    fetch(`/mesh/${meshId}`)
+    fetch(`/mesh/${meshId}?fmt=${MESH_FORMAT}`)
       .then(res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
@@ -1941,18 +2238,11 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
         pendingMeshFetches.delete(meshId); updateHudStats();
         for (const targetMesh of waiting) {
           if (!targetMesh) continue;
-          const targetScale = targetMesh.userData._scale || scale;
-          const targetTexIds = targetMesh.userData._textureIds || textureIds;
-          const geo = buildMeshAssetGeometry(meshData, targetScale);
-          disposeGeometry(targetMesh.geometry);
-          targetMesh.geometry = geo;
-          const mats = meshData.faces.map((f, faceIdx) => {
-            const tid = targetTexIds[faceIdx] || targetTexIds[0];
-            return makePrimMaterial(tid, null, priority, 'mesh');
-          });
-          disposePrimMaterial(targetMesh.material);
-          targetMesh.material = mats.length === 1 ? mats[0] : mats;
-          targetMesh.userData._isMeshAsset = true;
+          // Killed while the fetch was in flight: nothing to dress any more.
+          if (objectMeshes.get(targetMesh.userData._localId) !== targetMesh) continue;
+          applyMeshDataToMesh(targetMesh, meshData,
+                              targetMesh.userData._scale || scale,
+                              targetMesh.userData._textureIds || textureIds, priority);
         }
       })
       .catch(err => {
@@ -2711,6 +3001,13 @@ function upsertObject(msg) {
       worldFloorY = simToThree(msg.pos).y - 0.8;
       repositionGroundWater();
     }
+    if (selfLocalId !== msg.localId) {
+      selfLocalId = msg.localId;
+      // Attachments can land before the avatar they belong to; they were
+      // parked in pendingChildren under this id.
+      reconcileChildren(selfLocalId);
+      rehomeAttachments(selfLocalId, selfAvatarMesh);
+    }
     return;
   }
   const isAvatar = msg.pcode === 47 || !!msg.isAvatar;
@@ -2766,6 +3063,7 @@ function upsertObject(msg) {
       }
       mesh.userData._shape = shape;
       mesh.userData._scale = scale;
+      mesh.userData._localId = msg.localId;
       mesh.userData._detail = 'high';
       mesh.userData._scaleKey = `${shape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:high`;
     }
@@ -2867,7 +3165,7 @@ function upsertObject(msg) {
   }
 
   // Parenting for linked sets / seated avatars / attachments
-  const parentMeshNow = msg.parentId ? objectMeshes.get(msg.parentId) : null;
+  const parentMeshNow = msg.parentId ? avatarMeshForLocalId(msg.parentId) : null;
   if (parentMeshNow) prepareParentForChildren(msg.parentId, parentMeshNow);
   // A worn object's parent is technically the avatar, but SL positions it
   // relative to a named attachment point on the skeleton (Chest, Right
@@ -2877,12 +3175,12 @@ function upsertObject(msg) {
   // to the plain root, same as any other linked child) for an unmapped
   // point or when the avatar's bones haven't finished building yet, in
   // which case rehomeAttachments moves it once they do.
-  let desiredParent = parentMeshNow || scene;
-  if (parentMeshNow && !isAvatar && msg.attachPoint && objectState.get(msg.parentId)?.isAvatar) {
-    const pivot = getAttachPivot(msg.parentId, parentMeshNow, msg.attachPoint);
-    if (pivot) desiredParent = pivot;
+  if (parentMeshNow && !isAvatar && isAvatarLocalId(msg.parentId)) {
+    attachToAvatar(msg.localId, mesh, msg.parentId, parentMeshNow, msg.attachPoint || 0);
+  } else {
+    const desiredParent = parentMeshNow || scene;
+    if (mesh.parent !== desiredParent) desiredParent.add(mesh);
   }
-  if (mesh.parent !== desiredParent) desiredParent.add(mesh);
   if (msg.parentId && !parentMeshNow) {
     if (!pendingChildren.has(msg.parentId)) pendingChildren.set(msg.parentId, new Set());
     pendingChildren.get(msg.parentId).add(msg.localId);
@@ -2963,6 +3261,9 @@ function upsertObject(msg) {
   // streams in every prim across the whole region, turning a burst of n
   // messages into O(n^2) work and hanging the tab for the whole burst.
   if (!prev) { if (isAvatar) _avatarCount++; else _objCount++; }
+  // Parenting is known only now (objectState just got this update), and the
+  // asset may already be cached: decide whether it should be skinned.
+  if (!isAvatar && mesh.userData._meshId) refreshRiggedMesh(mesh);
   updateHudStats();
   // debug first object
   if (objectState.size <= 3) console.log('[obj] upsert', msg.localId, msg);
@@ -3006,7 +3307,11 @@ function killObject(localId) {
   if (mesh) {
     if (mesh.parent) mesh.parent.remove(mesh);
     // avatar body-part geometries are shared across instances -- never free them here
-    mesh.traverse((n) => { if (n.geometry && !n.geometry.userData.shared) n.geometry.dispose(); if (n.material) disposePrimMaterial(n.material); });
+    mesh.traverse((n) => {
+      if (n.geometry && !n.geometry.userData.shared) n.geometry.dispose();
+      if (n.material) disposePrimMaterial(n.material);
+      if (n.isSkinnedMesh && n.skeleton) n.skeleton.dispose();
+    });
     objectMeshes.delete(localId);
   }
   const st = objectState.get(localId);
@@ -3993,6 +4298,7 @@ function updatePrimCulling() {
   for (const [lid, mesh] of objectMeshes) {
     const st = objectState.get(lid);
     if (st?.isAvatar) continue;
+    if (mesh.userData._hud) { mesh.visible = false; continue; }
     // For child prims in a linkset, visibility is governed by the root prim
     if (st?.parentId && st.parentId !== 0) {
       mesh.visible = true;
@@ -4041,6 +4347,44 @@ function updatePrimCulling() {
 // back over the same websocket, so it lands in /tmp/bridge.log right next to
 // the object traffic that produced it.
 // --------------------------------------------------------------------
+// Everything worn by one avatar, straight from objectState, with what the
+// viewer did with each piece: whether it is a mesh asset, whether that asset
+// turned out to be rigged and got bound to this avatar's skeleton, and how
+// big the thing actually came out. `size` is the geometry's own extent in
+// metres (a mesh bakes its scale into the geometry, so a too-big attachment
+// shows up here and nowhere else); for a skinned piece it is the extent of
+// the bind-pose geometry, which is what the skeleton then drives.
+const _diagBox = new THREE.Box3();
+const _diagSize = new THREE.Vector3();
+function geoSize(g) {
+  if (!g || !g.attributes || !g.attributes.position || !g.attributes.position.count) return null;
+  _diagBox.setFromBufferAttribute(g.attributes.position);
+  return _diagBox.getSize(_diagSize).toArray().map(n => +n.toFixed(2));
+}
+function wornReport(avatarLocalId) {
+  const out = [];
+  for (const [lid, st] of objectState) {
+    if (st.isAvatar || st.parentId !== avatarLocalId) continue;
+    const m = objectMeshes.get(lid);
+    const rig = m && m.userData._riggedMesh;
+    out.push({
+      lid,
+      ap: st.attachPoint || 0,
+      mesh: m ? (m.userData._meshId ? m.userData._meshId.slice(0, 8) : null) : null,
+      // Did the asset carry a skin block, and did we bind it to this avatar?
+      skin: m && m.userData._meshId ? !!(meshAssetCache.get(m.userData._meshId) || {}).skin : null,
+      rigged: !!rig,
+      hud: m ? !!m.userData._hud : null,
+      scale: m && m.userData._scale ? m.userData._scale.map(n => +n.toFixed(2)) : null,
+      size: m ? geoSize(rig ? rig.geometry : m.geometry) : null,
+      ws: m ? meshWorldScale(m) : null,
+      // How far down the tree it hung: scene means it never reached the body.
+      par: m ? (!m.parent ? 'none' : m.parent === scene ? 'scene' : (m.parent.type || 'obj')) : 'no-mesh',
+    });
+  }
+  return out;
+}
+
 const _diagVec = new THREE.Vector3();
 function meshWorldScale(m) {
   m.updateWorldMatrix(true, false);
@@ -4072,6 +4416,12 @@ function sendSceneDiag() {
       parent: m && m.parent ? (m.parent === scene ? 'scene' : `mesh#${m.parent.id}`) : null,
       pos: m ? round1(m.position) : null,
       isGroup: m ? !!m.isGroup : null,
+      // `kids` above only counts *direct* children, and a worn object is
+      // parented onto a bone pivot several levels down, so it can never show
+      // up there. Enumerate what this avatar wears from objectState instead,
+      // which is the only view that says whether an attachment arrived at
+      // all, and separately whether the viewer managed to skin it.
+      worn: wornReport(lid),
     });
   }
   // Whatever is physically biggest -- the thing that would swallow the view.
@@ -4086,7 +4436,7 @@ function sendSceneDiag() {
     }
   }
   send({ type: 'diag', text: JSON.stringify({
-    build: 'v99.9',
+    build: APP_BUILD,
     self: { pos: round1(selfAvatarMesh.position), wscale: meshWorldScale(selfAvatarMesh),
             vis: selfAvatarMesh.visible, rdy: !!selfAvatarMesh.userData.ready,
             err: selfAvatarMesh.userData.bodyError || null,

@@ -64,7 +64,13 @@ import os
 import struct
 import sys
 
-from lxml import etree
+try:
+    from lxml import etree
+except ImportError:
+    # Only parse/getroot/.get/.tag and child iteration are used below, all of
+    # which the stdlib parser provides identically, so a missing lxml should
+    # not stop anyone from regenerating the avatar data.
+    import xml.etree.ElementTree as etree
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CHARACTER_DIR = os.path.join(REPO_ROOT, "indra", "newview", "character")
@@ -202,6 +208,23 @@ def build_part_json(mesh, skeleton):
 
 
 def parse_skeleton(path):
+    """Every joint a rigged mesh can name, which is NOT just the <bone> tree.
+
+    avatar_skeleton.xml nests <collision_volume> elements inside the bones --
+    PELVIS, BELLY, CHEST, L_UPPER_ARM, LEFT_PEC and friends. They are ordinary
+    joints as far as skinning is concerned, and they are exactly what "fitted
+    mesh" rigs to so a garment follows the wearer's shape sliders. Walking
+    only <bone> dropped all 26 of them, so any fitted-mesh attachment had most
+    of its weight land on joints the viewer had never heard of; those vertices
+    fell back to the avatar root and the garment sprayed out over the avatar
+    at the wrong size. Measured on a real worn asset: 70% of its total skin
+    weight was on collision volumes.
+
+    Collision volumes, unlike the bones, carry a non-identity rot and a
+    per-volume scale, so both are recorded; a bone's own rot is always zero
+    in this file (asserted below), which is why only positions were ever
+    needed for them.
+    """
     tree = etree.parse(path)
     joints = {"mRoot": {"parent": None, "pos": [0.0, 0.0, 0.0], "support": "base"}}
     order = ["mRoot"]
@@ -211,17 +234,30 @@ def parse_skeleton(path):
         pos_str = element.get("pos")
         if name and pos_str:
             x, y, z = (float(v) for v in pos_str.split())
-            joints[name] = {
+            rot = [float(v) for v in (element.get("rot") or "0 0 0").split()]
+            if element.tag == "bone" and any(abs(v) > 1e-6 for v in rot):
+                raise SystemExit(f"bone {name} has a non-zero rot {rot}; "
+                                 "buildBoneHierarchy in app.js assumes bones are "
+                                 "rotation-free at rest and would need updating")
+            entry = {
                 "parent": parent_name,
                 "pos": list(remap(x, y, z)),
                 "support": element.get("support", "base"),
             }
+            if element.tag == "collision_volume":
+                # Kept in SL's own frame/units; app.js converts them with the
+                # same helpers it uses for every other SL rotation.
+                entry["collision"] = True
+                entry["rotDeg"] = rot
+                entry["scale"] = [float(v) for v in
+                                  (element.get("scale") or "1 1 1").split()]
+            joints[name] = entry
             order.append(name)
             child_parent = name
         else:
             child_parent = parent_name
         for child in element:
-            if child.tag == "bone":
+            if child.tag in ("bone", "collision_volume"):
                 walk(child, child_parent)
 
     root = tree.getroot()

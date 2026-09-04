@@ -90,7 +90,7 @@ CACHE_DIR = os.path.expanduser(os.environ.get("CRAFTSTORM_CACHE_DIR", "~/.crafts
 MAX_TEXTURE_EDGE = int(os.environ.get("CRAFTSTORM_TEXTURE_SIZE", "512"))
 JPEG_QUALITY = int(os.environ.get("CRAFTSTORM_TEXTURE_QUALITY", "88"))
 TEXTURE_CACHE_VERSION = f"v2-{MAX_TEXTURE_EDGE}q{JPEG_QUALITY}"
-MESH_CACHE_VERSION = "v1"     # bump whenever _decode_mesh_asset's output changes
+MESH_CACHE_VERSION = "v3"     # bump whenever _decode_mesh_asset's output changes (v3: joint overrides)
 TEXTURE_CACHE_DIR = os.path.join(CACHE_DIR, "textures", TEXTURE_CACHE_VERSION)
 MESH_CACHE_DIR = os.path.join(CACHE_DIR, "meshes", MESH_CACHE_VERSION)
 # Bump when the decoding of anything stored in an object entry changes: cached
@@ -1788,6 +1788,34 @@ class Session:
         off = self._rotate(pos[:3], prot)
         return [ppos[0] + off[0], ppos[1] + off[1], ppos[2] + off[2]]
 
+    # Diagnostic: what an avatar is actually wearing, as the sim reports it.
+    # Worn prims are the one class of object whose reported position is a
+    # small joint-relative offset rather than a region coordinate, so they
+    # are easy to misread on both sides of the bridge; this prints the raw
+    # truth once per worn object so the browser's handling can be checked
+    # against it. Capped so a region full of avatars cannot flood the log.
+    _ATTACH_LOG_LIMIT = 80
+
+    def _log_if_attachment(self, obj):
+        if getattr(self, "_attach_logged", None) is None:
+            self._attach_logged = set()
+            self._avatar_ids = set()
+        if obj.get("isAvatar"):
+            self._avatar_ids.add(obj["localId"])
+            return
+        parent_id = obj.get("parentId") or 0
+        if not parent_id or parent_id not in self._avatar_ids:
+            return
+        lid = obj["localId"]
+        if lid in self._attach_logged or len(self._attach_logged) >= self._ATTACH_LOG_LIMIT:
+            return
+        self._attach_logged.add(lid)
+        scale = [round(float(x), 3) for x in (obj.get("scale") or [])]
+        pos = [round(float(x), 3) for x in (obj.get("pos") or [])]
+        _log(f"attachment lid={lid} parent={parent_id} point={obj.get('attachPoint')} "
+             f"scale={scale} pos={pos} mesh={obj.get('sculptId') and obj['sculptId'][:8]} "
+             f"sculptType={obj.get('sculptType')} isMesh={obj.get('isMesh')}")
+
     def _publish_object(self, obj):
         """Send an object to the browser now, or leave it for _visibility_loop.
 
@@ -1797,6 +1825,7 @@ class Session:
         local_id = obj["localId"]
         if obj.get("isAvatar") and obj.get("fullId"):
             self.queue_display_name(obj["fullId"])
+        self._log_if_attachment(obj)
         if obj.get("isSelf"):
             # Only place this is learned; without it _ref_pos's avatar branch
             # is dead and the gate depends entirely on the browser's camera.
@@ -2636,37 +2665,100 @@ def _decode_mesh_asset(raw_bytes):
     if not isinstance(parsed_header, dict):
         return None
 
+    def parse_slice(val):
+        """A header entry is {offset, size} into the zlib'd blobs that follow
+        the header; each blob is its own LLSD document once inflated."""
+        if not (isinstance(val, dict) and "size" in val):
+            return None
+        offset = int(val.get("offset", 0))
+        size = int(val.get("size", 0))
+        if size <= 0:
+            return None
+        slice_data = raw_bytes[header_len + offset : header_len + offset + size]
+        decomp = None
+        for wbits in (15 + 32, -15):
+            try:
+                decomp = zlib.decompress(slice_data, wbits)
+                break
+            except Exception:
+                pass
+        if decomp is None:
+            decomp = slice_data
+        try:
+            return llsd.parse(decomp)
+        except Exception:
+            try:
+                return llsd.parse_binary_nohdr(decomp)
+            except Exception:
+                return None
+
     # Extract highest available LOD slice
     lod_model = None
     for lod_key in ("high_lod", "medium_lod", "low_lod", "lowest_lod", "lod"):
         if lod_key in parsed_header:
             val = parsed_header[lod_key]
             if isinstance(val, dict) and "size" in val:
-                offset = int(val.get("offset", 0))
-                size = int(val.get("size", 0))
-                if size > 0:
-                    slice_data = raw_bytes[header_len + offset : header_len + offset + size]
-                    decomp = None
-                    for wbits in (15 + 32, -15):
-                        try:
-                            decomp = zlib.decompress(slice_data, wbits)
-                            break
-                        except Exception:
-                            pass
-                    if decomp is None:
-                        decomp = slice_data
-                    try:
-                        lod_model = llsd.parse(decomp)
-                    except Exception:
-                        try:
-                            lod_model = llsd.parse_binary_nohdr(decomp)
-                        except Exception:
-                            lod_model = None
-                    if lod_model:
-                        break
+                lod_model = parse_slice(val)
+                if lod_model:
+                    break
             elif isinstance(val, (list, dict)):
                 lod_model = val
                 break
+
+    # The "skin" slice is what makes a mesh *rigged*: the wearer's skeleton
+    # drives it, and the prim's own scale/position/rotation are ignored
+    # entirely (LLDrawPoolAvatar renders rigged faces through
+    # bind_shape_matrix -> per-joint inverse_bind_matrix -> the live joint,
+    # never through the volume's transform). Dropping it, as this decoder
+    # did until v2, left every mesh outfit/body/hair rendered as a static
+    # prim sized by its prim scale and parked at its attachment offset --
+    # which is what "clothes floating off the body, too big, wrong spot"
+    # and "avatar looks half naked" (the outfit never lands on the body)
+    # both were. Matrices are passed through untouched, in LLMatrix4's
+    # row-major [i*4+j] layout and SL's Z-up frame; app.js converts.
+    skin_out = None
+    skin_sd = parse_slice(parsed_header.get("skin")) if "skin" in parsed_header else None
+    if isinstance(skin_sd, dict):
+        try:
+            names = [str(n) for n in skin_sd.get("joint_names", [])]
+            bind = [float(x) for x in skin_sd.get("bind_shape_matrix", [])]
+            inv = [[float(x) for x in m] for m in skin_sd.get("inverse_bind_matrix", [])
+                   if len(m) == 16]
+            identity = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+            if names and len(bind) == 16:
+                if len(inv) != len(names):
+                    # Short or over-long: keep the rig rather than dropping it
+                    # back to a static prim, which is the far more visible
+                    # failure. A joint with no matrix binds at identity, so it
+                    # holds still relative to the avatar instead of exploding.
+                    _log(f"mesh skin: {len(inv)} inverse binds for {len(names)} joints, padding")
+                    inv = (inv + [identity] * len(names))[:len(names)]
+                skin_out = {
+                    "jointNames": names,
+                    "bindShapeMatrix": bind,
+                    "inverseBindMatrix": inv,
+                }
+                if "pelvis_offset" in skin_sd:
+                    skin_out["pelvisOffset"] = float(skin_sd["pelvis_offset"])
+                # Joint position overrides. A mesh uploaded with "include
+                # joint positions" ships the skeleton it was actually built
+                # against here, and the viewer moves the wearer's joints to
+                # match before skinning -- that is how a mesh body sets its
+                # own proportions. Without it, a mesh authored on a rig that
+                # is not the stock skeleton renders at the authored rig's
+                # scale on a stock-sized avatar, which is exactly the "worn
+                # mesh is far too big and swallows the avatar" symptom.
+                alt = [[float(x) for x in m] for m in
+                       skin_sd.get("alt_inverse_bind_matrix", []) if len(m) == 16]
+                if alt and len(alt) == len(names):
+                    skin_out["altInverseBindMatrix"] = alt
+                _log(f"mesh skin: {len(names)} joints, "
+                     f"joint overrides: {'yes' if skin_out.get('altInverseBindMatrix') else 'no'}")
+            else:
+                _log(f"mesh skin block rejected: {len(names)} joints, bind len {len(bind)}")
+        except Exception as e:
+            _log(f"mesh skin block unreadable: {e}")
+            skin_out = None
 
     if not lod_model:
         return None
@@ -2738,14 +2830,61 @@ def _decode_mesh_asset(raw_bytes):
                 v = (u16_tc[i * 2 + 1] / 65535.0) * rv + min_tc[1]
                 uvs.extend([round(u, 5), round(v, 5)])
 
-        faces_out.append({
+        face_out = {
             "positions": positions,
             "indices": indices,
             "normals": normals,
             "uvs": uvs
-        })
+        }
+        if skin_out is not None and face.get("Weights"):
+            si, sw = _decode_mesh_weights(bytes(face.get("Weights")), num_verts)
+            if si is not None:
+                face_out["skinIndex"] = si
+                face_out["skinWeight"] = sw
+        faces_out.append(face_out)
 
-    return {"faces": faces_out}
+    out = {"faces": faces_out}
+    if skin_out is not None and any("skinIndex" in f for f in faces_out):
+        out["skin"] = skin_out
+    return out
+
+
+def _decode_mesh_weights(wb, num_verts):
+    """Port of the Weights unpack in LLModel::unpackVolumeFaces (llmodel.cpp).
+
+    Per vertex: up to four (joint index u8, weight u16/65535) pairs. A vertex
+    with fewer than four influences is closed by a 0xFF byte; one with exactly
+    four has no terminator at all (the writer omits it, the reader stops at
+    four), so the two conditions have to be checked in that order. Returns
+    (skinIndex, skinWeight) as flat 4-per-vertex lists, weights renormalised
+    to sum to 1 -- three.js's skinning shader does no normalisation itself.
+    """
+    n = len(wb)
+    idx = 0
+    skin_index = []
+    skin_weight = []
+    for _v in range(num_verts):
+        joints = [0, 0, 0, 0]
+        weights = [0.0, 0.0, 0.0, 0.0]
+        cur = 0
+        while cur < 4 and idx < n:
+            joint = wb[idx]; idx += 1
+            if joint == 0xFF:
+                break
+            if idx + 2 > n:
+                return None, None
+            influence = wb[idx] | (wb[idx + 1] << 8); idx += 2
+            joints[cur] = joint
+            weights[cur] = min(max(influence / 65535.0, 0.001), 0.999)
+            cur += 1
+        total = sum(weights)
+        if total > 0:
+            weights = [round(w / total, 4) for w in weights]
+        else:
+            weights = [1.0, 0.0, 0.0, 0.0]
+        skin_index.extend(joints)
+        skin_weight.extend(weights)
+    return skin_index, skin_weight
 
 
 def _fetch_and_decode_mesh(session, mesh_id):

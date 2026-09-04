@@ -2465,7 +2465,7 @@ function upsertObject(msg) {
       // translucent -- so that splits a box into per-face materials too.
       const distinctCol = new Set(faceColors.filter(Boolean).map(c => c.join(',')));
       if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1)) {
-        materials = [0,1,2,3,4,5].map(i =>
+        materials = [2, 4, 0, 5, 1, 3].map(i =>
           makePrimMaterial(texIds[i] || texIds[0], null, priority, shape, faceColors[i] || faceColors[0]));
       } else {
         materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape, faceColors[0]);

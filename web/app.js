@@ -2440,7 +2440,7 @@ function upsertObject(msg) {
     }
     return;
   }
-  const isAvatar = !msg.isAvatar && msg.pcode !== 47 ? false : !!msg.isAvatar;
+  const isAvatar = msg.pcode === 47 || !!msg.isAvatar;
   let mesh = objectMeshes.get(msg.localId);
   if (!mesh) {
     if (isAvatar) {

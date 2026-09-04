@@ -3,7 +3,7 @@ import * as THREE from './vendor/three.module.js';
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
 // cached/in-memory copy from before a fix.
-console.log('[craftstorm] app.js build: v99.7 (2026-09-04 19:20) - enhancements');
+console.log('[craftstorm] app.js build: v99.8 (2026-09-04 21:20) - enhancements');
 window.addEventListener('error', (e) => {
   console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
 });
@@ -345,7 +345,10 @@ const textureCache = new Map(); // textureId -> THREE.Texture (may still be load
 // so avatar bakes and close-up prims always win the race.
 const MAX_CONCURRENT_TEXTURE_FETCHES = 6;
 let activeTextureFetches = 0;
-const textureFetchQueue = []; // {textureId, tex, attempt}
+const textureFetchQueue = []; // {textureId, tex, attempt, priority}
+// O(1) lookup for the priority-bump path below, instead of scanning the
+// whole queue to find the entry for a texture that's already waiting.
+const textureQueueIndex = new Map(); // tex -> queue entry
 
 function textureDistancePriority(pos) {
   const dist = pos ? pos.distanceTo(playerPos) : Infinity;
@@ -375,8 +378,17 @@ function loadTexture(textureId, onReady, priority = 9) {
     enqueueTextureFetch(textureId, tex, 0, priority);
   } else if (!tex.userData.ready && priority < tex.userData.priority) {
     tex.userData.priority = priority;
-    const queued = textureFetchQueue.find(q => q.tex === tex);
-    if (queued) { queued.priority = priority; textureFetchQueue.sort((a, b) => a.priority - b.priority); }
+    // Just relabel the entry -- no resort here. Six requests run at a time,
+    // so most pushes land while every slot is already busy, and a queue of
+    // hundreds/thousands (the norm right after widening draw distance)
+    // used to get a full O(m log m) sort on *every single* push and every
+    // single priority bump, i.e. O(m^2 log m) for a burst of m -- long
+    // enough to hang the tab, and squarely in the way of mouse/keyboard
+    // input and chat. Ordering only actually matters at the moment a slot
+    // frees up and pumpTextureFetchQueue is about to pick the next item, so
+    // that's the only place this sorts now.
+    const queued = textureQueueIndex.get(tex);
+    if (queued) queued.priority = priority;
   }
   if (onReady) {
     if (tex.userData.ready) onReady(tex);
@@ -386,14 +398,19 @@ function loadTexture(textureId, onReady, priority = 9) {
 }
 
 function enqueueTextureFetch(textureId, tex, attempt, priority) {
-  textureFetchQueue.push({ textureId, tex, attempt, priority });
-  textureFetchQueue.sort((a, b) => a.priority - b.priority);
+  const entry = { textureId, tex, attempt, priority };
+  textureFetchQueue.push(entry);
+  textureQueueIndex.set(tex, entry);
   pumpTextureFetchQueue();
 }
 
 function pumpTextureFetchQueue() {
   while (activeTextureFetches < MAX_CONCURRENT_TEXTURE_FETCHES && textureFetchQueue.length) {
+    // Sorted lazily, right before a slot actually consumes an entry -- see
+    // the note in loadTexture above for why this moved out of push/bump.
+    textureFetchQueue.sort((a, b) => a.priority - b.priority);
     const item = textureFetchQueue.shift();
+    textureQueueIndex.delete(item.tex);
     activeTextureFetches++;
     fetchTextureImage(item.textureId, item.tex, item.attempt);
   }
@@ -1302,15 +1319,28 @@ window.objectMeshes = objectMeshes; window.objectState = objectState; window.par
 
 let currentRegionName = 'Nexus';
 let _objCount = 0, _avatarCount = 0;
+// Called from several hot per-message paths (an object arriving, a texture
+// finishing) as well as one-off UI actions. During a burst of hundreds of
+// object updates -- exactly what widening draw distance triggers -- that
+// meant hundreds of synchronous innerHTML rewrites in the same stretch of
+// script that's already busy building meshes, all before the browser gets a
+// chance to paint or handle mouse/keyboard/chat input. Coalesce any number
+// of calls within a frame into the one DOM write that frame actually needs.
+let _hudUpdateScheduled = false;
 function updateHudStats() {
-  const el = document.getElementById('hud-stats');
-  if (!el) return;
-  const simX = playerPos.x.toFixed(1);
-  const simY = (-playerPos.z).toFixed(1);
-  const simZ = playerPos.y.toFixed(1);
-  const pendingMeshes = pendingMeshFetches.size + pendingSculptFetches.size;
-  const fetching = pendingMeshes > 0 ? ` &nbsp;|&nbsp; <b>Downloading:</b> ${pendingMeshes}` : '';
-  el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span> &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount}${fetching} &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
+  if (_hudUpdateScheduled) return;
+  _hudUpdateScheduled = true;
+  requestAnimationFrame(() => {
+    _hudUpdateScheduled = false;
+    const el = document.getElementById('hud-stats');
+    if (!el) return;
+    const simX = playerPos.x.toFixed(1);
+    const simY = (-playerPos.z).toFixed(1);
+    const simZ = playerPos.y.toFixed(1);
+    const pendingMeshes = pendingMeshFetches.size + pendingSculptFetches.size;
+    const fetching = pendingMeshes > 0 ? ` &nbsp;|&nbsp; <b>Downloading:</b> ${pendingMeshes}` : '';
+    el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span> &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount}${fetching} &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
+  });
 }
 
 function mergeBufferGeometries(geometries) {
@@ -2774,8 +2804,15 @@ function upsertObject(msg) {
     light: msg.light,
     flexible: msg.flexible
   });
-  _objCount = [...objectState.values()].filter(v=>!v.isAvatar).length;
-  _avatarCount = [...objectState.values()].filter(v=>v.isAvatar).length;
+  // A prim's category never changes across its own updates (pcode is fixed
+  // for a given localId), so the running counts only need touching on the
+  // very first sighting of an id, not recomputed from the whole map on every
+  // single update. Rebuilding both counts by spreading+filtering the entire
+  // objectState map here made each incoming "object" message O(n) in the
+  // total object count -- fine at a small draw distance, but widening it
+  // streams in every prim across the whole region, turning a burst of n
+  // messages into O(n^2) work and hanging the tab for the whole burst.
+  if (!prev) { if (isAvatar) _avatarCount++; else _objCount++; }
   updateHudStats();
   // debug first object
   if (objectState.size <= 3) console.log('[obj] upsert', msg.localId, msg);
@@ -2831,8 +2868,10 @@ function killObject(localId) {
   for (const kids of pendingChildren.values()) kids.delete(localId);
   const ps = particleSystems.get(localId);
   if (ps) { scene.remove(ps.points); particleSystems.delete(localId); }
-  _objCount = [...objectState.values()].filter(v=>!v.isAvatar).length;
-  _avatarCount = [...objectState.values()].filter(v=>v.isAvatar).length;
+  // Mirrors the incremental counting in upsertObject -- see the comment
+  // there. `st` (read above, before the delete two lines up) is this
+  // object's own last-known category.
+  if (st) { if (st.isAvatar) _avatarCount--; else _objCount--; }
   updateHudStats();
 }
 
@@ -3891,7 +3930,7 @@ function sendSceneDiag() {
     }
   }
   send({ type: 'diag', text: JSON.stringify({
-    build: 'v99.7',
+    build: 'v99.8',
     self: { pos: round1(selfAvatarMesh.position), wscale: meshWorldScale(selfAvatarMesh),
             vis: selfAvatarMesh.visible, rdy: !!selfAvatarMesh.userData.ready,
             err: selfAvatarMesh.userData.bodyError || null,

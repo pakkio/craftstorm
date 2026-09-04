@@ -3,7 +3,7 @@ import * as THREE from './vendor/three.module.js';
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
 // cached/in-memory copy from before a fix.
-console.log('[craftstorm] app.js build: v99.6 (2026-09-04 14:38) - enhancements');
+console.log('[craftstorm] app.js build: v99.7 (2026-09-04 19:20) - enhancements');
 window.addEventListener('error', (e) => {
   console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
 });
@@ -360,6 +360,16 @@ function loadTexture(textureId, onReady, priority = 9) {
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
     tex.anisotropy = 4;
+    // The image is an ImageBitmap, and WebGL ignores UNPACK_FLIP_Y for those
+    // (three.js documents it: Texture.flipY has no effect on ImageBitmap).
+    // Leaving the default `true` here meant the row order was decided by the
+    // browser, and Chrome uploads the bitmap top-down -- so v=0 sampled the
+    // *top* of the picture, while every UV set in this file (SL's own box
+    // faces, mesh-asset UVs copied straight off the wire) has v=0 at the
+    // bottom, as OpenGL and SL both do. Every textured prim face came out
+    // upside down. The flip is done once at bitmap creation instead (see
+    // fetchTextureImage), which every browser honours the same way.
+    tex.flipY = false;
     tex.userData = { ready: false, waiters: [], priority };
     textureCache.set(textureId, tex);
     enqueueTextureFetch(textureId, tex, 0, priority);
@@ -403,7 +413,9 @@ function fetchTextureImage(textureId, tex, attempt = 0) {
     if (!resp.ok) throw new Error(String(resp.status));
     markTextureOpacity(tex, resp.headers.get('content-type'));
     return resp.blob();
-  }).then((blob) => createImageBitmap(blob)).then((bitmap) => {
+  }).then((blob) => createImageBitmap(blob, { imageOrientation: 'flipY' })).then((bitmap) => {
+    // 'flipY' hands WebGL the rows bottom-up, so texcoord v=0 is the bottom
+    // of the picture -- the convention the geometry assumes (see loadTexture).
     activeTextureFetches--;
     tex.image = bitmap;
     tex.needsUpdate = true;
@@ -3879,7 +3891,7 @@ function sendSceneDiag() {
     }
   }
   send({ type: 'diag', text: JSON.stringify({
-    build: 'v99.6',
+    build: 'v99.7',
     self: { pos: round1(selfAvatarMesh.position), wscale: meshWorldScale(selfAvatarMesh),
             vis: selfAvatarMesh.visible, rdy: !!selfAvatarMesh.userData.ready,
             err: selfAvatarMesh.userData.bodyError || null,
@@ -4076,37 +4088,49 @@ function makeSLBoxGeometry(sx, sy, sz) {
   const px = sx/2, py = sy/2, pz = sz/2;
   const nx = -px, ny = -py, nz = -pz;
   const pos = [], norm = [], uv = [], indices = [];
+  // tl/tr/bl/br are the corners as the face is seen from *outside* the prim,
+  // in SL's own frame; u runs 0 -> 1 left to right, v 0 -> 1 bottom to top,
+  // with the picture's bottom row at v=0 (see loadTexture). Winding is
+  // derived from the corners and the outward normal rather than hardcoded:
+  // four of the six faces previously wound their triangles inward, hidden
+  // only because these materials use DoubleSide.
   function addFace(tl, tr, bl, br, normal) {
     const start = pos.length / 3;
     const vts = [tl, tr, bl, br];
-    // tl/tr/bl/br name the corners in SL's own frame; viewed from outside the
-    // prim (SL +X/+Y/-X/-Y all work out the same way) that puts `tl` on the
-    // screen's *right*, so the u coordinates run 1,0,1,0. The 180-degree
-    // rotation a poster shows is a per-face TextureEntry rotation, not
-    // anything this constant can express -- see faceTexTransforms.
-    const uvs = [[1,1], [0,1], [1,0], [0,0]];
+    const uvs = [[0,1], [1,1], [0,0], [1,0]];
     for (let i = 0; i < 4; i++) {
       const v = vts[i];
       pos.push(v[0], v[2], -v[1]);
       norm.push(normal[0], normal[2], -normal[1]);
       uv.push(uvs[i][0], uvs[i][1]);
     }
-    indices.push(start, start+2, start+1, start+1, start+2, start+3);
+    // (bl - tl) x (tr - tl) points along the outward normal when tl, bl, tr
+    // run counter-clockwise as seen from outside; flip the triangle order
+    // when it doesn't, so this holds regardless of how a face is authored.
+    const e1 = [bl[0]-tl[0], bl[1]-tl[1], bl[2]-tl[2]];
+    const e2 = [tr[0]-tl[0], tr[1]-tl[1], tr[2]-tl[2]];
+    const c = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
+    const ccw = c[0]*normal[0] + c[1]*normal[1] + c[2]*normal[2] > 0;
+    if (ccw) indices.push(start, start+2, start+1, start+1, start+2, start+3);
+    else     indices.push(start, start+1, start+2, start+1, start+3, start+2);
   }
-  // Face order is SL's, not this file's convenience: LLProfile::generate()
-  // (indra/llmath/llvolume.cpp) emits addCap(LL_FACE_PATH_BEGIN) -- the top --
+  // Face order and per-face UVs are SL's (indra/llmath/llvolume.cpp).
+  // LLProfile::generate() emits addCap(LL_FACE_PATH_BEGIN) -- the top --
   // then the four outer sides, then addCap(LL_FACE_PATH_END) for the bottom,
   // so the caps are TE faces 0 and 5 with the sides between them. The sides
   // come off genNGon(square, offset -0.375), whose corners land at -135, -45,
-  // +45 and +135 degrees, making side 0 span -Y, then +X, +Y and -X. This file
-  // used to put the bottom at index 1 and -Y at index 5, which swapped those
-  // two faces' textures on every box in the region.
-  addFace([px, py, pz], [px, ny, pz], [nx, py, pz], [nx, ny, pz], [0, 0, 1]);   // 0: top  (+Z)
-  addFace([px, ny, pz], [nx, ny, pz], [px, ny, nz], [nx, ny, nz], [0, -1, 0]);  // 1: side (-Y)
-  addFace([px, py, pz], [px, ny, pz], [px, py, nz], [px, ny, nz], [1, 0, 0]);   // 2: side (+X)
-  addFace([nx, py, pz], [px, py, pz], [nx, py, nz], [px, py, nz], [0, 1, 0]);   // 3: side (+Y)
-  addFace([nx, ny, pz], [nx, py, pz], [nx, ny, nz], [nx, py, nz], [-1, 0, 0]);  // 4: side (-X)
-  addFace([px, ny, nz], [px, py, nz], [nx, ny, nz], [nx, py, nz], [0, 0, -1]);  // 5: bottom (-Z)
+  // +45 and +135 degrees: the profile runs (-X,-Y) -> (+X,-Y) -> (+X,+Y) ->
+  // (-X,+Y) and back, and LLVolumeFace::createSide() takes u from the profile
+  // (u=0 at each side's first corner, its left edge seen from outside) and v
+  // from the path (v=0 at the bottom). createCap() maps the top cap as
+  // u = x+0.5, v = y+0.5, and the bottom cap as u = x+0.5, v = 0.5-y
+  // ("Mirror for underside").
+  addFace([nx, py, pz], [px, py, pz], [nx, ny, pz], [px, ny, pz], [0, 0, 1]);   // 0: top  (+Z)
+  addFace([nx, ny, pz], [px, ny, pz], [nx, ny, nz], [px, ny, nz], [0, -1, 0]);  // 1: side (-Y)
+  addFace([px, ny, pz], [px, py, pz], [px, ny, nz], [px, py, nz], [1, 0, 0]);   // 2: side (+X)
+  addFace([px, py, pz], [nx, py, pz], [px, py, nz], [nx, py, nz], [0, 1, 0]);   // 3: side (+Y)
+  addFace([nx, py, pz], [nx, ny, pz], [nx, py, nz], [nx, ny, nz], [-1, 0, 0]);  // 4: side (-X)
+  addFace([nx, ny, nz], [px, ny, nz], [nx, py, nz], [px, py, nz], [0, 0, -1]);  // 5: bottom (-Z)
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));

@@ -95,20 +95,6 @@
   #target-hint .obj-dist { color: #8fb; font-size: 11px; margin-left: 5px; opacity: 0.9; }
   #target-hint .obj-actions { font-size: 11px; color: #bcd; margin-top: 3px; }
 
-  #wear-confirm {
-    position: absolute; left: 50%; bottom: 90px; transform: translateX(-50%);
-    background: #1b232b; border: 1px solid #354; border-radius: 10px;
-    padding: 14px 16px; box-shadow: 0 10px 40px rgba(0,0,0,.5);
-    display: none; text-align: center; min-width: 220px;
-  }
-  #wear-confirm p { margin: 0 0 10px; font-size: 13px; color: #cde; }
-  #wear-confirm .row { display: flex; gap: 8px; justify-content: center; }
-  #wear-confirm button { padding: 8px 14px; border-radius: 6px; border: 1px solid #345; cursor: pointer; font-size: 12px; }
-  #wear-confirm .touch-only { background: rgba(20,28,34,.8); color: #cde; }
-  #wear-confirm .touch-only:hover { background: rgba(30,40,48,.9); }
-  #wear-confirm .wear-it { background: #3b8a5e; color: white; font-weight: 600; border-color: #3b8a5e; }
-  #wear-confirm .wear-it:hover { background: #46a06d; }
-
   #name-prompt {
     position: absolute; left: 50%; bottom: 90px; transform: translateX(-50%);
     background: #1b232b; border: 1px solid #354; border-radius: 10px;
@@ -130,14 +116,6 @@
 <div id="canvas-wrap"></div>
 <div id="crosshair"></div>
 <div id="target-hint"></div>
-
-<div id="wear-confirm">
-  <p id="wear-confirm-text">This looks like it might contain a skin, shape, or clothes. Wear it?</p>
-  <div class="row">
-    <button class="touch-only" id="wear-confirm-touch">Touch only</button>
-    <button class="wear-it" id="wear-confirm-wear">Wear</button>
-  </div>
-</div>
 
 <div id="name-prompt">
   <p>New display name (real, everybody-sees -- if this grid supports it):</p>
@@ -222,15 +200,15 @@
     <button type="submit">Log In</button>
     <div id="login-status"></div>
     <div style="margin-top: 14px; text-align: center; font-size: 11px; color: #6a8a9a; font-family: monospace;">
-      Build: v99.0 &middot; 2026-09-04 12:36 &middot; Enhancements
+      Build: v99.6 &middot; 2026-09-04 14:38 &middot; Enhancements
     </div>
   </form>
 </div>
 
 <div id="version-badge" style="position: absolute; top: 10px; right: 10px; font-size: 11px; color: #9bb; background: rgba(10,15,20,0.7); border: 1px solid rgba(100,160,200,0.25); padding: 4px 8px; border-radius: 4px; pointer-events: none; z-index: 100; font-family: monospace;">
-  v99.0 &middot; 2026-09-04 12:36 &middot; Enhancements
+  v99.6 &middot; 2026-09-04 14:38 &middot; Enhancements
 </div>
 
-<script type="module" src="app.js?v=99.0"></script>
+<script type="module" src="app.js?v=99.6"></script>
 </body>
 </html>

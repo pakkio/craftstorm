@@ -1308,6 +1308,61 @@ class Session:
             out.pop()
         return out
 
+    @staticmethod
+    def _extract_face_tex_transforms(te_blob, max_faces=32):
+        """Per-face texture repeat / offset / rotation from the TextureEntry.
+
+        Never read until now: only the ids and the colour field were. That is
+        why a poster a builder rotated 180 degrees in the build tool came out
+        upside down here, and why a face given a negative repeat (SL's way of
+        mirroring a texture) came out unmirrored -- and why twiddling the box
+        geometry's global UV constants could never fix either, since the
+        rotation is per *face*, not per build.
+
+        Fields follow ids and colors in packTEField order. Repeats are plain
+        F32; offsets are S16 over -1..1; the rotation is S16 over a full turn
+        (llprimitive.cpp packTEMessage).
+
+        Returns one [repeatU, repeatV, offsetU, offsetV, rot] per face, or []
+        when every face is the identity transform, so the common case adds
+        nothing to the message.
+        """
+        if not te_blob or len(te_blob) < 16:
+            return []
+        ids, pos = Session._unpack_te_field(te_blob, 0, 16, max_faces)
+        if ids is None:
+            return []
+        _colors, pos = Session._unpack_te_field(te_blob, pos, 4, max_faces)
+        if _colors is None:
+            return []
+        scale_s, pos = Session._unpack_te_field(te_blob, pos, 4, max_faces)
+        scale_t, pos = Session._unpack_te_field(te_blob, pos, 4, max_faces)
+        offset_s, pos = Session._unpack_te_field(te_blob, pos, 2, max_faces)
+        offset_t, pos = Session._unpack_te_field(te_blob, pos, 2, max_faces)
+        image_rot, pos = Session._unpack_te_field(te_blob, pos, 2, max_faces)
+        if not all((scale_s, scale_t, offset_s, offset_t, image_rot)):
+            return []
+
+        def f32(b):
+            return struct.unpack("<f", b)[0] if len(b) == 4 else 1.0
+
+        def s16(b):
+            return struct.unpack("<h", b)[0] if len(b) == 2 else 0
+
+        out = []
+        for i in range(max_faces):
+            try:
+                ru, rv = f32(scale_s[i]), f32(scale_t[i])
+                ou = s16(offset_s[i]) / 32767.0
+                ov = s16(offset_t[i]) / 32767.0
+                rot = s16(image_rot[i]) / 32768.0 * math.pi * 2.0
+            except Exception:
+                return out
+            out.append([round(ru, 5), round(rv, 5), round(ou, 5), round(ov, 5), round(rot, 5)])
+        while out and out[-1] == [1.0, 1.0, 0.0, 0.0, 0.0]:
+            out.pop()
+        return out
+
     def _quat_from_vec3(self, x, y, z):
         t = 1.0 - (x * x + y * y + z * z)
         w = t ** 0.5 if t > 0 else 0.0
@@ -1510,12 +1565,12 @@ class Session:
             desc_raw, pos = self._read_variable(data, pos, 1)
             name = name_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
             desc = desc_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
-            self._send_to_browser({
+            asyncio.ensure_future(self.to_browser({
                 "type": "object_properties",
                 "fullId": object_id,
                 "name": name,
                 "desc": desc,
-            })
+            }))
         except Exception as e:
             _log(f"Error handling ObjectPropertiesFamily: {e}")
 
@@ -1541,14 +1596,14 @@ class Session:
                 desc = desc_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
                 touch_name = touch_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
                 sit_name = sit_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
-                self._send_to_browser({
+                asyncio.ensure_future(self.to_browser({
                     "type": "object_properties",
                     "fullId": object_id,
                     "name": name,
                     "desc": desc,
                     "touchName": touch_name,
                     "sitName": sit_name,
-                })
+                }))
         except Exception as e:
             _log(f"Error handling ObjectProperties: {e}")
 
@@ -1917,6 +1972,8 @@ class Session:
                 obj["volumeParams"] = extras["volumeParams"]
             if extras.get("faceColors"):
                 obj["faceColors"] = extras["faceColors"]
+            if extras.get("faceTexTransforms"):
+                obj["faceTexTransforms"] = extras["faceTexTransforms"]
             # propagate shape hint if present
             if extras.get("shape"):
                 obj["shape"] = extras["shape"]
@@ -2115,6 +2172,7 @@ class Session:
             texture_blob = b[p:p+te_len]
             texture_ids = self._extract_texture_ids(texture_blob, 32)
             face_colors = self._extract_face_colors(texture_blob, 32)
+            face_tex = self._extract_face_tex_transforms(texture_blob, 32)
             texture_id = bytes_to_uuid(texture_blob[0:16]) if te_len >= 16 else None
             if texture_id == ZERO_UUID_STR:
                 texture_id = texture_ids[0] if texture_ids else None
@@ -2124,6 +2182,7 @@ class Session:
                 "sculptId": sculpt_id, "sculptType": sculpt_type, "sculptFlags": sculpt_flags,
                 "isMesh": is_mesh, "light": light, "flexible": flexible, "volumeParams": volume_params,
                 "faceColors": face_colors,
+                "faceTexTransforms": face_tex,
                 "firstName": first_name, "lastName": last_name, "name": obj_name, "title": obj_title, "text": text
             }
         except Exception as e:
@@ -2317,6 +2376,9 @@ class Session:
                 face_colors = self._extract_face_colors(_te, 32)
                 if face_colors:
                     obj["faceColors"] = face_colors
+                face_tex = self._extract_face_tex_transforms(_te, 32)
+                if face_tex:
+                    obj["faceTexTransforms"] = face_tex
             # particle system in PSBlock variable
             if len(_ps) > 0:
                 particle = self._parse_legacy_ps_block(_ps) if len(_ps) == 86 else None
@@ -3003,6 +3065,12 @@ async def dispatch(session: Session, cmd: dict):
     elif t == "stand":
         _log("dispatch stand")
         await session.send_stand()
+    elif t == "diag":
+        # Client-side scene snapshot (see app.js sendSceneDiag). Rendering
+        # faults are invisible from here -- this log only ever saw what was
+        # *sent* -- so the browser reports what it actually built, and it
+        # lands next to the object traffic that produced it.
+        _log(f"[client-diag] {cmd.get('text', '')}")
     elif t == "request_object_properties":
         full_id = cmd.get("fullId")
         if full_id:

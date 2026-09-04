@@ -3,7 +3,7 @@ import * as THREE from './vendor/three.module.js';
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
 // cached/in-memory copy from before a fix.
-console.log('[craftstorm] app.js build: v99.0 (2026-09-04 12:36) - enhancements');
+console.log('[craftstorm] app.js build: v99.6 (2026-09-04 14:38) - enhancements');
 window.addEventListener('error', (e) => {
   console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
 });
@@ -488,12 +488,35 @@ function getSkinDetailTextures() {
 // parts just slot together with no extra per-part offset needed.
 // Axis convention matches simToThree: sim Z-up (x,y,z) -> three (x,z,-y).
 // --------------------------------------------------------------------
+// A *rejected* promise must never stay in these caches. They were memoising
+// the promise itself, so one transient failure -- the bridge restarting
+// mid-fetch, a dropped connection -- was remembered forever: every avatar
+// built afterwards, including the player's own, silently got no body at all
+// and rendered as nothing but its attachments (a stray hair floating where a
+// person should be). On failure the entry is dropped so the next avatar
+// retries instead of inheriting the corpse of the first one's bad luck.
+// A hung fetch is worse than a failed one: it never rejects, so nothing
+// retries and every avatar in the session waits on it forever (observed live
+// -- ready:false with no error recorded, for minutes). Everything the avatar
+// body needs is a static local file, so anything past a few seconds is a lost
+// request, not a slow one.
+const AVATAR_FETCH_TIMEOUT_MS = 8000;
+function fetchAvatarJson(url) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), AVATAR_FETCH_TIMEOUT_MS);
+  return fetch(url, { signal: ctl.signal })
+    .then((r) => {
+      if (!r.ok) throw new Error(`${url} -> HTTP ${r.status}`);
+      return r.json();
+    })
+    .finally(() => clearTimeout(timer));
+}
+
 const avatarPartCache = new Map(); // 'head'|'upper_body'|'lower_body' -> Promise<THREE.BufferGeometry>
 function loadAvatarPartGeometry(part) {
   let p = avatarPartCache.get(part);
   if (p) return p;
-  p = fetch(`/avatar_data/${part}.json`)
-    .then((r) => r.json())
+  p = fetchAvatarJson(`/avatar_data/${part}.json`)
     .then((data) => {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(data.position), 3));
@@ -510,6 +533,10 @@ function loadAvatarPartGeometry(part) {
       }
       geo.userData.shared = true; // dispose-guards below must never free this
       return geo;
+    })
+    .catch((err) => {
+      avatarPartCache.delete(part);
+      throw err;
     });
   avatarPartCache.set(part, p);
   return p;
@@ -521,7 +548,10 @@ function loadAvatarPartGeometry(part) {
 // tree from it (poses are per-instance, geometry/skeleton topology isn't).
 let skeletonDataPromise = null;
 function loadSkeletonData() {
-  if (!skeletonDataPromise) skeletonDataPromise = fetch('/avatar_data/skeleton.json').then((r) => r.json());
+  if (!skeletonDataPromise) {
+    skeletonDataPromise = fetchAvatarJson('/avatar_data/skeleton.json')
+      .catch((err) => { skeletonDataPromise = null; throw err; });   // never memoise a failure
+  }
   return skeletonDataPromise;
 }
 
@@ -831,12 +861,14 @@ function makeAvatarMesh(skinColor, sex = 'U') {
   const ud = { isRealAvatar: true, headMat, upperMat, lowerMat, hairMat, sex, bones: null, ready: false };
   group.userData = ud;
 
-  Promise.all([
+  function buildAvatarBody() {
+  return Promise.all([
     loadSkeletonData(),
     loadAvatarPartGeometry('head'),
     loadAvatarPartGeometry('upper_body'),
     loadAvatarPartGeometry('lower_body'),
   ]).then(([skelData, headGeo, upperGeo, lowerGeo]) => {
+    if (ud.ready) return;   // a retry raced the original; only build once
     const { root, byName } = buildBoneHierarchy(skelData);
     bodyGroup.add(root);
 
@@ -887,8 +919,19 @@ function makeAvatarMesh(skinColor, sex = 'U') {
 
     ud.bones = byName;
     ud.rootBone = root;
+    ud.bodyError = null;
     ud.ready = true;
-  }).catch((err) => console.error('[avatar] failed to load real skinned body mesh', err));
+  }).catch((err) => {
+    // Retry a couple of times before giving up: the assets are static and
+    // local, so a failure here is a blip, not a verdict, and an avatar that
+    // gives up on the first one stays bodiless for the whole session.
+    ud.bodyError = String(err && err.message || err);
+    console.error('[avatar] failed to load real skinned body mesh', err);
+    const attempt = (ud.bodyAttempts = (ud.bodyAttempts || 0) + 1);
+    setTimeout(buildAvatarBody, Math.min(400 * attempt, 5000));
+  });
+  }
+  buildAvatarBody();
 
   return group;
 }
@@ -995,11 +1038,24 @@ const avatarTexByFullId = new Map();
 // happens to arrive first (e.g. a door frame before the door itself) stays
 // misplaced at the wrong spot forever, since nothing else ever revisits it.
 const pendingChildren = new Map(); // parentLocalId -> Set(childLocalId)
+// An instanced prim is only a proxy: its geometry is the shared unit box and
+// its real size lives in mesh.scale. Three.js multiplies a child's transform
+// by its parent's, so anything parented to that proxy -- a linkset child, an
+// attachment, an avatar seated on it -- inherits the prim's size on top of its
+// own and comes out giant (a seated NPC on a wide platform rendered as a
+// building-sized body wrapped around the prim). Handing the parent its own
+// baked-to-scale geometry back puts its scale at 1, which is what every
+// child's own transform already assumes.
+function prepareParentForChildren(parentLocalId, parentMesh) {
+  if (parentMesh && parentMesh.userData._instanceKey) unInstance(parentLocalId, parentMesh);
+}
+
 function reconcileChildren(parentLocalId) {
   const kids = pendingChildren.get(parentLocalId);
   if (!kids) return;
   const parentMesh = objectMeshes.get(parentLocalId);
   if (!parentMesh) return;
+  prepareParentForChildren(parentLocalId, parentMesh);
   for (const childId of kids) {
     const childMesh = objectMeshes.get(childId);
     if (childMesh && childMesh.parent !== parentMesh) parentMesh.add(childMesh);
@@ -1148,31 +1204,38 @@ function cycleCosmeticLook() {
 // Confirm popup shown after touching a non-avatar prim, since we have no real
 // way to know whether it actually contains a skin/shape/clothes (this bridge
 // doesn't implement inventory) -- ask instead of guessing or always-wearing.
-const wearConfirmEl = document.getElementById('wear-confirm');
-const wearConfirmTouchBtn = document.getElementById('wear-confirm-touch');
-const wearConfirmWearBtn = document.getElementById('wear-confirm-wear');
-function hideWearConfirm() {
-  wearConfirmEl.style.display = 'none';
-}
-function showWearConfirm() {
-  // buttons need the real cursor, not the pointer-locked look-around capture
-  if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
-  wearConfirmEl.style.display = 'block';
-}
-wearConfirmTouchBtn.addEventListener('click', hideWearConfirm);
-wearConfirmWearBtn.addEventListener('click', () => {
-  hideWearConfirm();
-  cycleCosmeticLook();
-});
-
 // Centralizes every touch trigger (T/E, double-click, right-click, Touch
-// button, mouse-pick) so the wear-confirm popup fires consistently regardless
-// of which input path the player used.
+// button, mouse-pick) so every input path sends the same thing. Touching a
+// prim used to also raise a "touch or wear?" popup on the guess that it might
+// hold a skin/shape/clothes; it interrupted every single touch to ask, so the
+// cosmetic cycle now lives only on its own key (X).
 function touchObject(localId) {
   if (localId == null) return;
   send({ type: 'touch', localId });
+  reportTouchedObject(localId);
+}
+
+// Temporary companion to sendSceneDiag: touching a prim also reports what the
+// browser thinks that prim *is*. "The poster is rotated 180 degrees" can mean
+// a box face's UVs, a mesh asset's own UVs, or a TextureEntry rotation the
+// bridge never parses -- and those have nothing in common to fix. This says
+// which one is on screen.
+function reportTouchedObject(localId) {
   const st = objectState.get(localId);
-  if (st && !st.isAvatar) showWearConfirm();
+  const m = objectMeshes.get(localId);
+  if (!st && !m) return;
+  send({ type: 'diag', text: JSON.stringify({ touched: localId,
+    name: st?.name || null, shape: st?.shape || null, pcode: st?.pcode,
+    sculptId: st?.sculptId || null, sculptType: st?.sculptType ?? null,
+    isMeshAsset: m ? !!m.userData._isMeshAsset : null,
+    instanced: m ? !!m.userData._instanceKey : null,
+    volume: m ? !!m.userData._volume : null,
+    geo: m && m.geometry ? m.geometry.type : null,
+    scale: st?.scale || m?.userData?._scale || null,
+    faces: (st?.textureIds || []).filter(Boolean).length,
+    textureIds: (st?.textureIds || []).slice(0, 8),
+    texXforms: (st?.faceTexTransforms || []).slice(0, 8),
+  }) });
 }
 
 // Real, everybody-sees display name change via the sim's SetDisplayName
@@ -1842,7 +1905,33 @@ function untexturedPrimColor(shape) {
   return 0xcccccc;
 }
 
-function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, faceColor) {
+// SL gives every face its own texture repeat, offset and rotation. Three.js
+// keeps that transform on the Texture, not the material, and this viewer
+// shares one Texture per asset id across the whole scene -- so a face with a
+// non-identity transform gets its own clone (cheap: same image, its own
+// sampler state) rather than rotating the shared copy under everyone else.
+const TEX_XFORM_IDENTITY = [1, 1, 0, 0, 0];
+function texXformKey(xf) {
+  if (!xf || xf.length !== 5) return '';
+  if (xf.every((v, i) => v === TEX_XFORM_IDENTITY[i])) return '';
+  return `|x${xf.map(v => v.toFixed(4)).join(',')}`;
+}
+function cloneWithTexXform(sharedTex, xf) {
+  const t = sharedTex.clone();
+  t.needsUpdate = true;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  // Rotation and repeat are about the face's middle in SL, not its corner.
+  t.center.set(0.5, 0.5);
+  t.repeat.set(xf[0], xf[1]);
+  t.offset.set(xf[2], xf[3]);
+  // Negated: SL states how the *image* is turned, three.js turns the UVs,
+  // which moves the image the other way.
+  t.rotation = -xf[4];
+  t.userData = sharedTex.userData;   // opacity/readiness flags stay shared
+  return t;
+}
+
+function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, faceColor, texXform) {
   const tid = faceTextureId || defaultTextureId;
   // A prim's own RGBA from the TextureEntry. Alpha here is where object-level
   // transparency lives -- a veil is usually an opaque texture on a face whose
@@ -1851,7 +1940,9 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
   // must not share a material.
   const col = faceColor && faceColor.length === 4 ? faceColor : null;
   const colKey = col ? `|${col.map(v => v.toFixed(3)).join(',')}` : '';
-  const key = (tid ? `t:${tid}` : `c:${untexturedPrimColor(shape).toString(16)}`) + colKey;
+  const xf = (texXform && texXform.length === 5 && texXformKey(texXform)) ? texXform : null;
+  const key = (tid ? `t:${tid}` : `c:${untexturedPrimColor(shape).toString(16)}`)
+              + colKey + texXformKey(texXform);
   const cached = primMaterialCache.get(key);
   if (cached) {
     // Re-assert priority so a shared material still gets its texture bumped up
@@ -1864,13 +1955,19 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
   if (tid) {
     // Blending is decided when the texture resolves: an opaque one stays
     // transparent:false so it keeps early-z and skips the per-frame sort.
+    // The callback settles the final map, because a transformed face needs the
+    // image in hand before it can be cloned. The assignment below only fills
+    // in the still-blank shared texture while the fetch is in flight -- and
+    // must not clobber a clone the callback already installed synchronously
+    // for an asset that was cached and ready.
     const t = loadTexture(tid, (ready) => {
       const texNeedsBlend = !ready.userData.opaque;
       mat.transparent = texNeedsBlend || alpha < 1;
       mat.alphaTest = texNeedsBlend ? 0.05 : 0;
+      mat.map = xf ? cloneWithTexXform(ready, xf) : ready;
       mat.needsUpdate = true;
     }, priority);
-    if (t) { mat.map = t; mat.needsUpdate = true; }
+    if (t && !mat.map) { mat.map = t; mat.needsUpdate = true; }
   } else {
     mat.color.set(untexturedPrimColor(shape));
   }
@@ -2460,15 +2557,18 @@ function upsertObject(msg) {
       // boxes here six materials -- which disqualified every one of them from
       // instancing for no reason.
       const faceColors = msg.faceColors || [];
+      const faceXf = msg.faceTexTransforms || [];
       const distinctTex = new Set(texIds.filter(Boolean));
       // Faces can also differ by colour alone -- same texture, one face made
       // translucent -- so that splits a box into per-face materials too.
       const distinctCol = new Set(faceColors.filter(Boolean).map(c => c.join(',')));
       if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1)) {
         materials = [0, 1, 2, 3, 4, 5].map(i =>
-          makePrimMaterial(texIds[i] || texIds[0] || msg.textureId, null, priority, shape, faceColors[i] || faceColors[0]));
+          makePrimMaterial(texIds[i] || texIds[0] || msg.textureId, null, priority, shape,
+                           faceColors[i] || faceColors[0], faceXf[i] || faceXf[0]));
       } else {
-        materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape, faceColors[0]);
+        materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
+                                     faceColors[0], faceXf[0]);
       }
       const volGeo = hasVolumeFeatures(msg.volumeParams, shape)
         ? buildVolumeGeometry(msg.volumeParams, scale, 'high') : null;
@@ -2543,7 +2643,7 @@ function upsertObject(msg) {
         // Materials are shared and immutable now, so a texture change means
         // moving to the group that already owns that material.
         const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
-                                     (msg.faceColors || [])[0]);
+                                     (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0]);
         const nextKey = instanceKeyFor(msg, shape, mat);
         if (nextKey && nextKey !== mesh.userData._instanceKey) {
           assignInstance(msg.localId, nextKey, shape, mat);
@@ -2592,6 +2692,7 @@ function upsertObject(msg) {
 
   // Parenting for linked sets / seated avatars / attachments
   const parentMeshNow = msg.parentId ? objectMeshes.get(msg.parentId) : null;
+  if (parentMeshNow) prepareParentForChildren(msg.parentId, parentMeshNow);
   const desiredParent = parentMeshNow || scene;
   if (mesh.parent !== desiredParent) desiredParent.add(mesh);
   if (msg.parentId && !parentMeshNow) {
@@ -2652,6 +2753,7 @@ function upsertObject(msg) {
     lastName,
     textureId: msg.textureId,
     textureIds: msg.textureIds,
+    faceTexTransforms: msg.faceTexTransforms || prev?.faceTexTransforms,
     shape: msg.shape,
     particle: msg.particle,
     sculptId: msg.sculptId,
@@ -3124,6 +3226,7 @@ function onLoggedIn(msg) {
   rebuildSelfAvatar(selectedSex, false);
   selfChatName = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
   addChatLine('System', `Logged in as ${msg.firstName} ${msg.lastName}. Click the 3D view to look around. Double-click or T to touch, G to sit.`);
+  if (!window._diagTimer) window._diagTimer = setInterval(sendSceneDiag, 3000);
 }
 
 // --------------------------------------------------------------------
@@ -3721,6 +3824,71 @@ function updatePrimCulling() {
   }
 }
 
+// --------------------------------------------------------------------
+// Client-side scene diagnostic (temporary).
+//
+// A rendering fault -- "my avatar is gone", "there is a giant X here" --
+// cannot be read off the bridge log, which only ever sees what was *sent*,
+// and the browser console isn't reachable from a session working on the
+// server. This ships a compact snapshot of what the browser actually built
+// back over the same websocket, so it lands in /tmp/bridge.log right next to
+// the object traffic that produced it.
+// --------------------------------------------------------------------
+const _diagVec = new THREE.Vector3();
+function meshWorldScale(m) {
+  m.updateWorldMatrix(true, false);
+  return m.getWorldScale(_diagVec).toArray().map(n => +n.toFixed(2));
+}
+function sendSceneDiag() {
+  if (!loggedIn) return;
+  const round1 = (v) => v.toArray().map(n => +n.toFixed(1));
+  const avatars = [];
+  for (const [lid, st] of objectState) {
+    if (!st.isAvatar) continue;
+    const m = objectMeshes.get(lid);
+    avatars.push({
+      lid, name: `${st.firstName || ''} ${st.lastName || ''}`.trim() || null,
+      mesh: !!m, vis: m ? m.visible : null, rdy: m ? !!m.userData.ready : null,
+      kids: m ? m.children.length : 0,
+      // Attachments hang off the avatar group; a giant one is the usual
+      // culprit behind "there's a huge hair wrapped around everything".
+      err: m ? (m.userData.bodyError || null) : null,
+      children: m ? m.children.map(c => ({
+        t: c.type, ws: meshWorldScale(c), geo: c.geometry ? c.geometry.type : null,
+        n: c.geometry && c.geometry.attributes.position ? c.geometry.attributes.position.count : 0,
+        // Size in metres, not scale: a mesh asset bakes its scale into the
+        // geometry, so a giant attachment shows up here and nowhere else.
+        size: c.geometry ? (c.geometry.computeBoundingBox(), c.geometry.boundingBox
+              ? c.geometry.boundingBox.getSize(new THREE.Vector3()).toArray().map(n => +n.toFixed(2)) : null) : null,
+      })) : null,
+      wscale: m ? meshWorldScale(m) : null,
+      parent: m && m.parent ? (m.parent === scene ? 'scene' : `mesh#${m.parent.id}`) : null,
+      pos: m ? round1(m.position) : null,
+      isGroup: m ? !!m.isGroup : null,
+    });
+  }
+  // Whatever is physically biggest -- the thing that would swallow the view.
+  let biggest = null;
+  for (const [lid, m] of objectMeshes) {
+    const ws = meshWorldScale(m);
+    const mag = Math.max(ws[0], ws[1], ws[2]);
+    if (!biggest || mag > biggest.mag) {
+      const st = objectState.get(lid);
+      biggest = { lid, mag: +mag.toFixed(1), wscale: ws, isAvatar: !!st?.isAvatar,
+                  shape: st?.shape || null, pos: round1(m.position) };
+    }
+  }
+  send({ type: 'diag', text: JSON.stringify({
+    build: 'v99.6',
+    self: { pos: round1(selfAvatarMesh.position), wscale: meshWorldScale(selfAvatarMesh),
+            vis: selfAvatarMesh.visible, rdy: !!selfAvatarMesh.userData.ready,
+            err: selfAvatarMesh.userData.bodyError || null,
+            kids: selfAvatarMesh.children.length, inScene: selfAvatarMesh.parent === scene },
+    cam: round1(camera.position), camDist: +camDistance.toFixed(1), mode: cameraMode,
+    objs: objectMeshes.size, avatars, biggest,
+  }) });
+}
+
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
@@ -3911,6 +4079,11 @@ function makeSLBoxGeometry(sx, sy, sz) {
   function addFace(tl, tr, bl, br, normal) {
     const start = pos.length / 3;
     const vts = [tl, tr, bl, br];
+    // tl/tr/bl/br name the corners in SL's own frame; viewed from outside the
+    // prim (SL +X/+Y/-X/-Y all work out the same way) that puts `tl` on the
+    // screen's *right*, so the u coordinates run 1,0,1,0. The 180-degree
+    // rotation a poster shows is a per-face TextureEntry rotation, not
+    // anything this constant can express -- see faceTexTransforms.
     const uvs = [[1,1], [0,1], [1,0], [0,0]];
     for (let i = 0; i < 4; i++) {
       const v = vts[i];
@@ -3920,12 +4093,20 @@ function makeSLBoxGeometry(sx, sy, sz) {
     }
     indices.push(start, start+2, start+1, start+1, start+2, start+3);
   }
-  addFace([px, py, pz], [px, ny, pz], [nx, py, pz], [nx, ny, pz], [0, 0, 1]);
-  addFace([px, ny, nz], [px, py, nz], [nx, ny, nz], [nx, py, nz], [0, 0, -1]);
-  addFace([px, py, pz], [px, ny, pz], [px, py, nz], [px, ny, nz], [1, 0, 0]);
-  addFace([nx, py, pz], [px, py, pz], [nx, py, nz], [px, py, nz], [0, 1, 0]);
-  addFace([nx, ny, pz], [nx, py, pz], [nx, ny, nz], [nx, py, nz], [-1, 0, 0]);
-  addFace([px, ny, pz], [nx, ny, pz], [px, ny, nz], [nx, ny, nz], [0, -1, 0]);
+  // Face order is SL's, not this file's convenience: LLProfile::generate()
+  // (indra/llmath/llvolume.cpp) emits addCap(LL_FACE_PATH_BEGIN) -- the top --
+  // then the four outer sides, then addCap(LL_FACE_PATH_END) for the bottom,
+  // so the caps are TE faces 0 and 5 with the sides between them. The sides
+  // come off genNGon(square, offset -0.375), whose corners land at -135, -45,
+  // +45 and +135 degrees, making side 0 span -Y, then +X, +Y and -X. This file
+  // used to put the bottom at index 1 and -Y at index 5, which swapped those
+  // two faces' textures on every box in the region.
+  addFace([px, py, pz], [px, ny, pz], [nx, py, pz], [nx, ny, pz], [0, 0, 1]);   // 0: top  (+Z)
+  addFace([px, ny, pz], [nx, ny, pz], [px, ny, nz], [nx, ny, nz], [0, -1, 0]);  // 1: side (-Y)
+  addFace([px, py, pz], [px, ny, pz], [px, py, nz], [px, ny, nz], [1, 0, 0]);   // 2: side (+X)
+  addFace([nx, py, pz], [px, py, pz], [nx, py, nz], [px, py, nz], [0, 1, 0]);   // 3: side (+Y)
+  addFace([nx, ny, pz], [nx, py, pz], [nx, ny, nz], [nx, py, nz], [-1, 0, 0]);  // 4: side (-X)
+  addFace([px, ny, nz], [px, py, nz], [nx, ny, nz], [nx, py, nz], [0, 0, -1]);  // 5: bottom (-Z)
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));

@@ -344,6 +344,22 @@ def uuid_to_bytes(s):
     return uuidlib.UUID(s).bytes
 
 
+def attachment_id_from_state(state):
+    """Recover the SL attachment point number from an ObjectUpdate's State
+    byte (indra_constants.h: ATTACHMENT_ID_FROM_STATE / AGENT_ATTACH_MASK).
+
+    An attached prim's State field isn't the point number directly -- it's
+    the number's two nibbles swapped, a wire-format quirk carried over from
+    when State was still doing double duty for other per-shape data (tree
+    species, glow, ...) on objects that were never worn. Un-swapping gives 0
+    for anything that isn't attached (ordinary State bytes don't happen to
+    produce a nonzero swap for the points actually in use), and 1-38+ for a
+    real attachment point (1=Chest, 2=Skull, ... per avatar_lad.xml) that
+    app.js maps to a skeleton joint plus that point's own fixed offset.
+    """
+    return ((state & 0xF0) >> 4) | ((state & 0x0F) << 4)
+
+
 def bytes_to_uuid(b):
     return str(uuidlib.UUID(bytes=b))
 
@@ -1950,6 +1966,10 @@ class Session:
             "isSelf": full_id == self.agent_id,
             "shape": shape,
             "clickAction": click_action,
+            # Meaningless unless this turns out to be parented to an avatar
+            # (app.js is the one that knows that), so always decoded and left
+            # for the client to use or ignore.
+            "attachPoint": attachment_id_from_state(state),
         }
         try:
             extras = self._extract_compressed_extras(b, p)
@@ -2203,7 +2223,7 @@ class Session:
         _log(f"ObjectUpdate full {num_objects} objs")
         for _ in range(num_objects):
             local_id = struct.unpack_from("<I", data, pos)[0]; pos += 4
-            pos += 1  # State
+            state = data[pos]; pos += 1
             full_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
             pos += 4  # CRC
             pcode = data[pos]; pos += 1
@@ -2331,6 +2351,7 @@ class Session:
                 "isAvatar": pcode == PCODE_AVATAR,
                 "isSelf": full_id == self.agent_id,
                 "parentId": parent_id,
+                "attachPoint": attachment_id_from_state(state),
                 "shape": shape,
                 "clickAction": click_action,
                 "textureId": texture_id,

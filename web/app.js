@@ -3,7 +3,7 @@ import * as THREE from './vendor/three.module.js';
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
 // cached/in-memory copy from before a fix.
-console.log('[craftstorm] app.js build: v99.8 (2026-09-04 21:20) - enhancements');
+console.log('[craftstorm] app.js build: v99.9 (2026-09-04 21:45) - enhancements');
 window.addEventListener('error', (e) => {
   console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
 });
@@ -603,6 +603,136 @@ function buildBoneHierarchy(skeletonData) {
   return { root, byName };
 }
 
+// --------------------------------------------------------------------
+// Attachment points -- an "attachment" (a rigid prim/mesh worn on the body,
+// as opposed to the baked clothing textures bakeAvatarTextureCanvas paints
+// on) is not just a linkset child of the avatar. SL positions it relative to
+// a *named point* on the skeleton -- Chest, Right Hand, Spine, ... -- each
+// with its own fixed offset and rotation from that joint, and the object's
+// own reported position/rotation is relative to that point, not to the
+// avatar's root. Without this table, every attachment was childed straight
+// onto the avatar's root Group and its small joint-relative offset was
+// applied as if it were root-relative instead -- landing wherever the root
+// happens to be (often nowhere near the body part it was meant for) rather
+// than on the avatar, which is what "attachments floating at the wrong spot
+// / still sitting on the box that rezzed them" actually was.
+//
+// id -> {joint, pos: [x,y,z] meters in SL's frame, rotDeg: [roll,pitch,yaw]
+// degrees}, transcribed from every <attachment_point> in
+// indra/newview/character/avatar_lad.xml -- the same table every standard
+// SL viewer uses. IDs 31-38 (Center/Top/Bottom/Left/Right) are HUD points
+// parented to the wearer's own screen, not the skeleton; they have no
+// meaning on anyone but the local camera, so they're left out on purpose --
+// callers fall back to the plain avatar-root parenting for those.
+const ATTACHMENT_POINTS = {
+  1:  { joint: 'mChest',          pos: [ 0.15,  0,      -0.1  ], rotDeg: [0,  90, 90] },
+  2:  { joint: 'mHead',           pos: [ 0,     0,       0.15 ], rotDeg: [0,   0, 90] },
+  3:  { joint: 'mCollarLeft',     pos: [ 0,     0,       0.08 ], rotDeg: [0,   0,  0] },
+  4:  { joint: 'mCollarRight',    pos: [ 0,     0,       0.08 ], rotDeg: [0,   0,  0] },
+  5:  { joint: 'mWristLeft',      pos: [ 0,     0.08,   -0.02 ], rotDeg: [0,   0,  0] },
+  6:  { joint: 'mWristRight',     pos: [ 0,    -0.08,   -0.02 ], rotDeg: [0,   0,  0] },
+  7:  { joint: 'mFootLeft',       pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  8:  { joint: 'mFootRight',      pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  9:  { joint: 'mChest',          pos: [-0.15,  0,      -0.1  ], rotDeg: [0, -90, 90] },
+  10: { joint: 'mPelvis',         pos: [ 0,     0,      -0.15 ], rotDeg: [0,   0,  0] },
+  11: { joint: 'mHead',           pos: [ 0.12,  0,       0.001], rotDeg: [0,   0,  0] },
+  12: { joint: 'mHead',           pos: [ 0.12,  0,      -0.04 ], rotDeg: [0,   0,  0] },
+  13: { joint: 'mHead',           pos: [ 0.015, 0.08,    0.017], rotDeg: [0,   0,  0] },
+  14: { joint: 'mHead',           pos: [ 0.015,-0.08,    0.017], rotDeg: [0,   0,  0] },
+  15: { joint: 'mEyeLeft',        pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  16: { joint: 'mEyeRight',       pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  17: { joint: 'mHead',           pos: [ 0.1,   0,       0.05 ], rotDeg: [0,   0,  0] },
+  18: { joint: 'mShoulderRight',  pos: [ 0.01, -0.13,    0.01 ], rotDeg: [0,   0,  0] },
+  19: { joint: 'mElbowRight',     pos: [ 0,    -0.12,    0    ], rotDeg: [0,   0,  0] },
+  20: { joint: 'mShoulderLeft',   pos: [ 0.01,  0.15,   -0.01 ], rotDeg: [0,   0,  0] },
+  21: { joint: 'mElbowLeft',      pos: [ 0,     0.113,   0    ], rotDeg: [0,   0,  0] },
+  22: { joint: 'mHipRight',       pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  23: { joint: 'mHipRight',       pos: [-0.017, 0.041,  -0.310], rotDeg: [0,   0,  0] },
+  24: { joint: 'mKneeRight',      pos: [-0.044,-0.007,  -0.262], rotDeg: [0,   0,  0] },
+  25: { joint: 'mHipLeft',        pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  26: { joint: 'mHipLeft',        pos: [-0.019,-0.034,  -0.310], rotDeg: [0,   0,  0] },
+  27: { joint: 'mKneeLeft',       pos: [-0.044,-0.007,  -0.261], rotDeg: [0,   0,  0] },
+  28: { joint: 'mPelvis',         pos: [ 0.092, 0.0,     0.088], rotDeg: [0,   0,  0] },
+  29: { joint: 'mTorso',          pos: [ 0.104, 0.082,   0.247], rotDeg: [0,   0,  0] },
+  30: { joint: 'mTorso',          pos: [ 0.104,-0.082,   0.247], rotDeg: [0,   0,  0] },
+  39: { joint: 'mNeck',           pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  40: { joint: 'mRoot',           pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  41: { joint: 'mHandRing1Left',  pos: [-0.006, 0.019,  -0.002], rotDeg: [0,   0,  0] },
+  42: { joint: 'mHandRing1Right', pos: [-0.006,-0.019,  -0.002], rotDeg: [0,   0,  0] },
+  43: { joint: 'mTail1',          pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  44: { joint: 'mTail6',          pos: [-0.025, 0,       0    ], rotDeg: [0,   0,  0] },
+  45: { joint: 'mWing4Left',      pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  46: { joint: 'mWing4Right',     pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  47: { joint: 'mFaceJaw',        pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  48: { joint: 'mFaceEar1Left',   pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  49: { joint: 'mFaceEar1Right',  pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  50: { joint: 'mFaceEyeAltLeft', pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  51: { joint: 'mFaceEyeAltRight',pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  52: { joint: 'mFaceTongueTip',  pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  53: { joint: 'mGroin',          pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  54: { joint: 'mHindLimb4Left',  pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+  55: { joint: 'mHindLimb4Right', pos: [ 0,     0,       0    ], rotDeg: [0,   0,  0] },
+};
+
+// Reproduces LLQuaternion::setQuat(roll, pitch, yaw) (indra/llmath/llquaternion.cpp)
+// exactly, rather than trusting THREE.Euler's own axis-order semantics to line
+// up with SL's -- this is the composition avatar_lad.xml's rotation="r p y"
+// attributes are defined against. Returns [x, y, z, w] in SL's own frame;
+// callers still owe it the usual SL->three swap (y and z trade places, y
+// negates) that every other rotation/position in this file goes through.
+function slEulerToQuat(rollDeg, pitchDeg, yawDeg) {
+  const roll = rollDeg * Math.PI / 180 * 0.5, pitch = pitchDeg * Math.PI / 180 * 0.5, yaw = yawDeg * Math.PI / 180 * 0.5;
+  const sx = Math.sin(roll), cx = Math.cos(roll);
+  const sy = Math.sin(pitch), cy = Math.cos(pitch);
+  const sz = Math.sin(yaw), cz = Math.cos(yaw);
+  return [
+    sx * cy * cz + cx * sy * sz,
+    cx * sy * cz - sx * cy * sz,
+    cx * cy * sz + sx * sy * cz,
+    cx * cy * cz - sx * sy * sz,
+  ]; // [x, y, z, w]
+}
+
+// One pivot Object3D per (avatar, attachment point) -- the standard viewer's
+// LLViewerJointAttachment: a fixed offset hanging off the named joint, which
+// the actual worn object(s) then sit under at *their own* reported local
+// offset. Shared so two things worn on the same point don't each bake a
+// separate copy of the point's own transform.
+const attachPivots = new Map(); // "avatarLocalId:attachPointId" -> THREE.Object3D
+function getAttachPivot(avatarLocalId, avatarMesh, attachPoint) {
+  const key = `${avatarLocalId}:${attachPoint}`;
+  const existing = attachPivots.get(key);
+  if (existing) return existing;
+  const info = ATTACHMENT_POINTS[attachPoint];
+  const bone = info && avatarMesh.userData.bones && avatarMesh.userData.bones.get(info.joint);
+  if (!bone) return null;   // unknown point (HUD, unmapped) or bones not built yet
+  const pivot = new THREE.Object3D();
+  pivot.position.copy(simToThree(info.pos));
+  const q = slEulerToQuat(info.rotDeg[0], info.rotDeg[1], info.rotDeg[2]);
+  pivot.quaternion.set(q[0], q[2], -q[1], q[3]);
+  bone.add(pivot);
+  attachPivots.set(key, pivot);
+  return pivot;
+}
+
+// Called once an avatar's real skinned body (and so its bones) finishes
+// building. Any attachment that arrived earlier -- the common case, since
+// the body is fetched async while attachments can land in the very same
+// burst -- was parked directly on the avatar's root as a stopgap; this moves
+// each one onto its proper joint pivot now that one exists. The object's own
+// local position/rotation don't change: they were always meant to be
+// relative to the attachment point, not the root, so only the container
+// was ever wrong.
+function rehomeAttachments(avatarLocalId, avatarMesh) {
+  for (const [lid, st] of objectState) {
+    if (st.isAvatar || st.parentId !== avatarLocalId || !st.attachPoint) continue;
+    const pivot = getAttachPivot(avatarLocalId, avatarMesh, st.attachPoint);
+    if (!pivot) continue;
+    const child = objectMeshes.get(lid);
+    if (child && child.parent !== pivot) pivot.add(child);
+  }
+}
+
 // Client-Side Avatar Texture Baker: bakes high quality clothing + skin onto HTML5 canvas
 function bakeAvatarTextureCanvas(type, sex = 'U') {
   sex = (sex || 'U').toUpperCase();
@@ -843,7 +973,7 @@ function getDefaultAvatarTexture(type, sex = 'U') {
   return tex;
 }
 
-function makeAvatarMesh(skinColor, sex = 'U') {
+function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
   const group = new THREE.Group();
   sex = (sex || 'U').toUpperCase();
   if (!['M','F','U'].includes(sex)) sex = 'U';
@@ -950,6 +1080,10 @@ function makeAvatarMesh(skinColor, sex = 'U') {
     ud.rootBone = root;
     ud.bodyError = null;
     ud.ready = true;
+    // Bones didn't exist until this line, so anything this avatar wears that
+    // arrived before now (very likely -- see rehomeAttachments) is still
+    // sitting on the plain root fallback. Move it onto its real joint pivot.
+    if (onBodyReady) onBodyReady();
   }).catch((err) => {
     // Retry a couple of times before giving up: the assets are static and
     // local, so a failure here is a blip, not a verdict, and an avatar that
@@ -2583,7 +2717,7 @@ function upsertObject(msg) {
   let mesh = objectMeshes.get(msg.localId);
   if (!mesh) {
     if (isAvatar) {
-      mesh = makeAvatarMesh(0xe0a878, 'U');
+      mesh = makeAvatarMesh(0xe0a878, 'U', () => rehomeAttachments(msg.localId, mesh));
       avatarMeshByFullId.set(msg.fullId, mesh);
       const cachedTex = avatarTexByFullId.get(msg.fullId);
       if (cachedTex) applyBakedTextures(mesh, cachedTex);
@@ -2735,7 +2869,19 @@ function upsertObject(msg) {
   // Parenting for linked sets / seated avatars / attachments
   const parentMeshNow = msg.parentId ? objectMeshes.get(msg.parentId) : null;
   if (parentMeshNow) prepareParentForChildren(msg.parentId, parentMeshNow);
-  const desiredParent = parentMeshNow || scene;
+  // A worn object's parent is technically the avatar, but SL positions it
+  // relative to a named attachment point on the skeleton (Chest, Right
+  // Hand, ...), not the avatar's root -- see the ATTACHMENT_POINTS table.
+  // Route it through that point's pivot instead of straight onto the root
+  // whenever one is resolvable; getAttachPivot returns null (falling back
+  // to the plain root, same as any other linked child) for an unmapped
+  // point or when the avatar's bones haven't finished building yet, in
+  // which case rehomeAttachments moves it once they do.
+  let desiredParent = parentMeshNow || scene;
+  if (parentMeshNow && !isAvatar && msg.attachPoint && objectState.get(msg.parentId)?.isAvatar) {
+    const pivot = getAttachPivot(msg.parentId, parentMeshNow, msg.attachPoint);
+    if (pivot) desiredParent = pivot;
+  }
   if (mesh.parent !== desiredParent) desiredParent.add(mesh);
   if (msg.parentId && !parentMeshNow) {
     if (!pendingChildren.has(msg.parentId)) pendingChildren.set(msg.parentId, new Set());
@@ -2786,6 +2932,10 @@ function upsertObject(msg) {
     pcode: msg.pcode,
     isAvatar,
     isSelf: msg.isSelf,
+    // Both needed by rehomeAttachments to find, after the fact, everything
+    // parented to a given avatar that's waiting on its joint pivot.
+    parentId: msg.parentId || 0,
+    attachPoint: typeof msg.attachPoint === 'number' ? msg.attachPoint : (prev?.attachPoint || 0),
     clickAction: msg.clickAction !== undefined ? msg.clickAction : (prev?.clickAction || 0),
     name,
     desc,
@@ -2861,6 +3011,12 @@ function killObject(localId) {
   }
   const st = objectState.get(localId);
   if (st?.fullId) avatarMeshByFullId.delete(st.fullId);
+  // The pivots themselves already left the scene with the rest of this
+  // avatar's mesh tree (removed above); this just stops attachPivots from
+  // holding onto them forever.
+  if (st?.isAvatar) {
+    for (const key of attachPivots.keys()) if (key.startsWith(`${localId}:`)) attachPivots.delete(key);
+  }
   const ns = avatarNameSprites.get(localId);
   if (ns) { scene.remove(ns.sprite); ns.sprite.material.map.dispose(); ns.sprite.material.dispose(); avatarNameSprites.delete(localId); }
   objectState.delete(localId);
@@ -3930,7 +4086,7 @@ function sendSceneDiag() {
     }
   }
   send({ type: 'diag', text: JSON.stringify({
-    build: 'v99.8',
+    build: 'v99.9',
     self: { pos: round1(selfAvatarMesh.position), wscale: meshWorldScale(selfAvatarMesh),
             vis: selfAvatarMesh.visible, rdy: !!selfAvatarMesh.userData.ready,
             err: selfAvatarMesh.userData.bodyError || null,

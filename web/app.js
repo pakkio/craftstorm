@@ -1019,8 +1019,7 @@ function rebuildSelfAvatar(sex, preserveServerBake = false) {
   selfAvatarMesh.traverse(n => {
     if (n.geometry && !n.geometry.userData.shared) n.geometry.dispose();
     if (n.material) {
-      if (Array.isArray(n.material)) n.material.forEach(m => m.dispose());
-      else n.material.dispose();
+      disposePrimMaterial(n.material);
     }
   });
   selfAvatarMesh = makeAvatarMesh(0x4a90d9, sex);
@@ -1395,6 +1394,113 @@ function buildSculptGeometry(imgData, width, height, sculptType, sculptFlags, sc
   return geom;
 }
 
+// --------------------------------------------------------------------
+// Persistent geometry cache (IndexedDB).
+//
+// Sculpt geometry is built in the browser by walking every pixel of the
+// sculpt map, so it is the one expensive step the bridge's disk caches cannot
+// remove -- they persist the *texture*, but each reload still re-runs the
+// displacement. sculptGeoCache is per-page, so a refresh rebuilt all 274
+// sculpts from scratch. Vertex buffers are typed arrays and therefore
+// structured-cloneable, so they can go straight into IndexedDB.
+//
+// Eviction matches the bridge: 7 days since last *use*, with the stamp
+// refreshed on every hit, so geometry you keep looking at never ages out.
+// --------------------------------------------------------------------
+const GEO_DB_NAME = 'craftstorm-geo';
+const GEO_STORE = 'sculpts';
+const GEO_VERSION = 1;          // bump when buildSculptGeometry's output changes
+const GEO_MAX_AGE_MS = 7 * 86400 * 1000;
+let geoDbPromise = null;
+
+function geoDb() {
+  if (geoDbPromise) return geoDbPromise;
+  geoDbPromise = new Promise((resolve) => {
+    let req;
+    try { req = indexedDB.open(GEO_DB_NAME, 1); } catch { return resolve(null); }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(GEO_STORE)) db.createObjectStore(GEO_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    // Private-browsing and disabled-storage modes both reject here; the cache
+    // is an optimisation, so degrade to rebuilding rather than failing.
+    req.onerror = () => resolve(null);
+  });
+  return geoDbPromise;
+}
+
+async function geoDbGet(key) {
+  const db = await geoDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    let req;
+    try { req = db.transaction(GEO_STORE, 'readonly').objectStore(GEO_STORE).get(key); }
+    catch { return resolve(null); }
+    req.onsuccess = () => {
+      const rec = req.result;
+      if (!rec || rec.v !== GEO_VERSION) return resolve(null);
+      resolve(rec);
+    };
+    req.onerror = () => resolve(null);
+  });
+}
+
+function geoDbPut(key, rec) {
+  geoDb().then((db) => {
+    if (!db) return;
+    try { db.transaction(GEO_STORE, 'readwrite').objectStore(GEO_STORE).put(rec, key); }
+    catch { /* quota or storage disabled -- rebuilding still works */ }
+  });
+}
+
+async function geoDbSweep() {
+  const db = await geoDb();
+  if (!db) return;
+  const cutoff = Date.now() - GEO_MAX_AGE_MS;
+  try {
+    const store = db.transaction(GEO_STORE, 'readwrite').objectStore(GEO_STORE);
+    const req = store.openCursor();
+    let removed = 0;
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (!cur) {
+        if (removed) console.log(`[craftstorm] geo cache: evicted ${removed} entries unused for 7 days`);
+        return;
+      }
+      const rec = cur.value;
+      if (!rec || rec.v !== GEO_VERSION || !rec.used || rec.used < cutoff) { cur.delete(); removed++; }
+      cur.continue();
+    };
+  } catch { /* nothing to sweep */ }
+}
+
+function geometryToRecord(geo) {
+  const a = geo.attributes;
+  return {
+    v: GEO_VERSION,
+    used: Date.now(),
+    pos: a.position ? a.position.array : null,
+    norm: a.normal ? a.normal.array : null,
+    uv: a.uv ? a.uv.array : null,
+    idx: geo.index ? geo.index.array : null,
+  };
+}
+
+function recordToGeometry(rec) {
+  if (!rec || !rec.pos) return null;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(rec.pos, 3));
+  if (rec.norm) geo.setAttribute('normal', new THREE.BufferAttribute(rec.norm, 3));
+  if (rec.uv) geo.setAttribute('uv', new THREE.BufferAttribute(rec.uv, 2));
+  if (rec.idx) geo.setIndex(new THREE.BufferAttribute(rec.idx, 1));
+  if (!rec.norm) geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+geoDbSweep();
+
 function applySculptToMesh(mesh, sculptId, sculptType, sculptFlags, scale, lod = false) {
   if (!sculptId || sculptId === '00000000-0000-0000-0000-000000000000') return;
   const detailKey = lod ? 'low' : 'high';
@@ -1406,6 +1512,25 @@ function applySculptToMesh(mesh, sculptId, sculptType, sculptFlags, scale, lod =
     return;
   }
 
+  // Try the persistent cache before paying for the sculpt-map walk again.
+  // A miss falls through to the original image path on the next tick.
+  geoDbGet(cacheKey).then((rec) => {
+    if (sculptGeoCache.has(cacheKey)) return;   // built while we were waiting
+    const geo = recordToGeometry(rec);
+    if (geo) {
+      sculptGeoCache.set(cacheKey, geo.clone());
+      geoDbPut(cacheKey, { ...rec, used: Date.now() });  // refresh last-use stamp
+      if (mesh.parent) {
+        mesh.geometry.dispose();
+        mesh.geometry = geo;
+      }
+      return;
+    }
+    startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale);
+  });
+}
+
+function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
   if (!pendingSculptFetches.has(sculptId)) {
     pendingSculptFetches.set(sculptId, new Set());
     const img = new Image();
@@ -1427,6 +1552,7 @@ function applySculptToMesh(mesh, sculptId, sculptType, sculptFlags, scale, lod =
         const geo = buildSculptGeometry(imgData, canvas.width, canvas.height, sculptType, sculptFlags, targetScale, targetLod);
         const k = `${sculptId}:${sculptType}:${sculptFlags}:${targetScale[0].toFixed(2)},${targetScale[1].toFixed(2)},${targetScale[2].toFixed(2)}:${targetLod ? 'low' : 'high'}`;
         sculptGeoCache.set(k, geo.clone());
+        geoDbPut(k, geometryToRecord(geo));  // survives the next reload
         targetMesh.geometry.dispose();
         targetMesh.geometry = geo;
       }
@@ -1518,8 +1644,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
       const tid = textureIds[faceIdx] || textureIds[0];
       return makePrimMaterial(tid, null, priority, 'mesh');
     });
-    if (Array.isArray(mesh.material)) mesh.material.forEach(m => m.dispose());
-    else if (mesh.material) mesh.material.dispose();
+    disposePrimMaterial(mesh.material);
     mesh.material = mats.length === 1 ? mats[0] : mats;
     mesh.userData._isMeshAsset = true;
   }
@@ -1552,8 +1677,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
             const tid = targetTexIds[faceIdx] || targetTexIds[0];
             return makePrimMaterial(tid, null, priority, 'mesh');
           });
-          if (Array.isArray(targetMesh.material)) targetMesh.material.forEach(m => m.dispose());
-          else if (targetMesh.material) targetMesh.material.dispose();
+          disposePrimMaterial(targetMesh.material);
           targetMesh.material = mats.length === 1 ? mats[0] : mats;
           targetMesh.userData._isMeshAsset = true;
         }
@@ -1655,23 +1779,195 @@ function resolveObjectShape(st) {
   return st?.shape || 'box';
 }
 
+// Materials were allocated fresh per object *and* per box face -- ~2000 distinct
+// MeshStandardMaterials for ~1350 prims, each its own shader binding and state
+// change, even when several hundred of them resolved to the identical texture.
+// Textures were already shared via textureCache; this shares the material that
+// wraps them. It is also what makes instancing possible at all: InstancedMesh
+// requires every instance to use one material.
+//
+// Sharing is only safe because nothing mutates a prim material per object --
+// there is no hover/select tint. The two things that do vary (the untextured
+// tree/grass/rock colours, and a texture arriving later) are both folded into
+// the cache key, so a change swaps the material rather than mutating a shared one.
+const primMaterialCache = new Map();
+
+// Mirrors the existing geometry.userData.shared convention: a cached material
+// outlives any single prim, so killing one object must not dispose it out from
+// under the hundreds still drawing with it.
+function disposePrimMaterial(m) {
+  if (!m) return;
+  if (Array.isArray(m)) { m.forEach(disposePrimMaterial); return; }
+  if (m.userData && m.userData.shared) return;
+  m.dispose();
+}
+
+function untexturedPrimColor(shape) {
+  if (shape === 'tree' || shape === 'grass') return 0x3e7a44;
+  if (shape === 'rock') return 0x7e7873;
+  return 0xcccccc;
+}
+
 function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape) {
   const tid = faceTextureId || defaultTextureId;
+  const key = tid ? `t:${tid}` : `c:${untexturedPrimColor(shape).toString(16)}`;
+  const cached = primMaterialCache.get(key);
+  if (cached) {
+    // Re-assert priority so a shared material still gets its texture bumped up
+    // the fetch queue when a closer object asks for it.
+    if (tid) loadTexture(tid, null, priority);
+    return cached;
+  }
   const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.02, side: THREE.DoubleSide });
   if (tid) {
     const t = loadTexture(tid, null, priority);
     if (t) { mat.map = t; mat.needsUpdate = true; mat.transparent = true; mat.alphaTest = 0.05; }
   } else {
-    if (shape === 'tree' || shape === 'grass') {
-      mat.color.set(0x3e7a44);
-    } else if (shape === 'rock') {
-      mat.color.set(0x7e7873);
-    } else {
-      mat.color.set(0xcccccc);
-    }
+    mat.color.set(untexturedPrimColor(shape));
   }
+  mat.userData.shared = true;  // dispose-guards must never free this
+  primMaterialCache.set(key, mat);
   return mat;
 }
+
+// --------------------------------------------------------------------
+// Instanced prims
+//
+// Measured on Nexus at 256m: 1354 visible objects collapse to 270 distinct
+// (shape, texture) pairs, so ~80% of draw calls are redundant. InstancedMesh
+// needs every instance to share one geometry and one material -- the material
+// cache above gives the second half, and unit geometry plus a per-instance
+// matrix gives the first, which is exact for every shape makePrimGeometry
+// builds at unit size and then geo.scale()s. torus/ring/tube derive their
+// radius from min(sx,sz) so they are not a separable scale, and
+// tree/grass/rock/mesh use bespoke generators -- all excluded.
+//
+// Each instanced prim keeps a lightweight proxy Mesh in objectMeshes so every
+// existing code path (linkset parenting, terse-update movement, raycast
+// picking, kill) keeps working untouched; the proxy carries the *shared* unit
+// geometry and is sized by its own .scale, so it costs no extra geometry.
+// The proxy is parked on PROXY_LAYER instead of visible=false: the renderer's
+// projectObject returns early on an invisible object and would take its
+// children -- non-instanced mesh/sculpt child prims -- down with it, whereas a
+// layer miss skips only the proxy itself and still recurses into children.
+// --------------------------------------------------------------------
+const PROXY_LAYER = 1;
+const INSTANCEABLE_SHAPES = new Set([
+  'box', 'cylinder', 'sphere', 'sphere_hemi', 'cone', 'cone_hemi',
+  'cylinder_hemi', 'prism', 'pyramid', 'tetrahedron',
+]);
+const unitGeometryCache = new Map();
+const instanceGroups = new Map();   // key -> group
+const instanceOf = new Map();       // localId -> { group, index }
+const _proxyMaterial = new THREE.MeshBasicMaterial({ visible: false });
+
+function unitPrimGeometry(shape) {
+  let geo = unitGeometryCache.get(shape);
+  if (geo) return geo;
+  // Same primitives makePrimGeometry uses, left at unit size.
+  const segs = 16, rings = 12;
+  switch (shape) {
+    case 'cylinder': geo = new THREE.CylinderGeometry(0.5, 0.5, 1, segs); break;
+    case 'sphere': geo = new THREE.SphereGeometry(0.5, segs, rings); break;
+    case 'sphere_hemi': geo = new THREE.SphereGeometry(0.5, segs, rings, 0, Math.PI * 2, 0, Math.PI / 2); break;
+    case 'prism': geo = new THREE.CylinderGeometry(0.5, 0.5, 1, 3); break;
+    case 'pyramid': geo = new THREE.CylinderGeometry(0, 0.7071, 1, 4); break;
+    case 'tetrahedron': geo = new THREE.CylinderGeometry(0, 0.577, 1, 3); break;
+    case 'cone': geo = new THREE.ConeGeometry(0.5, 1, segs); break;
+    case 'cone_hemi': geo = new THREE.ConeGeometry(0.5, 1, segs, 1, false, 0, Math.PI); break;
+    case 'cylinder_hemi': geo = new THREE.CylinderGeometry(0.5, 0.5, 1, segs, 1, false, 0, Math.PI); break;
+    default: geo = new THREE.BoxGeometry(1, 1, 1); break;
+  }
+  geo.userData.shared = true;  // dispose-guards must never free this
+  unitGeometryCache.set(shape, geo);
+  return geo;
+}
+
+// Escape hatch: load with ?noinstancing to fall back to one mesh per prim.
+const INSTANCING_ENABLED = !/[?&]noinstancing\b/.test(location.search);
+
+function instanceKeyFor(msg, shape, material) {
+  if (!INSTANCING_ENABLED) return null;
+  if (!INSTANCEABLE_SHAPES.has(shape)) return null;
+  if (msg.sculptId || msg.isMesh) return null;            // own geometry, loaded async
+  if (msg.light || msg.text || msg.flexible || msg.particle) return null;
+  if (Array.isArray(material)) return null;               // per-face textures
+  return `${shape}|${material.uuid}`;
+}
+
+function growInstanceGroup(group, needed) {
+  let cap = group.capacity || 0;
+  while (cap < needed) cap = cap ? cap * 2 : 64;
+  if (cap === group.capacity) return;
+  const next = new THREE.InstancedMesh(group.geometry, group.material, cap);
+  next.castShadow = true;
+  next.receiveShadow = true;
+  next.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  next.count = cap;
+  if (group.mesh) {
+    next.instanceMatrix.array.set(group.mesh.instanceMatrix.array);
+    scene.remove(group.mesh);
+    group.mesh.dispose();
+  }
+  // Slots past the live set must not draw; a zero matrix collapses them.
+  for (let i = group.used || 0; i < cap; i++) next.setMatrixAt(i, _zeroMatrix);
+  next.instanceMatrix.needsUpdate = true;
+  group.mesh = next;
+  group.capacity = cap;
+  scene.add(next);
+}
+
+const _zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+
+function assignInstance(localId, key, shape, material) {
+  const existing = instanceOf.get(localId);
+  if (existing && existing.group.key === key) return existing;
+  if (existing) releaseInstance(localId);
+  let group = instanceGroups.get(key);
+  if (!group) {
+    group = { key, geometry: unitPrimGeometry(shape), material, mesh: null,
+              capacity: 0, used: 0, free: [], idByIndex: [] };
+    instanceGroups.set(key, group);
+  }
+  const index = group.free.length ? group.free.pop() : group.used++;
+  growInstanceGroup(group, group.used);
+  group.idByIndex[index] = localId;
+  const rec = { group, index };
+  instanceOf.set(localId, rec);
+  return rec;
+}
+
+function releaseInstance(localId) {
+  const rec = instanceOf.get(localId);
+  if (!rec) return;
+  rec.group.mesh?.setMatrixAt(rec.index, _zeroMatrix);
+  if (rec.group.mesh) rec.group.mesh.instanceMatrix.needsUpdate = true;
+  rec.group.idByIndex[rec.index] = undefined;
+  rec.group.free.push(rec.index);
+  instanceOf.delete(localId);
+}
+
+// The proxy's world matrix is the single source of truth, so linkset parenting
+// and terse-update movement need no special handling here.
+function syncInstanceMatrices() {
+  const touched = new Set();
+  for (const [localId, rec] of instanceOf) {
+    const proxy = objectMeshes.get(localId);
+    if (!proxy || !rec.group.mesh) continue;
+    proxy.updateWorldMatrix(true, false);
+    rec.group.mesh.setMatrixAt(rec.index, proxy.matrixWorld);
+    touched.add(rec.group);
+  }
+  for (const g of touched) {
+    g.mesh.instanceMatrix.needsUpdate = true;
+    g.mesh.computeBoundingSphere();
+  }
+}
+
+// Profiling hook: lets a headless run report how much of the scene actually
+// instanced, instead of inferring it from draw-call totals.
+window.__craftstorm = { instanceOf, instanceGroups, objectMeshes, objectState,
+                        primMaterialCache, INSTANCEABLE_SHAPES };
 
 function makePrimGeometry(shape, scale, detail = 'high') {
   const sx = Math.max(scale[0], 0.05), sy = Math.max(scale[2], 0.05), sz = Math.max(scale[1], 0.05);
@@ -1792,19 +2088,35 @@ function upsertObject(msg) {
     } else {
       const shape = resolveObjectShape(msg);
       const scale = msg.scale || [1,1,1];
-      const geom = makePrimGeometry(shape, scale);
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
       const priority = textureDistancePriority(simToThree(msg.pos));
       let materials;
-      if (shape === 'box' && texIds.length > 1) {
+      // A box only needs the six-material array when its faces genuinely
+      // differ. The sim sends a full per-face TextureEntry even when every
+      // face carries the same id, and branching on length alone gave all 282
+      // boxes here six materials -- which disqualified every one of them from
+      // instancing for no reason.
+      const distinctTex = new Set(texIds.filter(Boolean));
+      if (shape === 'box' && distinctTex.size > 1) {
         materials = [0,1,2,3,4,5].map(i => makePrimMaterial(texIds[i] || texIds[0], null, priority, shape));
       } else {
         const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape);
         materials = mat;
       }
-      mesh = new THREE.Mesh(geom, materials);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
+      const instKey = instanceKeyFor(msg, shape, materials);
+      if (instKey) {
+        // Proxy: shared unit geometry sized by .scale, so it still raycasts as
+        // the real shape but adds no geometry and no draw call of its own.
+        mesh = new THREE.Mesh(unitPrimGeometry(shape), _proxyMaterial);
+        mesh.scale.set(Math.max(scale[0], 0.05), Math.max(scale[2], 0.05), Math.max(scale[1], 0.05));
+        mesh.layers.set(PROXY_LAYER);
+        mesh.userData._instanceKey = instKey;
+        assignInstance(msg.localId, instKey, shape, materials);
+      } else {
+        mesh = new THREE.Mesh(makePrimGeometry(shape, scale), materials);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+      }
       mesh.userData._shape = shape;
       mesh.userData._scale = scale;
       mesh.userData._detail = 'high';
@@ -1819,7 +2131,12 @@ function upsertObject(msg) {
     const newKey = `${shape}:${msg.scale[0].toFixed(3)},${msg.scale[1].toFixed(3)},${msg.scale[2].toFixed(3)}:${detail}`;
     mesh.userData._shape = shape;
     mesh.userData._scale = msg.scale;
-    if (prevScale !== newKey) {
+    if (mesh.userData._instanceKey) {
+      // Instanced: geometry is the shared unit mesh, so resizing is just the
+      // proxy's own scale -- syncInstanceMatrices carries it to the instance.
+      mesh.scale.set(Math.max(msg.scale[0], 0.05), Math.max(msg.scale[2], 0.05), Math.max(msg.scale[1], 0.05));
+      mesh.userData._scaleKey = newKey;
+    } else if (prevScale !== newKey) {
       if (mesh.userData._isMeshAsset && mesh.userData._meshId) {
         applyMeshAssetToMesh(mesh, mesh.userData._meshId, msg.scale, mesh.userData._textureIds);
       } else if (!mesh.userData._isMeshAsset) {
@@ -1837,7 +2154,16 @@ function upsertObject(msg) {
     if (msg.textureIds || msg.textureId) {
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
       const priority = textureDistancePriority(mesh.position);
-      if (Array.isArray(mesh.material)) {
+      if (mesh.userData._instanceKey) {
+        // Materials are shared and immutable now, so a texture change means
+        // moving to the group that already owns that material.
+        const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape);
+        const nextKey = instanceKeyFor(msg, shape, mat);
+        if (nextKey && nextKey !== mesh.userData._instanceKey) {
+          assignInstance(msg.localId, nextKey, shape, mat);
+          mesh.userData._instanceKey = nextKey;
+        }
+      } else if (Array.isArray(mesh.material)) {
         mesh.material.forEach((m, i) => {
           const tid = texIds[i] || texIds[0];
           if (tid) {
@@ -1957,11 +2283,12 @@ function applyAvatarTextures(msg) {
 }
 
 function killObject(localId) {
+  releaseInstance(localId);
   const mesh = objectMeshes.get(localId);
   if (mesh) {
     if (mesh.parent) mesh.parent.remove(mesh);
     // avatar body-part geometries are shared across instances -- never free them here
-    mesh.traverse((n) => { if (n.geometry && !n.geometry.userData.shared) n.geometry.dispose(); if (n.material) { if (Array.isArray(n.material)) n.material.forEach(m=>m.dispose()); else n.material.dispose(); } });
+    mesh.traverse((n) => { if (n.geometry && !n.geometry.userData.shared) n.geometry.dispose(); if (n.material) disposePrimMaterial(n.material); });
     objectMeshes.delete(localId);
   }
   const st = objectState.get(localId);
@@ -2280,7 +2607,29 @@ loginForm.addEventListener('submit', async (e) => {
     startY,
     startZ,
   });
+  // The bridge gates which objects it streams by distance, so tell it what the
+  // slider is set to before the region starts arriving.
+  sendDrawDistance();
 });
+
+// Draw distance: the bridge holds back anything further than this and releases
+// what is left nearest-first, so this is a live streaming budget rather than a
+// render-side fog setting. Dragging it down also kills objects already sent.
+const drawDistanceInput = document.getElementById('draw-distance');
+const drawDistanceValue = document.getElementById('draw-distance-value');
+
+function sendDrawDistance() {
+  const meters = Number(drawDistanceInput.value);
+  drawDistanceValue.textContent = `${meters}m`;
+  send({ type: 'set_draw_distance', meters });
+}
+
+drawDistanceInput.addEventListener('input', () => {
+  drawDistanceValue.textContent = `${drawDistanceInput.value}m`;
+});
+// Only push on release: every change restreams the scene, and firing that on
+// each pixel of drag would queue hundreds of full rebuilds.
+drawDistanceInput.addEventListener('change', sendDrawDistance);
 
 // Prefill (and, if enough is present, auto-submit) the login form from URL
 // query params, e.g.:
@@ -2614,6 +2963,7 @@ renderer.domElement.addEventListener('click', (e) => {
 function pickObject() {
   const uv = useMousePick && document.pointerLockElement !== renderer.domElement ? mouseUV : new THREE.Vector2(0,0);
   raycaster.setFromCamera(uv, camera);
+  raycaster.layers.enable(PROXY_LAYER);  // instanced prims pick via their proxy
   raycaster.far = TOUCH_RANGE;
   const entries = [...objectMeshes.entries()];
   const hit = raycaster.intersectObjects(entries.map(([, m]) => m), true);
@@ -2736,6 +3086,7 @@ let frameCount = 0;
 // call, so duplicating it here would only cost CPU without changing what
 // actually gets drawn.
 function updatePrimCulling() {
+  syncInstanceMatrices();
   for (const [lid, mesh] of objectMeshes) {
     const st = objectState.get(lid);
     if (st?.isAvatar) continue;
@@ -2745,6 +3096,15 @@ function updatePrimCulling() {
       continue;
     }
     const dist = mesh.position.distanceTo(playerPos);
+    if (mesh.userData._instanceKey) {
+      // The proxy is never drawn (it is off the camera's layer) and the
+      // instance is not hidden by it, so .visible must stay true here: turning
+      // it off would stop projectObject recursing and take any non-instanced
+      // mesh/sculpt child prims down with it. Distance is already gated by the
+      // bridge, and shared unit geometry has no LOD to swap.
+      mesh.visible = true;
+      continue;
+    }
     mesh.visible = dist <= DRAW_DISTANCE;
     if (mesh.userData._isMeshAsset || mesh.userData._meshId) continue;
     const shape = mesh.userData._shape;

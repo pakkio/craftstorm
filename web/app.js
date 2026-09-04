@@ -1933,7 +1933,7 @@ function unitPrimGeometry(shape) {
     case 'cone': geo = new THREE.ConeGeometry(0.5, 1, segs); break;
     case 'cone_hemi': geo = new THREE.ConeGeometry(0.5, 1, segs, 1, false, 0, Math.PI); break;
     case 'cylinder_hemi': geo = new THREE.CylinderGeometry(0.5, 0.5, 1, segs, 1, false, 0, Math.PI); break;
-    default: geo = new THREE.BoxGeometry(1, 1, 1); break;
+    default: geo = makeSLBoxGeometry(1, 1, 1); break;
   }
   geo.userData.shared = true;  // dispose-guards must never free this
   unitGeometryCache.set(shape, geo);
@@ -2419,7 +2419,7 @@ function makePrimGeometry(shape, scale, detail = 'high') {
         geo.scale(sx, sy, sz);
         return geo;
       }
-      return new THREE.BoxGeometry(sx, sy, sz);
+      return makeSLBoxGeometry(sx, sy, sz);
     }
     case 'sculpt': {
       const geo = new THREE.SphereGeometry(0.5, segs, rings);
@@ -2427,7 +2427,7 @@ function makePrimGeometry(shape, scale, detail = 'high') {
       return geo;
     }
     default: {
-      return new THREE.BoxGeometry(sx, sy, sz);
+      return makeSLBoxGeometry(sx, sy, sz);
     }
   }
 }
@@ -2465,7 +2465,7 @@ function upsertObject(msg) {
       // translucent -- so that splits a box into per-face materials too.
       const distinctCol = new Set(faceColors.filter(Boolean).map(c => c.join(',')));
       if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1)) {
-        materials = [2, 4, 0, 5, 1, 3].map(i =>
+        materials = [0, 1, 2, 3, 4, 5].map(i =>
           makePrimMaterial(texIds[i] || texIds[0] || msg.textureId, null, priority, shape, faceColors[i] || faceColors[0]));
       } else {
         materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape, faceColors[0]);
@@ -3902,3 +3902,34 @@ function animate() {
   renderer.render(scene, camera);
 }
 animate();
+
+function makeSLBoxGeometry(sx, sy, sz) {
+  const geo = new THREE.BufferGeometry();
+  const px = sx/2, py = sy/2, pz = sz/2;
+  const nx = -px, ny = -py, nz = -pz;
+  const pos = [], norm = [], uv = [], indices = [];
+  function addFace(tl, tr, bl, br, normal) {
+    const start = pos.length / 3;
+    const vts = [tl, tr, bl, br];
+    const uvs = [[0,1], [1,1], [0,0], [1,0]];
+    for (let i = 0; i < 4; i++) {
+      const v = vts[i];
+      pos.push(v[0], v[2], -v[1]);
+      norm.push(normal[0], normal[2], -normal[1]);
+      uv.push(uvs[i][0], uvs[i][1]);
+    }
+    indices.push(start, start+2, start+1, start+1, start+2, start+3);
+  }
+  addFace([px, py, pz], [px, ny, pz], [nx, py, pz], [nx, ny, pz], [0, 0, 1]);
+  addFace([px, ny, nz], [px, py, nz], [nx, ny, nz], [nx, py, nz], [0, 0, -1]);
+  addFace([px, py, pz], [px, ny, pz], [px, py, nz], [px, ny, nz], [1, 0, 0]);
+  addFace([nx, py, pz], [px, py, pz], [nx, py, nz], [px, py, nz], [0, 1, 0]);
+  addFace([nx, ny, pz], [nx, py, pz], [nx, ny, nz], [nx, py, nz], [-1, 0, 0]);
+  addFace([px, ny, pz], [nx, ny, pz], [px, ny, nz], [nx, ny, nz], [0, -1, 0]);
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(indices);
+  for(let i=0; i<6; i++) geo.addGroup(i*6, 6, i);
+  return geo;
+}

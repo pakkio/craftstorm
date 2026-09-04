@@ -45,6 +45,20 @@
   #chatbar input { flex: 1; padding: 8px; border-radius: 6px; border: 1px solid #354; background: rgba(14,20,24,.8); color: #eee; box-sizing: border-box; width: 100%; }
 
   #toolbar { position: absolute; right: 10px; bottom: 12px; display: none; gap: 8px; flex-direction: row; }
+
+  #campad {
+    position: absolute; right: 14px; bottom: 62px; display: none;
+    flex-direction: column; align-items: center; gap: 4px; z-index: 20;
+  }
+  #campad .cam-row { display: flex; gap: 4px; }
+  .cam-btn {
+    width: 34px; height: 30px; border-radius: 6px; border: 1px solid #345;
+    background: rgba(20,28,34,.78); color: #cde; cursor: pointer; font-size: 14px;
+    line-height: 1; display: flex; align-items: center; justify-content: center;
+    user-select: none; touch-action: none;
+  }
+  .cam-btn:hover { background: rgba(30,40,48,.92); }
+  .cam-btn:active { background: #3b8a5e; color: #fff; }
   .tbtn { padding: 8px 12px; border-radius: 6px; border: 1px solid #345; background: rgba(20,28,34,.8); color: #cde; cursor: pointer; font-size: 12px; }
   .tbtn:hover { background: rgba(30,40,48,.9); }
   .tbtn[disabled] { opacity: .4; cursor: not-allowed; }
@@ -135,12 +149,12 @@
 </div>
 
 <div id="hud">
-  <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk (hold to run) &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>Space</b> jump &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
+  <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk &nbsp; <b>Shift</b> run &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>Space</b> jump &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
   <div><b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> set display name &nbsp; Hover or click object: <b>T/E/DoubleClick/RightClick</b> touch, <b>G</b> sit &nbsp; <b>Chat:</b> <code>/tp X Y</code></div>
   <div id="hud-draw">
     <label for="draw-distance">Draw distance</label>
-    <input id="draw-distance" type="range" min="10" max="256" step="1" value="50">
-    <span id="draw-distance-value">50m</span>
+    <input id="draw-distance" type="range" min="10" max="256" step="1" value="100">
+    <span id="draw-distance-value">100m</span>
   </div>
   <div id="hud-stats">Objs: 0 | Avatars: 0</div>
 </div>
@@ -149,9 +163,25 @@
 <div id="chatbar">
   <input id="chat-input" placeholder="Press Enter to chat..." maxlength="250">
 </div>
+<!-- On-screen camera pad: mouse-look needs pointer lock, which is awkward on a
+     trackpad and impossible on touch. Hold a button to pan continuously. -->
+<div id="campad">
+  <button class="cam-btn" id="cam-up" title="Guarda in alto">&uarr;</button>
+  <div class="cam-row">
+    <button class="cam-btn" id="cam-left" title="Ruota a sinistra">&larr;</button>
+    <button class="cam-btn" id="cam-center" title="Rimetti l'orizzonte dritto">&#9679;</button>
+    <button class="cam-btn" id="cam-right" title="Ruota a destra">&rarr;</button>
+  </div>
+  <button class="cam-btn" id="cam-down" title="Guarda in basso">&darr;</button>
+</div>
+
 <div id="toolbar">
   <button class="tbtn" id="stand-btn">Stand</button>
-  <button class="tbtn" id="voice-btn" disabled title="OpenSim voice needs a FreeSwitch/Vivox bridge — not implemented in this minimal viewer">🎤 Voice (n/a)</button>
+  <!-- Browser speech, not OpenSim voice: dictation fills the chat box (you
+       still press Enter), and the reader speaks incoming chat aloud. -->
+  <button class="tbtn" id="dictate-btn" title="Detta un messaggio in italiano; poi premi Invio per inviarlo">🎤 Detta</button>
+  <button class="tbtn" id="speak-btn" title="Leggi ad alta voce la chat in arrivo (NPC compresi)">🔊 Leggi: off</button>
+  <button class="tbtn" id="voice-btn" disabled title="La voce nativa di OpenSim richiede un bridge FreeSwitch/Vivox — non implementata in questo viewer">🎤 Voice (n/a)</button>
 </div>
 
 <div id="login">

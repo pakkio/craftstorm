@@ -389,26 +389,38 @@ function pumpTextureFetchQueue() {
   }
 }
 
+// The bridge encodes a texture as JPEG when its alpha channel is unused and
+// PNG when it is not, so Content-Type answers "does this need blending?" -- a
+// question the pixels alone cannot answer once decoded. Everything used to be
+// marked transparent, which costs early-z rejection and forces a back-to-front
+// sort of every textured prim each frame.
+function markTextureOpacity(tex, contentType) {
+  tex.userData.opaque = !!contentType && contentType.indexOf('png') === -1;
+}
+
 function fetchTextureImage(textureId, tex, attempt = 0) {
-  const img = new Image();
-  img.onload = () => {
+  fetch(`/texture/${textureId}`).then((resp) => {
+    if (!resp.ok) throw new Error(String(resp.status));
+    markTextureOpacity(tex, resp.headers.get('content-type'));
+    return resp.blob();
+  }).then((blob) => createImageBitmap(blob)).then((bitmap) => {
     activeTextureFetches--;
-    tex.image = img;
+    tex.image = bitmap;
     tex.needsUpdate = true;
     tex.userData.ready = true;
     for (const cb of tex.userData.waiters) cb(tex);
     tex.userData.waiters.length = 0;
     pumpTextureFetchQueue();
-  };
-  img.onerror = () => {
+  }).catch(() => {
+    // Unchanged retry policy: the bridge answers 503 until the GetTexture CAP
+    // is negotiated, so early requests are expected to fail and be retried.
     activeTextureFetches--;
     if (attempt < 10) {
       const delay = Math.min(500 * 1.6 ** attempt, 8000);
       setTimeout(() => enqueueTextureFetch(textureId, tex, attempt + 1, tex.userData.priority), delay);
     }
     pumpTextureFetchQueue();
-  };
-  img.src = `/texture/${textureId}`;
+  });
 }
 
 // --------------------------------------------------------------------
@@ -971,6 +983,9 @@ function applyBakedTextures(mesh, tex) {
 
 const avatarMeshByFullId = new Map();
 const avatarNameSprites = new Map(); // localId -> { sprite, name }
+// agent uuid -> display name, resolved by the bridge through the
+// GetDisplayNames capability (LLUDP only ever carries the legacy name).
+const displayNames = new Map();
 const avatarTexByFullId = new Map();
 // A linkset's child prims report a position relative to their root, and the
 // sim doesn't guarantee the root prim's own update arrives first -- when a
@@ -1063,17 +1078,34 @@ function makeNameSprite(text) {
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  sprite.userData.text = text;
   sprite.scale.set(1.4, 0.35, 1);
   sprite.renderOrder = 999;
   return sprite;
 }
-let selfNameSprite = makeNameSprite('Guest User');
+// The grid hands pooled guests an auto-generated identity ("Guest User7",
+// display name "Guest User") and reports is_display_name_default = false for
+// it, so the flag cannot be trusted -- match the name instead. Showing that
+// number over your own head reads like it means something; the rename hint is
+// more useful, and is the only thing that makes the N key discoverable.
+const GUEST_NAME_RE = /^guest\s*user\s*\d*$/i;
+const RENAME_HINT = 'N per rinomina';
+
+function isDefaultGuestName(name) {
+  return !name || GUEST_NAME_RE.test(name.trim());
+}
+
+function selfTagLabel(name) {
+  return isDefaultGuestName(name) ? RENAME_HINT : name;
+}
+
+let selfNameSprite = makeNameSprite(RENAME_HINT);
 scene.add(selfNameSprite);
 function setSelfName(name) {
   scene.remove(selfNameSprite);
   selfNameSprite.material.map.dispose();
   selfNameSprite.material.dispose();
-  selfNameSprite = makeNameSprite(name);
+  selfNameSprite = makeNameSprite(selfTagLabel(name));
   scene.add(selfNameSprite);
 }
 
@@ -1507,7 +1539,7 @@ function applySculptToMesh(mesh, sculptId, sculptType, sculptFlags, scale, lod =
   const cacheKey = `${sculptId}:${sculptType}:${sculptFlags}:${scale[0].toFixed(2)},${scale[1].toFixed(2)},${scale[2].toFixed(2)}:${detailKey}`;
   if (sculptGeoCache.has(cacheKey)) {
     const cached = sculptGeoCache.get(cacheKey);
-    mesh.geometry.dispose();
+    disposeGeometry(mesh.geometry);
     mesh.geometry = cached.clone();
     return;
   }
@@ -1521,7 +1553,7 @@ function applySculptToMesh(mesh, sculptId, sculptType, sculptFlags, scale, lod =
       sculptGeoCache.set(cacheKey, geo.clone());
       geoDbPut(cacheKey, { ...rec, used: Date.now() });  // refresh last-use stamp
       if (mesh.parent) {
-        mesh.geometry.dispose();
+        disposeGeometry(mesh.geometry);
         mesh.geometry = geo;
       }
       return;
@@ -1553,7 +1585,7 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
         const k = `${sculptId}:${sculptType}:${sculptFlags}:${targetScale[0].toFixed(2)},${targetScale[1].toFixed(2)},${targetScale[2].toFixed(2)}:${targetLod ? 'low' : 'high'}`;
         sculptGeoCache.set(k, geo.clone());
         geoDbPut(k, geometryToRecord(geo));  // survives the next reload
-        targetMesh.geometry.dispose();
+        disposeGeometry(targetMesh.geometry);
         targetMesh.geometry = geo;
       }
     };
@@ -1638,7 +1670,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
 
   function applyData(meshData) {
     const geo = buildMeshAssetGeometry(meshData, scale);
-    mesh.geometry.dispose();
+    disposeGeometry(mesh.geometry);
     mesh.geometry = geo;
     const mats = meshData.faces.map((f, faceIdx) => {
       const tid = textureIds[faceIdx] || textureIds[0];
@@ -1671,7 +1703,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
           const targetScale = targetMesh.userData._scale || scale;
           const targetTexIds = targetMesh.userData._textureIds || textureIds;
           const geo = buildMeshAssetGeometry(meshData, targetScale);
-          targetMesh.geometry.dispose();
+          disposeGeometry(targetMesh.geometry);
           targetMesh.geometry = geo;
           const mats = meshData.faces.map((f, faceIdx) => {
             const tid = targetTexIds[faceIdx] || targetTexIds[0];
@@ -1808,9 +1840,16 @@ function untexturedPrimColor(shape) {
   return 0xcccccc;
 }
 
-function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape) {
+function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, faceColor) {
   const tid = faceTextureId || defaultTextureId;
-  const key = tid ? `t:${tid}` : `c:${untexturedPrimColor(shape).toString(16)}`;
+  // A prim's own RGBA from the TextureEntry. Alpha here is where object-level
+  // transparency lives -- a veil is usually an opaque texture on a face whose
+  // colour alpha is below 1 -- and the tint multiplies the texture. It has to
+  // be part of the cache key: two prims sharing a texture but not a colour
+  // must not share a material.
+  const col = faceColor && faceColor.length === 4 ? faceColor : null;
+  const colKey = col ? `|${col.map(v => v.toFixed(3)).join(',')}` : '';
+  const key = (tid ? `t:${tid}` : `c:${untexturedPrimColor(shape).toString(16)}`) + colKey;
   const cached = primMaterialCache.get(key);
   if (cached) {
     // Re-assert priority so a shared material still gets its texture bumped up
@@ -1818,12 +1857,28 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape) {
     if (tid) loadTexture(tid, null, priority);
     return cached;
   }
+  const alpha = col ? col[3] : 1;
   const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.02, side: THREE.DoubleSide });
   if (tid) {
-    const t = loadTexture(tid, null, priority);
-    if (t) { mat.map = t; mat.needsUpdate = true; mat.transparent = true; mat.alphaTest = 0.05; }
+    // Blending is decided when the texture resolves: an opaque one stays
+    // transparent:false so it keeps early-z and skips the per-frame sort.
+    const t = loadTexture(tid, (ready) => {
+      const texNeedsBlend = !ready.userData.opaque;
+      mat.transparent = texNeedsBlend || alpha < 1;
+      mat.alphaTest = texNeedsBlend ? 0.05 : 0;
+      mat.needsUpdate = true;
+    }, priority);
+    if (t) { mat.map = t; mat.needsUpdate = true; }
   } else {
     mat.color.set(untexturedPrimColor(shape));
+  }
+  if (col) {
+    mat.color.setRGB(col[0], col[1], col[2]);   // tint multiplies the map
+  }
+  if (alpha < 1) {
+    mat.opacity = alpha;
+    mat.transparent = true;
+    mat.depthWrite = false;   // translucent surfaces must not occlude each other
   }
   mat.userData.shared = true;  // dispose-guards must never free this
   primMaterialCache.set(key, mat);
@@ -1937,6 +1992,42 @@ function assignInstance(localId, key, shape, material) {
   return rec;
 }
 
+// Shared unit geometry is handed to every proxy in a group, so the asset paths
+// must not free it the way they free a prim's own geometry.
+function disposeGeometry(geo) {
+  if (geo && !(geo.userData && geo.userData.shared)) geo.dispose();
+}
+
+// An object that turns out to own its geometry -- a sculpt or a mesh asset --
+// cannot stay instanced. Assets arrive in a later update than the prim itself,
+// so a tail or any sculpted attachment is first created as a plain shape and
+// only then learns it is a sculpt; without this it kept being drawn as the
+// group's unit box while its (invisible) proxy quietly held the real geometry.
+function unInstance(localId, mesh) {
+  if (!mesh.userData._instanceKey) return;
+  releaseInstance(localId);
+  delete mesh.userData._instanceKey;
+  mesh.layers.set(0);                       // back on the camera's layer
+  if (mesh.userData._realMaterial) mesh.material = mesh.userData._realMaterial;
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  // Two things have to be undone, and both were visible.
+  //
+  // The proxy carried the group's *unit box* and was sized by mesh.scale,
+  // while every non-instanced prim bakes its scale into the geometry and keeps
+  // scale at 1. Leaving the proxy's scale would apply it twice as soon as the
+  // asset's real geometry arrived.
+  //
+  // And leaving the unit box means an asset that has not downloaded yet -- or
+  // never does -- shows as a cuboid, where the shape's own placeholder (a
+  // sphere for a sculpt) is what it used to be and what it should stay.
+  const shape = mesh.userData._shape || 'box';
+  const scale = mesh.userData._scale || [1, 1, 1];
+  mesh.scale.set(1, 1, 1);
+  disposeGeometry(mesh.geometry);
+  mesh.geometry = makePrimGeometry(shape, scale, mesh.userData._detail || 'high');
+}
+
 function releaseInstance(localId) {
   const rec = instanceOf.get(localId);
   if (!rec) return;
@@ -1967,7 +2058,9 @@ function syncInstanceMatrices() {
 // Profiling hook: lets a headless run report how much of the scene actually
 // instanced, instead of inferring it from draw-call totals.
 window.__craftstorm = { instanceOf, instanceGroups, objectMeshes, objectState,
-                        primMaterialCache, INSTANCEABLE_SHAPES };
+                        primMaterialCache, INSTANCEABLE_SHAPES,
+                        displayNames, isDefaultGuestName, selfTagLabel,
+                        get selfTagText() { return selfNameSprite?.userData?.text; } };
 
 function makePrimGeometry(shape, scale, detail = 'high') {
   const sx = Math.max(scale[0], 0.05), sy = Math.max(scale[2], 0.05), sz = Math.max(scale[1], 0.05);
@@ -2096,12 +2189,16 @@ function upsertObject(msg) {
       // face carries the same id, and branching on length alone gave all 282
       // boxes here six materials -- which disqualified every one of them from
       // instancing for no reason.
+      const faceColors = msg.faceColors || [];
       const distinctTex = new Set(texIds.filter(Boolean));
-      if (shape === 'box' && distinctTex.size > 1) {
-        materials = [0,1,2,3,4,5].map(i => makePrimMaterial(texIds[i] || texIds[0], null, priority, shape));
+      // Faces can also differ by colour alone -- same texture, one face made
+      // translucent -- so that splits a box into per-face materials too.
+      const distinctCol = new Set(faceColors.filter(Boolean).map(c => c.join(',')));
+      if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1)) {
+        materials = [0,1,2,3,4,5].map(i =>
+          makePrimMaterial(texIds[i] || texIds[0], null, priority, shape, faceColors[i] || faceColors[0]));
       } else {
-        const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape);
-        materials = mat;
+        materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape, faceColors[0]);
       }
       const instKey = instanceKeyFor(msg, shape, materials);
       if (instKey) {
@@ -2111,6 +2208,7 @@ function upsertObject(msg) {
         mesh.scale.set(Math.max(scale[0], 0.05), Math.max(scale[2], 0.05), Math.max(scale[1], 0.05));
         mesh.layers.set(PROXY_LAYER);
         mesh.userData._instanceKey = instKey;
+        mesh.userData._realMaterial = materials;
         assignInstance(msg.localId, instKey, shape, materials);
       } else {
         mesh = new THREE.Mesh(makePrimGeometry(shape, scale), materials);
@@ -2141,7 +2239,7 @@ function upsertObject(msg) {
         applyMeshAssetToMesh(mesh, mesh.userData._meshId, msg.scale, mesh.userData._textureIds);
       } else if (!mesh.userData._isMeshAsset) {
         const geom = makePrimGeometry(shape, msg.scale, detail);
-        mesh.geometry.dispose();
+        disposeGeometry(mesh.geometry);
         mesh.geometry = geom;
         if (!mesh.material.map && (shape === 'tree' || shape === 'grass')) {
           if (!Array.isArray(mesh.material)) mesh.material.color.set(0x3e7a44);
@@ -2157,7 +2255,8 @@ function upsertObject(msg) {
       if (mesh.userData._instanceKey) {
         // Materials are shared and immutable now, so a texture change means
         // moving to the group that already owns that material.
-        const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape);
+        const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
+                                     (msg.faceColors || [])[0]);
         const nextKey = instanceKeyFor(msg, shape, mat);
         if (nextKey && nextKey !== mesh.userData._instanceKey) {
           assignInstance(msg.localId, nextKey, shape, mat);
@@ -2168,18 +2267,19 @@ function upsertObject(msg) {
           const tid = texIds[i] || texIds[0];
           if (tid) {
             const t = loadTexture(tid, null, priority);
-            if (t) { m.map = t; m.needsUpdate = true; m.transparent = true; }
+            if (t) { m.map = t; m.needsUpdate = true; m.transparent = !t.userData.opaque; }
           }
         });
       } else if (texIds[0]) {
         const t = loadTexture(texIds[0], null, priority);
-        if (t) { mesh.material.map = t; mesh.material.transparent = true; mesh.material.needsUpdate = true; }
+        if (t) { mesh.material.map = t; mesh.material.transparent = !t.userData.opaque; mesh.material.needsUpdate = true; }
       }
     }
   }
 
   // 3D Mesh asset handling (sculptType == 5, GLTF == 6, or shape == 'mesh' with valid asset UUID)
   if (!isAvatar && msg.sculptId && (msg.sculptType === 5 || msg.sculptType === 6 || msg.shape === 'mesh' || msg.isMesh)) {
+    unInstance(msg.localId, mesh);
     mesh.userData._meshId = msg.sculptId;
     mesh.userData._textureIds = msg.textureIds || (msg.textureId ? [msg.textureId] : []);
     applyMeshAssetToMesh(mesh, msg.sculptId, msg.scale || [1,1,1], mesh.userData._textureIds);
@@ -2187,6 +2287,7 @@ function upsertObject(msg) {
 
   // Sculpted mesh handling (procedural RGB displacement)
   if (!isAvatar && msg.sculptId && msg.sculptType && msg.sculptType !== 5 && msg.sculptType !== 6) {
+    unInstance(msg.localId, mesh);
     mesh.userData._sculptId = msg.sculptId;
     mesh.userData._sculptType = msg.sculptType;
     mesh.userData._sculptFlags = msg.sculptFlags || 0;
@@ -2226,8 +2327,11 @@ function upsertObject(msg) {
   }
 
   // Floating name tag
-  if (isAvatar && (msg.firstName || msg.lastName)) {
-    const name = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
+  if (isAvatar && (msg.firstName || msg.lastName || displayNames.has(msg.fullId))) {
+    // Prefer the display name: the legacy first/last pair is all LLUDP carries,
+    // so without this the N key could set a name nobody ever saw.
+    const legacy = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
+    const name = displayNames.get(msg.fullId) || legacy;
     const existing = avatarNameSprites.get(msg.localId);
     if (!existing || existing.name !== name) {
       if (existing) { scene.remove(existing.sprite); existing.sprite.material.map.dispose(); existing.sprite.material.dispose(); }
@@ -2279,7 +2383,30 @@ function applyAvatarTextures(msg) {
   // no other way to know its own agent UUID client-side), so mirror it there too.
   if (msg.isSelf) avatarTexByFullId.set('self', msg);
   const mesh = msg.isSelf ? selfAvatarMesh : avatarMeshByFullId.get(msg.avatarId);
-  if (mesh) applyBakedTextures(mesh, msg);
+  if (!mesh) return;
+  // A pooled guest has no outfit on the grid, so its server bake is bare skin.
+  // Applying it replaced the clothing this client bakes locally, which is why
+  // guests showed up half-undressed. Someone with a real outfit still gets
+  // their own bake -- this only skips the default-guest case.
+  if (isDefaultGuestAvatar(msg)) {
+    console.log('[craftstorm] skipping bare-skin guest bake, keeping local clothing');
+    return;
+  }
+  applyBakedTextures(mesh, msg);
+}
+
+// Uses the same rule as the name tag: an identity still on the pooled guest
+// name has not chosen an appearance either.
+function isDefaultGuestAvatar(msg) {
+  if (msg.isSelf) return isDefaultGuestName(displayNames.get(msg.avatarId) || selfChatName);
+  const known = displayNames.get(msg.avatarId);
+  if (known) return isDefaultGuestName(known);
+  for (const st of objectState.values()) {
+    if (st.isAvatar && st.fullId === msg.avatarId) {
+      return isDefaultGuestName(`${st.firstName || ''} ${st.lastName || ''}`.trim());
+    }
+  }
+  return false;
 }
 
 function killObject(localId) {
@@ -2500,6 +2627,25 @@ function handleBridgeMessage(msg) {
       console.log('[bridge avatar_tex]', msg);
       applyAvatarTextures(msg);
       break;
+    case 'display_name': {
+      if (!msg.avatarId) break;
+      const label = (msg.displayName || msg.legacyName || '').trim();
+      if (!label) break;
+      displayNames.set(msg.avatarId, label);
+      if (msg.isSelf) { setSelfName(label); break; }
+      // The tag is usually already up with the legacy name by the time the
+      // capability answers, so rebuild it in place.
+      for (const [lid, st] of objectState) {
+        if (!st.isAvatar || st.fullId !== msg.avatarId) continue;
+        const existing = avatarNameSprites.get(lid);
+        if (existing && existing.name === label) continue;
+        if (existing) { scene.remove(existing.sprite); existing.sprite.material.map.dispose(); existing.sprite.material.dispose(); }
+        const sprite = makeNameSprite(label);
+        scene.add(sprite);
+        avatarNameSprites.set(lid, { sprite, name: label });
+      }
+      break;
+    }
     case 'kill':
       console.log('[bridge kill]', msg);
       killObject(msg.localId);
@@ -2543,6 +2689,7 @@ function handleBridgeMessage(msg) {
     }
     case 'chat':
       addChatLine(msg.from, msg.message);
+      if (msg.from !== selfChatName) speakLine(msg.from, msg.message);
       break;
   }
 }
@@ -2678,9 +2825,11 @@ function onLoggedIn(msg) {
   document.getElementById('chatlog').style.display = 'block';
   document.getElementById('chatbar').style.display = 'flex';
   document.getElementById('toolbar').style.display = 'flex';
+  document.getElementById('campad').style.display = 'flex';
   document.getElementById('crosshair').style.display = 'block';
   selectedSex = getSelectedSex();
   rebuildSelfAvatar(selectedSex, false);
+  selfChatName = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
   addChatLine('System', `Logged in as ${msg.firstName} ${msg.lastName}. Click the 3D view to look around. Double-click or T to touch, G to sit.`);
 }
 
@@ -2699,6 +2848,108 @@ function addChatLine(from, text) {
   div.appendChild(document.createTextNode(text));
   chatlog.appendChild(div);
   chatlog.scrollTop = chatlog.scrollHeight;
+}
+
+// --------------------------------------------------------------------
+// Browser speech (unrelated to OpenSim's FreeSwitch/Vivox voice).
+//
+// Two different APIs with two different constraints:
+//   speechSynthesis  -- reading chat aloud. Works on plain HTTP.
+//   SpeechRecognition -- dictation. Chrome requires a *secure context*, so it
+//                        is unavailable over http://<ip>:8088 and the button
+//                        says why rather than failing silently on click.
+// Both are pinned to Italian: the grid's content and its NPCs speak it, and
+// left to the browser default an Italian line gets read with English phonetics.
+// --------------------------------------------------------------------
+const SPEECH_LANG = 'it-IT';
+let selfChatName = '';   // set at login; own lines are not read aloud
+const dictateBtn = document.getElementById('dictate-btn');
+const speakBtn = document.getElementById('speak-btn');
+let readChatAloud = false;
+let italianVoice = null;
+
+function pickItalianVoice() {
+  const voices = window.speechSynthesis ? speechSynthesis.getVoices() : [];
+  italianVoice = voices.find(v => v.lang && v.lang.toLowerCase().startsWith('it')) || null;
+}
+if (window.speechSynthesis) {
+  pickItalianVoice();
+  // The list is populated asynchronously and is empty on first call in Chrome.
+  speechSynthesis.addEventListener('voiceschanged', pickItalianVoice);
+}
+
+function speakLine(from, text) {
+  if (!readChatAloud || !window.speechSynthesis || !text) return;
+  const utter = new SpeechSynthesisUtterance(text);
+  utter.lang = SPEECH_LANG;
+  if (italianVoice) utter.voice = italianVoice;
+  utter.rate = 1.0;
+  speechSynthesis.speak(utter);   // the API queues, so lines do not overlap
+}
+
+if (speakBtn) {
+  speakBtn.addEventListener('click', () => {
+    if (!window.speechSynthesis) {
+      addChatLine('System', 'Questo browser non supporta la sintesi vocale.');
+      return;
+    }
+    readChatAloud = !readChatAloud;
+    speakBtn.textContent = `🔊 Leggi: ${readChatAloud ? 'on' : 'off'}`;
+    if (!readChatAloud) speechSynthesis.cancel();
+  });
+}
+
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition = null;
+let listening = false;
+let dictationBase = '';   // text already in the box when dictation started
+
+if (dictateBtn) {
+  if (!SpeechRec) {
+    dictateBtn.disabled = true;
+    dictateBtn.title = 'Questo browser non supporta il riconoscimento vocale';
+  } else if (!window.isSecureContext) {
+    // Chrome refuses microphone access outside a secure context, and the
+    // failure is otherwise silent -- the recogniser just never fires.
+    dictateBtn.disabled = true;
+    dictateBtn.title = 'Il microfono richiede HTTPS (o localhost): apri il viewer su una origine sicura';
+    dictateBtn.textContent = '🎤 Detta (serve HTTPS)';
+  } else {
+    dictateBtn.addEventListener('click', () => {
+      if (listening) { recognition.stop(); return; }
+      if (!recognition) {
+        recognition = new SpeechRec();
+        recognition.lang = SPEECH_LANG;
+        recognition.interimResults = true;
+        recognition.continuous = false;
+        recognition.onresult = (ev) => {
+          let text = '';
+          for (let i = 0; i < ev.results.length; i++) text += ev.results[i][0].transcript;
+          // Append to whatever is already typed rather than replacing it, so
+          // dictation can extend a half-written line; the base is captured when
+          // recognition starts because interim results fire repeatedly.
+          const spoken = text.trim();
+          chatInput.value = dictationBase && spoken
+            ? `${dictationBase} ${spoken}`
+            : (spoken || dictationBase);
+        };
+        recognition.onend = () => {
+          listening = false;
+          dictateBtn.textContent = '🎤 Detta';
+          if (chatInput.value.trim()) chatInput.focus();
+        };
+        recognition.onerror = (ev) => {
+          listening = false;
+          dictateBtn.textContent = '🎤 Detta';
+          addChatLine('System', `Dettatura non riuscita: ${ev.error}`);
+        };
+      }
+      listening = true;
+      dictationBase = chatInput.value.trim();
+      dictateBtn.textContent = '🎤 Ascolto...';
+      recognition.start();
+    });
+  }
 }
 
 chatInput.addEventListener('keydown', (e) => {
@@ -2741,6 +2992,29 @@ const keyState = { w: false, a: false, s: false, d: false, space: false, shift: 
 const mouseState = { left: false, right: false };
 let flying = false;
 let yawEuler = 0, pitchEuler = 0;
+
+// On-screen camera pad. Mouse-look requires pointer lock, which is awkward on a
+// trackpad and unavailable on touch, so these drive yaw/pitch directly. The
+// held direction is applied per frame in the main loop rather than per click,
+// so panning is smooth and frame-rate independent.
+const camPad = { yaw: 0, pitch: 0 };
+const CAM_PAD_RATE = 1.6;   // radians per second
+
+function bindCamButton(id, axis, dir) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const start = (e) => { e.preventDefault(); camPad[axis] = dir; };
+  const stop = () => { camPad[axis] = 0; };
+  el.addEventListener('pointerdown', start);
+  el.addEventListener('pointerup', stop);
+  el.addEventListener('pointerleave', stop);
+  el.addEventListener('pointercancel', stop);
+}
+bindCamButton('cam-left', 'yaw', 1);
+bindCamButton('cam-right', 'yaw', -1);
+bindCamButton('cam-up', 'pitch', 1);
+bindCamButton('cam-down', 'pitch', -1);
+document.getElementById('cam-center')?.addEventListener('click', () => { pitchEuler = 0; });
 let jumpRequested = false;
 let verticalVel = 0;
 let cameraMode = 'rear'; // 'rear' (default over-the-shoulder) | 'front' (selfie view)
@@ -2927,6 +3201,30 @@ const raycaster = new THREE.Raycaster();
 let selectedLocalId = null, selectedFullId = null;
 const TOUCH_RANGE = 40;
 const targetHint = document.getElementById('target-hint');
+// The hint used to stay up for as long as the object stayed under the cursor,
+// which reads as stuck. Show it, then forget it after a couple of seconds --
+// looking at something else re-arms it.
+const TARGET_HINT_MS = 2000;
+let targetHintTimer = 0;
+let targetHintFor = null;
+
+function showTargetHint() {
+  targetHint.style.display = 'block';
+  if (targetHintFor === selectedLocalId && targetHintTimer) return;  // already counting
+  targetHintFor = selectedLocalId;
+  clearTimeout(targetHintTimer);
+  targetHintTimer = setTimeout(() => {
+    targetHint.style.display = 'none';
+    targetHintTimer = 0;
+  }, TARGET_HINT_MS);
+}
+
+function hideTargetHint() {
+  clearTimeout(targetHintTimer);
+  targetHintTimer = 0;
+  targetHintFor = null;
+  targetHint.style.display = 'none';
+}
 const crosshairEl = document.getElementById('crosshair');
 let mouseUV = new THREE.Vector2(0,0);
 let useMousePick = false;
@@ -3002,7 +3300,7 @@ function pickObject() {
             targetHint.style.transform = 'translate(-50%, 16px)';
           }
 
-          targetHint.style.display = 'block';
+          showTargetHint();
           crosshairEl.classList.add('target');
           if (touchBtn) touchBtn.disabled = false;
           if (sitBtn) sitBtn.disabled = false;
@@ -3013,7 +3311,7 @@ function pickObject() {
   }
   selectedLocalId = null;
   selectedFullId = null;
-  targetHint.style.display = 'none';
+  hideTargetHint();
   crosshairEl.classList.remove('target');
   if (touchBtn) touchBtn.disabled = true;
   if (sitBtn) sitBtn.disabled = true;
@@ -3039,7 +3337,7 @@ const GRAVITY = 20;
 const JUMP_SPEED = 6;
 // Holding a movement key past this long switches to a run pace, matching the
 // "hold to run" convention (distinct from SL's own double-tap Always Run).
-const RUN_HOLD_MS = 600;
+const RUN_HOLD_MS = 300;
 const RUN_MULTIPLIER = 1.8;
 const clock = new THREE.Clock();
 let sendTimer = 0;
@@ -3120,7 +3418,7 @@ function updatePrimCulling() {
 
     if (shape !== 'cylinder' && shape !== 'sphere' && shape !== 'tree' && shape !== 'rock' && shape !== 'cone' && shape !== 'torus' && shape !== 'tube' && shape !== 'ring') continue;
     const geom = makePrimGeometry(shape, scale, wantDetail);
-    mesh.geometry.dispose();
+    disposeGeometry(mesh.geometry);
     mesh.geometry = geom;
     mesh.userData._detail = wantDetail;
     mesh.userData._scaleKey = `${shape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:${wantDetail}`;
@@ -3144,6 +3442,11 @@ function animate() {
 
     if (keyState.a) yawEuler += TURN_RATE * dt;
     if (keyState.d) yawEuler -= TURN_RATE * dt;
+    if (camPad.yaw) yawEuler += camPad.yaw * CAM_PAD_RATE * dt;
+    if (camPad.pitch) {
+      pitchEuler += camPad.pitch * CAM_PAD_RATE * dt;
+      pitchEuler = Math.max(-1.4, Math.min(1.4, pitchEuler));   // same clamp as mouse-look
+    }
     // Keep yaw wrapped to (-PI, PI]. It's sent to the bridge as the z
     // component of a compressed quaternion (see bridge.py send_agent_update),
     // which reconstructs w = sqrt(1-x^2-y^2-z^2) — always non-negative. If
@@ -3170,7 +3473,11 @@ function animate() {
     } else {
       moveHoldStart = 0;
     }
-    const running = isMoving && moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS;
+    // Shift runs immediately; holding a direction for RUN_HOLD_MS still ramps
+    // into a run on its own. Shift already means "descend" while flying, so it
+    // only means "run" with both feet on the ground.
+    const shiftRun = keyState.shift && !flying;
+    const running = isMoving && (shiftRun || (moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS));
     if (isMoving) {
       move.normalize().multiplyScalar(MOVE_SPEED * (running ? RUN_MULTIPLIER : 1) * dt);
       walkPhase += dt * (flying ? 4 : (running ? 12 : 8));

@@ -3,7 +3,7 @@ import * as THREE from './vendor/three.module.js';
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
 // cached/in-memory copy from before a fix.
-console.log('[craftstorm] app.js build: v18.1 (2026-08-30 00:25) - llsd-mesh-slices-auto-clothe-512m-city');
+console.log('[craftstorm] app.js build: v99.0 (2026-09-04 12:36) - enhancements');
 window.addEventListener('error', (e) => {
   console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
 });

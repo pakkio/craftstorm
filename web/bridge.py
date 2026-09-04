@@ -81,7 +81,15 @@ PORT = 8088  # single port for both the static page and the WebSocket
 #              matching and every object falls back to a normal request.
 # --------------------------------------------------------------------------
 CACHE_DIR = os.path.expanduser(os.environ.get("CRAFTSTORM_CACHE_DIR", "~/.craftstorm-cache"))
-TEXTURE_CACHE_VERSION = "v2"  # bump whenever _encode_for_browser changes
+# Texture budget. 512 was still ~1MB of VRAM per texture once decoded (RGBA),
+# and a busy region holds several hundred of them. The cap is part of the cache
+# key so changing it cannot serve images encoded at the previous size.
+# 256px is fine for surfaces but destroys sign lettering, which is exactly the
+# content that has to stay readable; 512 keeps text legible and is still ~13x
+# smaller than the original full-resolution PNG output.
+MAX_TEXTURE_EDGE = int(os.environ.get("CRAFTSTORM_TEXTURE_SIZE", "512"))
+JPEG_QUALITY = int(os.environ.get("CRAFTSTORM_TEXTURE_QUALITY", "88"))
+TEXTURE_CACHE_VERSION = f"v2-{MAX_TEXTURE_EDGE}q{JPEG_QUALITY}"
 MESH_CACHE_VERSION = "v1"     # bump whenever _decode_mesh_asset's output changes
 TEXTURE_CACHE_DIR = os.path.join(CACHE_DIR, "textures", TEXTURE_CACHE_VERSION)
 MESH_CACHE_DIR = os.path.join(CACHE_DIR, "meshes", MESH_CACHE_VERSION)
@@ -602,6 +610,10 @@ class Session:
         self.first_name = None
         self.last_name = None
         self.display_name = None  # current display name, if ever changed via set_display_name
+        self.get_display_names_url = None
+        self.display_names = {}            # agent uuid -> display name
+        self._pending_display_names = set()
+        self._display_name_task = None
 
     def next_seq(self):
         self.seq += 1
@@ -719,7 +731,7 @@ class Session:
         if seed_cap:
             asyncio.ensure_future(self._negotiate_caps(seed_cap))
 
-    CAPS_WANTED = ("GetTexture", "SetDisplayName", "GetMesh", "GetMesh2", "ViewerAsset")
+    CAPS_WANTED = ("GetTexture", "SetDisplayName", "GetDisplayNames", "GetMesh", "GetMesh2", "ViewerAsset")
 
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
@@ -757,8 +769,12 @@ class Session:
             if found:
                 self.get_texture_url = found.get("GetTexture")
                 self.set_display_name_url = found.get("SetDisplayName")
+                self.get_display_names_url = found.get("GetDisplayNames")
                 self.get_mesh_url = found.get("GetMesh2") or found.get("GetMesh") or found.get("ViewerAsset")
-                _log(f"capabilities: GetTexture={bool(self.get_texture_url)} GetMesh={bool(self.get_mesh_url)} SetDisplayName={bool(self.set_display_name_url)}")
+                _log(f"capabilities: GetTexture={bool(self.get_texture_url)} GetMesh={bool(self.get_mesh_url)} "
+                     f"SetDisplayName={bool(self.set_display_name_url)} GetDisplayNames={bool(self.get_display_names_url)}")
+                if self.get_display_names_url and self._pending_display_names:
+                    asyncio.ensure_future(self._resolve_display_names())
                 return
             if retry_after is None:
                 _log("CAPS negotiation: sim answered 200 but offered none of the requested capabilities")
@@ -766,6 +782,68 @@ class Session:
             _log(f"CAPS 503 retry after {retry_after}s (attempt {_attempt+1}/6)")
             await asyncio.sleep(retry_after)
         _log("CAPS negotiation gave up after repeated retries")
+
+    def _get_display_names_blocking(self, cap_url, agent_ids):
+        """GET the GetDisplayNames capability for a batch of agent ids.
+
+        The name tag showed the legacy FirstName/LastName from the object's
+        NameValue block, which is the only name LLUDP carries -- display names
+        live behind this capability entirely, so setting one had no visible
+        effect on anyone's tag, including your own.
+        """
+        query = "&".join(f"ids={i}" for i in agent_ids)
+        parsed = urllib.parse.urlsplit(cap_url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        conn = http.client.HTTPConnection(parsed.hostname, port, timeout=15)
+        sep = "&" if parsed.query else "?"
+        conn.request("GET", f"{parsed.path}{'?' + parsed.query if parsed.query else ''}{sep}{query}")
+        resp = conn.getresponse()
+        data = resp.read()
+        status = resp.status
+        conn.close()
+        if status != 200:
+            raise RuntimeError(f"GetDisplayNames returned {status}")
+        parsed_llsd = llsd.parse(data)
+        out = {}
+        for agent in (parsed_llsd or {}).get("agents", []) or []:
+            aid = str(agent.get("id"))
+            name = (agent.get("display_name") or "").strip()
+            legacy = " ".join(x for x in (agent.get("legacy_first_name"),
+                                          agent.get("legacy_last_name")) if x).strip()
+            out[aid] = {"displayName": name or legacy,
+                        "username": agent.get("username") or "",
+                        "legacyName": legacy}
+        return out
+
+    def queue_display_name(self, agent_id):
+        """Ask for an avatar's display name once, the first time we see them."""
+        if not agent_id or agent_id in self.display_names:
+            return
+        self._pending_display_names.add(agent_id)
+        if self.get_display_names_url and (
+                self._display_name_task is None or self._display_name_task.done()):
+            self._display_name_task = asyncio.ensure_future(self._resolve_display_names())
+
+    async def _resolve_display_names(self):
+        loop = asyncio.get_event_loop()
+        while self.alive and self._pending_display_names:
+            # The capability takes a batch, and avatars arrive in bursts when a
+            # region comes into view, so coalesce rather than one GET each.
+            batch = list(self._pending_display_names)[:32]
+            self._pending_display_names.difference_update(batch)
+            try:
+                found = await loop.run_in_executor(
+                    None, self._get_display_names_blocking, self.get_display_names_url, batch)
+            except Exception as e:
+                _log(f"GetDisplayNames failed for {len(batch)} ids: {e}")
+                return
+            for aid, info in found.items():
+                self.display_names[aid] = info["displayName"]
+                await self.to_browser({"type": "display_name", "avatarId": aid,
+                                       "isSelf": aid == self.agent_id, **info})
+            if found:
+                _log(f"display names resolved for {len(found)} avatars")
+            await asyncio.sleep(0.1)
 
     def _set_display_name_blocking(self, cap_url, old_name, new_name):
         # Mirrors LLViewerDisplayName::set (indra/newview/llviewerdisplayname.cpp):
@@ -812,6 +890,11 @@ class Session:
         _log(f"set_display_name '{old_name}' -> '{new_name}': HTTP {status}")
         if ok:
             self.display_name = new_name
+            # The sim does not push the new name back over LLUDP, so the tag
+            # would keep showing the old one until the next login. Drop the
+            # cached value and re-resolve through the capability.
+            self.display_names.pop(self.agent_id, None)
+            self.queue_display_name(self.agent_id)
         await self.to_browser({"type": "display_name_result", "ok": ok,
                                 "message": "" if ok else f"sim returned HTTP {status}"})
 
@@ -1138,36 +1221,80 @@ class Session:
         _log(f"avatar tex {avatar_id[:8]} isSelf={avatar_id==self.agent_id} head={face_uuid(TEX_HEAD_BAKED)}")
 
     @staticmethod
-    def _unpack_te_uuid_field(buf, count):
-        """Port of unpack_TEField<LLUUID> (llprimitive.cpp): a default value
-        followed by a chain of (face-index-bitmask, override value) pairs,
-        terminated by a zero bitmask. Only the LLUUID field -- the first one
-        in a TextureEntry blob -- is needed here."""
-        size = 16
+    def _unpack_te_field(buf, pos, size, count):
+        """Port of unpack_TEField (llprimitive.cpp packTEField): a default
+        value followed by a chain of (face-index-bitmask, override value)
+        pairs, terminated by a zero bitmask.
+
+        Returns (values, next_pos) so the fields can be walked in order --
+        the blob packs image_ids, colors, scale_s, scale_t, offset_s,
+        offset_t, image_rot, bump, media_flags, glow, material_id -- rather
+        than only decoding the first one.
+        """
         n = len(buf)
-        if size > n:
-            return None
-        p = 0
-        default_val = buf[p:p + size]; p += size
+        if pos + size > n:
+            return None, pos
+        default_val = buf[pos:pos + size]; pos += size
         dest = [default_val] * count
-        while p < n:
+        while pos < n:
             index_flags = 0
             while True:
-                if p >= n:
-                    return dest
-                sbit = buf[p]; p += 1
+                if pos >= n:
+                    return dest, pos
+                sbit = buf[pos]; pos += 1
                 index_flags = (index_flags << 7) | (sbit & 0x7F)
                 if not (sbit & 0x80):
                     break
             if index_flags == 0:
                 break
-            if p + size > n:
-                return dest
-            value = buf[p:p + size]; p += size
+            if pos + size > n:
+                return dest, pos
+            value = buf[pos:pos + size]; pos += size
             for idx in range(count):
                 if index_flags & (1 << idx):
                     dest[idx] = value
-        return dest
+        return dest, pos
+
+    @staticmethod
+    def _unpack_te_uuid_field(buf, count):
+        """The texture-id field, which is the first one in the blob."""
+        if 16 > len(buf):
+            return None
+        values, _pos = Session._unpack_te_field(buf, 0, 16, count)
+        return values
+
+    @staticmethod
+    def _extract_face_colors(te_blob, max_faces=32):
+        """Per-face RGBA from the TextureEntry's colour field.
+
+        This is where a prim's own transparency lives, and it was never read:
+        only the texture ids were. A veil made see-through by lowering the
+        object's alpha carries a perfectly opaque texture, so with the colour
+        dropped it reached the browser solid.
+
+        Colours are the second field, and are stored bitwise-inverted on the
+        wire -- llprimitive.cpp packs colors[i] = 255 - c[i], alpha included.
+        """
+        if not te_blob or len(te_blob) < 16:
+            return []
+        ids, pos = Session._unpack_te_field(te_blob, 0, 16, max_faces)
+        if ids is None:
+            return []
+        colors, _pos = Session._unpack_te_field(te_blob, pos, 4, max_faces)
+        if colors is None:
+            return []
+        out = []
+        for c in colors:
+            if len(c) < 4:
+                out.append(None)
+                continue
+            out.append([round((255 - c[0]) / 255.0, 4), round((255 - c[1]) / 255.0, 4),
+                        round((255 - c[2]) / 255.0, 4), round((255 - c[3]) / 255.0, 4)])
+        # Trim the trailing run of plain opaque white so the common case adds
+        # nothing to the message.
+        while out and out[-1] == [1.0, 1.0, 1.0, 1.0]:
+            out.pop()
+        return out
 
     def _quat_from_vec3(self, x, y, z):
         t = 1.0 - (x * x + y * y + z * z)
@@ -1522,8 +1649,9 @@ class Session:
     # away from the 5,5 spawn corner -- measured median object distance is 380m,
     # so a tight radius here shows an almost empty world. 50m is the default
     # because it is what keeps the browser responsive; raise it for a fuller
-    # scene at the cost of frame rate.
-    DRAW_DISTANCE = float(os.environ.get("CRAFTSTORM_DRAW_DISTANCE", "50"))
+    # scene at the cost of frame rate. 50m left the world looking empty here,
+    # so the default is 100m.
+    DRAW_DISTANCE = float(os.environ.get("CRAFTSTORM_DRAW_DISTANCE", "100"))
     DROP_DISTANCE = DRAW_DISTANCE * 1.5
     VISIBILITY_INTERVAL = 0.25
     VISIBILITY_BUDGET = 60  # objects released to the browser per tick
@@ -1584,6 +1712,8 @@ class Session:
         invisible-but-audible NPC is worse than a slightly heavier scene.
         """
         local_id = obj["localId"]
+        if obj.get("isAvatar") and obj.get("fullId"):
+            self.queue_display_name(obj["fullId"])
         if obj.get("isSelf"):
             # Only place this is learned; without it _ref_pos's avatar branch
             # is dead and the gate depends entirely on the browser's camera.
@@ -1772,6 +1902,8 @@ class Session:
                 obj["isMesh"] = extras["isMesh"]
             if extras.get("volumeParams"):
                 obj["volumeParams"] = extras["volumeParams"]
+            if extras.get("faceColors"):
+                obj["faceColors"] = extras["faceColors"]
             # propagate shape hint if present
             if extras.get("shape"):
                 obj["shape"] = extras["shape"]
@@ -1945,6 +2077,7 @@ class Session:
                 return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
             texture_blob = b[p:p+te_len]
             texture_ids = self._extract_texture_ids(texture_blob, 32)
+            face_colors = self._extract_face_colors(texture_blob, 32)
             texture_id = bytes_to_uuid(texture_blob[0:16]) if te_len >= 16 else None
             if texture_id == ZERO_UUID_STR:
                 texture_id = texture_ids[0] if texture_ids else None
@@ -1953,6 +2086,7 @@ class Session:
                 "particle": particle, "shape": shape,
                 "sculptId": sculpt_id, "sculptType": sculpt_type, "sculptFlags": sculpt_flags,
                 "isMesh": is_mesh, "light": light, "flexible": flexible, "volumeParams": volume_params,
+                "faceColors": face_colors,
                 "firstName": first_name, "lastName": last_name, "name": obj_name, "title": obj_title, "text": text
             }
         except Exception as e:
@@ -2125,6 +2259,9 @@ class Session:
             if not obj["isAvatar"] and len(_te) >= 16:
                 obj["textureId"] = bytes_to_uuid(_te[0:16])
                 obj["textureIds"] = self._extract_texture_ids(_te, 32)
+                face_colors = self._extract_face_colors(_te, 32)
+                if face_colors:
+                    obj["faceColors"] = face_colors
             # particle system in PSBlock variable
             if len(_ps) > 0:
                 particle = self._parse_legacy_ps_block(_ps) if len(_ps) == 86 else None
@@ -2293,10 +2430,6 @@ def _fetch_and_decode_texture(get_texture_url, texture_id):
 # single session, which is what actually starves the browser (and leaves nearby
 # surfaces untextured while it chews through the backlog). Cap the long edge and
 # pick the cheaper of the two encodings instead.
-MAX_TEXTURE_EDGE = 512
-JPEG_QUALITY = 85
-
-
 def _encode_for_browser(im):
     """Downscale to MAX_TEXTURE_EDGE and encode as JPEG unless alpha is needed."""
     w, h = im.size
@@ -2797,7 +2930,7 @@ async def dispatch(session: Session, cmd: dict):
             session.cam_pos = [float(cp[0]), float(cp[1]), float(cp[2])]
     elif t == "set_draw_distance":
         try:
-            meters = max(10.0, min(256.0, float(cmd.get("meters", 50))))
+            meters = max(10.0, min(256.0, float(cmd.get("meters", 100))))
         except (TypeError, ValueError):
             return
         # Instance attributes shadow the class defaults, so this is per-session

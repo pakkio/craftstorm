@@ -3911,7 +3911,7 @@ function makeSLBoxGeometry(sx, sy, sz) {
   function addFace(tl, tr, bl, br, normal) {
     const start = pos.length / 3;
     const vts = [tl, tr, bl, br];
-    const uvs = [[0,1], [1,1], [0,0], [1,0]];
+    const uvs = [[0,0], [1,0], [0,1], [1,1]];
     for (let i = 0; i < 4; i++) {
       const v = vts[i];
       pos.push(v[0], v[2], -v[1]);

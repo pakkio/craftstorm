@@ -93,7 +93,11 @@ TEXTURE_CACHE_VERSION = f"v2-{MAX_TEXTURE_EDGE}q{JPEG_QUALITY}"
 MESH_CACHE_VERSION = "v1"     # bump whenever _decode_mesh_asset's output changes
 TEXTURE_CACHE_DIR = os.path.join(CACHE_DIR, "textures", TEXTURE_CACHE_VERSION)
 MESH_CACHE_DIR = os.path.join(CACHE_DIR, "meshes", MESH_CACHE_VERSION)
-OBJECT_CACHE_DIR = os.path.join(CACHE_DIR, "objects")
+# Bump when the decoding of anything stored in an object entry changes: cached
+# entries are replayed verbatim and are never re-parsed, so a decoder fix would
+# otherwise keep serving values produced by the old, wrong parser.
+OBJECT_CACHE_VERSION = "v2"
+OBJECT_CACHE_DIR = os.path.join(CACHE_DIR, "objects", OBJECT_CACHE_VERSION)
 OBJECT_CACHE_SAVE_INTERVAL = 60.0
 CACHE_MAX_AGE_DAYS = float(os.environ.get("CRAFTSTORM_CACHE_MAX_AGE_DAYS", "7"))
 
@@ -297,6 +301,14 @@ MSG = {
 NUM_TO_NAME = {}
 for _name, (_freq, _num) in MSG.items():
     NUM_TO_NAME[(_freq, _num)] = _name
+
+# Prim parameter quantisation (indra/llmath/llvolume.h)
+CUT_QUANTA = 0.00002
+SCALE_QUANTA = 0.01
+SHEAR_QUANTA = 0.01
+TAPER_QUANTA = 0.01
+HOLLOW_QUANTA = 0.00002
+REV_QUANTA = 0.015
 
 PCODE_AVATAR = 0x2F  # LL_PCODE_LEGACY_AVATAR = 0x20 | LL_PCODE_LEGACY(15)
 
@@ -1882,6 +1894,7 @@ class Session:
             "isAvatar": pcode == PCODE_AVATAR,
             "isSelf": full_id == self.agent_id,
             "shape": shape,
+            "clickAction": click_action,
         }
         try:
             extras = self._extract_compressed_extras(b, p)
@@ -2051,21 +2064,45 @@ class Session:
                 profile_curve = b[p + 16]
                 if shape is None:
                     shape = self._shape_from_path_profile(path_curve, profile_curve)
-                p_beg = struct.unpack_from("<H", b, p + 1)[0] * 0.00002
-                p_end = struct.unpack_from("<H", b, p + 3)[0] * 0.00002
-                p_scalex = b[p + 5] * 0.01
-                p_scaley = b[p + 6] * 0.01
-                p_twist = struct.unpack_from("<b", b, p + 9)[0]
-                prof_beg = struct.unpack_from("<H", b, p + 17)[0] * 0.00002
-                prof_end = struct.unpack_from("<H", b, p + 19)[0] * 0.00002
-                prof_hollow = struct.unpack_from("<H", b, p + 21)[0] * 0.00002
+                # Quantisation and, crucially, the inversions come from
+                # LLVolumeMessage::unpackPathParams / unpackProfileParams.
+                # Both "end" fields are stored counting down, and the path
+                # scale counts down from 200 -- decoding them as plain values
+                # made every prim report pathEnd/profileEnd = 0, i.e. "cut
+                # everything away", and inverted every taper.
+                def _u16(off):
+                    return struct.unpack_from("<H", b, p + off)[0]
+
+                def _s8(off):
+                    return struct.unpack_from("<b", b, p + off)[0]
+
+                p_beg = min(_u16(1) * CUT_QUANTA, 1.0)
+                p_end = min((50000 - _u16(3)) * CUT_QUANTA, 1.0)
+                p_scalex = (200 - b[p + 5]) * SCALE_QUANTA
+                p_scaley = (200 - b[p + 6]) * SCALE_QUANTA
+                shear_x = _s8(7) * SHEAR_QUANTA
+                shear_y = _s8(8) * SHEAR_QUANTA
+                p_twist = _s8(9) * SCALE_QUANTA
+                p_twist_begin = _s8(10) * SCALE_QUANTA
+                radius_offset = _s8(11) * SCALE_QUANTA
+                taper_x = _s8(12) * TAPER_QUANTA
+                taper_y = _s8(13) * TAPER_QUANTA
+                revolutions = b[p + 14] * REV_QUANTA + 1.0
+                skew = _s8(15) * SCALE_QUANTA
+                prof_beg = min(_u16(17) * CUT_QUANTA, 1.0)
+                prof_end = 1.0 - min(_u16(19) * CUT_QUANTA, 1.0)
+                prof_hollow = min(_u16(21) * HOLLOW_QUANTA, 1.0)
                 volume_params = {
                     "pathCurve": path_curve, "profileCurve": profile_curve,
-                    "pathBegin": p_beg, "pathEnd": p_end,
-                    "pathScaleX": p_scalex, "pathScaleY": p_scaley,
-                    "pathTwist": p_twist,
-                    "profileBegin": prof_beg, "profileEnd": prof_end,
-                    "profileHollow": prof_hollow,
+                    "pathBegin": round(p_beg, 5), "pathEnd": round(p_end, 5),
+                    "pathScaleX": round(p_scalex, 4), "pathScaleY": round(p_scaley, 4),
+                    "pathTwist": round(p_twist, 4), "pathTwistBegin": round(p_twist_begin, 4),
+                    "shearX": round(shear_x, 4), "shearY": round(shear_y, 4),
+                    "radiusOffset": round(radius_offset, 4),
+                    "taperX": round(taper_x, 4), "taperY": round(taper_y, 4),
+                    "revolutions": round(revolutions, 4), "skew": round(skew, 4),
+                    "profileBegin": round(prof_beg, 5), "profileEnd": round(prof_end, 5),
+                    "profileHollow": round(prof_hollow, 5),
                 }
                 p += 23
             else:
@@ -2112,26 +2149,43 @@ class Session:
             pos += 4  # CRC
             pcode = data[pos]; pos += 1
             pos += 1  # Material
-            pos += 1  # ClickAction
+            click_action = data[pos]; pos += 1  # ClickAction
             scale = list(struct.unpack_from("<fff", data, pos)); pos += 12
             objdata, pos = self._read_variable(data, pos, 1)
             parent_id = struct.unpack_from("<I", data, pos)[0]; pos += 4  # ParentID
             pos += 4  # UpdateFlags
             path_curve = data[pos]; profile_curve = data[pos+1]
             shape = self._shape_from_pcode(pcode) or self._shape_from_path_profile(path_curve, profile_curve)
-            p_beg = struct.unpack_from("<H", data, pos + 2)[0] * 0.00002
-            p_end = struct.unpack_from("<H", data, pos + 4)[0] * 0.00002
-            p_scalex = data[pos + 6] * 0.01
-            p_scaley = data[pos + 7] * 0.01
-            prof_beg = struct.unpack_from("<H", data, pos + 17)[0] * 0.00002
-            prof_end = struct.unpack_from("<H", data, pos + 19)[0] * 0.00002
-            prof_hollow = struct.unpack_from("<H", data, pos + 21)[0] * 0.00002
+            # Same quantisation as the compressed path -- see the note there.
+            # In this block PathCurve and ProfileCurve are adjacent, so the
+            # offsets differ, but the inversions are identical.
+            p_beg = min(struct.unpack_from("<H", data, pos + 2)[0] * CUT_QUANTA, 1.0)
+            p_end = min((50000 - struct.unpack_from("<H", data, pos + 4)[0]) * CUT_QUANTA, 1.0)
+            p_scalex = (200 - data[pos + 6]) * SCALE_QUANTA
+            p_scaley = (200 - data[pos + 7]) * SCALE_QUANTA
+            shear_x = struct.unpack_from("<b", data, pos + 8)[0] * SHEAR_QUANTA
+            shear_y = struct.unpack_from("<b", data, pos + 9)[0] * SHEAR_QUANTA
+            p_twist = struct.unpack_from("<b", data, pos + 10)[0] * SCALE_QUANTA
+            p_twist_begin = struct.unpack_from("<b", data, pos + 11)[0] * SCALE_QUANTA
+            radius_offset = struct.unpack_from("<b", data, pos + 12)[0] * SCALE_QUANTA
+            taper_x = struct.unpack_from("<b", data, pos + 13)[0] * TAPER_QUANTA
+            taper_y = struct.unpack_from("<b", data, pos + 14)[0] * TAPER_QUANTA
+            revolutions = data[pos + 15] * REV_QUANTA + 1.0
+            skew = struct.unpack_from("<b", data, pos + 16)[0] * SCALE_QUANTA
+            prof_beg = min(struct.unpack_from("<H", data, pos + 17)[0] * CUT_QUANTA, 1.0)
+            prof_end = 1.0 - min(struct.unpack_from("<H", data, pos + 19)[0] * CUT_QUANTA, 1.0)
+            prof_hollow = min(struct.unpack_from("<H", data, pos + 21)[0] * HOLLOW_QUANTA, 1.0)
             volume_params = {
                 "pathCurve": path_curve, "profileCurve": profile_curve,
-                "pathBegin": p_beg, "pathEnd": p_end,
-                "pathScaleX": p_scalex, "pathScaleY": p_scaley,
-                "profileBegin": prof_beg, "profileEnd": prof_end,
-                "profileHollow": prof_hollow,
+                "pathBegin": round(p_beg, 5), "pathEnd": round(p_end, 5),
+                "pathScaleX": round(p_scalex, 4), "pathScaleY": round(p_scaley, 4),
+                "pathTwist": round(p_twist, 4), "pathTwistBegin": round(p_twist_begin, 4),
+                "shearX": round(shear_x, 4), "shearY": round(shear_y, 4),
+                "radiusOffset": round(radius_offset, 4),
+                "taperX": round(taper_x, 4), "taperY": round(taper_y, 4),
+                "revolutions": round(revolutions, 4), "skew": round(skew, 4),
+                "profileBegin": round(prof_beg, 5), "profileEnd": round(prof_end, 5),
+                "profileHollow": round(prof_hollow, 5),
             }
             pos += 2 + 4 + 4 + 7 + 6
             _te, pos = self._read_variable(data, pos, 2)   # TextureEntry
@@ -2219,6 +2273,7 @@ class Session:
                 "isSelf": full_id == self.agent_id,
                 "parentId": parent_id,
                 "shape": shape,
+                "clickAction": click_action,
                 "textureId": texture_id,
                 "textureIds": texture_ids,
                 "particle": particle,

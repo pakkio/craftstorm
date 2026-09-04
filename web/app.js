@@ -1232,8 +1232,9 @@ function updateHudStats() {
   if (!el) return;
   const simX = playerPos.x.toFixed(1);
   const simY = (-playerPos.z).toFixed(1);
-  const simZ = playerPos.y.toFixed(1);
-  el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span> &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount} &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
+  const pendingMeshes = pendingMeshFetches.size + pendingSculptFetches.size;
+  const fetching = pendingMeshes > 0 ? ` &nbsp;|&nbsp; <b>Downloading:</b> ${pendingMeshes}` : '';
+  el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span> &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount}${fetching} &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
 }
 
 function mergeBufferGeometries(geometries) {
@@ -1575,7 +1576,7 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
       ctx.drawImage(img, 0, 0);
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
       const waiting = pendingSculptFetches.get(sculptId) || [];
-      pendingSculptFetches.delete(sculptId);
+      pendingSculptFetches.delete(sculptId); updateHudStats();
 
       for (const targetMesh of waiting) {
         if (!targetMesh || !targetMesh.parent) continue;
@@ -1591,7 +1592,7 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
     };
     img.src = `/texture/${sculptId}`;
   }
-  pendingSculptFetches.get(sculptId).add(mesh);
+  pendingSculptFetches.get(sculptId).add(mesh); updateHudStats();
 }
 
 // --------------------------------------------------------------------
@@ -1697,7 +1698,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
       .then(meshData => {
         meshAssetCache.set(meshId, meshData);
         const waiting = pendingMeshFetches.get(meshId) || [];
-        pendingMeshFetches.delete(meshId);
+        pendingMeshFetches.delete(meshId); updateHudStats();
         for (const targetMesh of waiting) {
           if (!targetMesh) continue;
           const targetScale = targetMesh.userData._scale || scale;
@@ -1715,10 +1716,10 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
         }
       })
       .catch(err => {
-        pendingMeshFetches.delete(meshId);
+        pendingMeshFetches.delete(meshId); updateHudStats();
       });
   }
-  pendingMeshFetches.get(meshId).add(mesh);
+  pendingMeshFetches.get(meshId).add(mesh); updateHudStats();
 }
 
 function applyLightToMesh(mesh, lightData) {
@@ -1943,6 +1944,7 @@ const INSTANCING_ENABLED = !/[?&]noinstancing\b/.test(location.search);
 
 function instanceKeyFor(msg, shape, material) {
   if (!INSTANCING_ENABLED) return null;
+  if (hasVolumeFeatures(msg.volumeParams, shape)) return null;   // own swept geometry
   if (!INSTANCEABLE_SHAPES.has(shape)) return null;
   if (msg.sculptId || msg.isMesh) return null;            // own geometry, loaded async
   if (msg.light || msg.text || msg.flexible || msg.particle) return null;
@@ -2057,10 +2059,277 @@ function syncInstanceMatrices() {
 
 // Profiling hook: lets a headless run report how much of the scene actually
 // instanced, instead of inferring it from draw-call totals.
+const volStats = { calls: 0, ok: 0, nullShortProfile: 0, nullRingMismatch: 0, nullNoTris: 0 };
 window.__craftstorm = { instanceOf, instanceGroups, objectMeshes, objectState,
                         primMaterialCache, INSTANCEABLE_SHAPES,
-                        displayNames, isDefaultGuestName, selfTagLabel,
+                        displayNames, isDefaultGuestName, selfTagLabel, volStats,
+                        hasVolumeFeatures, buildVolumeGeometry,
                         get selfTagText() { return selfNameSprite?.userData?.text; } };
+
+// --------------------------------------------------------------------
+// Prim volumes: hollow, profile cut, path cut, taper and twist.
+//
+// A prim is a 2D profile swept along a path, and until now only the profile's
+// *type* was honoured -- everything else was drawn as a solid block, which is
+// why prim-built houses (hollow walls, cut arches, tapered roofs) came out
+// wrong. Measured on this region: 608 hollow, 515 profile-cut, 486 tapered.
+//
+// The profile follows LLProfile::genNGon (indra/llmath/llvolume.cpp): points
+// sit at angle 2*pi*(t*ang_scale + offset) on a circle whose radius comes from
+// a small lookup for low side counts -- 0.707107 for a square, which is what
+// turns four points into a unit box rather than an inscribed diamond.
+// --------------------------------------------------------------------
+const NGON_RADIUS = [1, 1, 1, 0.5, 0.707107, 0.53, 0.525, 0.5];
+
+function ngonProfile(sides, offset, angScale, begin, end) {
+  const total = Math.round(sides / angScale);
+  const r = total < 8 ? NGON_RADIUS[total] : 0.5;
+  const at = (t) => {
+    const a = 2 * Math.PI * (t * angScale + offset);
+    return [Math.cos(a) * r, Math.sin(a) * r];
+  };
+  const step = 1 / sides;
+  const pts = [];
+  const tFirst = Math.floor(begin * sides) / sides;
+  const frac = (begin - tFirst) * sides;
+  if (frac < 0.9999) {
+    const a = at(tFirst), b = at(tFirst + step);
+    pts.push([a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]);
+  }
+  let t = tFirst + step;
+  while (t < end - 1e-6) { pts.push(at(t)); t += step; }
+  const tLast = t - step;
+  const lastFrac = (end - tLast) * sides;
+  if (lastFrac > 1e-4) {
+    const a = at(tLast), b = at(tLast + step);
+    pts.push([a[0] + (b[0] - a[0]) * lastFrac, a[1] + (b[1] - a[1]) * lastFrac]);
+  }
+  return pts;
+}
+
+function profileFor(profileCurve, begin, end, segs) {
+  switch (profileCurve & 0x0F) {
+    case 1: return ngonProfile(4, -0.375, 1, begin, end);        // square
+    case 2: case 3: return ngonProfile(3, 0, 1, begin, end);     // triangle
+    case 4: return ngonProfile(3, 0, 1, begin, end);             // right triangle
+    case 5: return ngonProfile(segs, 0, 0.5, begin, end);        // half circle
+    default: return ngonProfile(segs, 0, 1, begin, end);         // circle
+  }
+}
+
+// True when the prim actually differs from the plain solid shape; only then is
+// the slower generic sweep worth building instead of a stock THREE primitive.
+// Escape hatch: ?novolume falls back to the stock primitives.
+const VOLUMES_ENABLED = !/[?&]novolume\b/.test(location.search);
+
+// Cheap identity for the parameters the geometry actually depends on.
+function volumeSignature(vp) {
+  if (!vp) return '-';
+  return [vp.pathCurve, vp.profileCurve, vp.profileBegin, vp.profileEnd, vp.profileHollow,
+          vp.pathBegin, vp.pathEnd, vp.pathScaleX, vp.pathScaleY, vp.pathTwist,
+          vp.pathTwistBegin, vp.shearX, vp.shearY, vp.taperX, vp.taperY,
+          vp.radiusOffset, vp.skew, vp.revolutions].join(',');
+}
+
+function hasVolumeFeatures(vp, shape) {
+  if (shape === 'mesh' || shape === 'sculpt') return false;
+  if (!VOLUMES_ENABLED || !vp) return false;
+  // A circular path always goes through the sweep: a torus, tube, ring or
+  // sphere is defined by revolutions, radius offset and skew, none of which a
+  // stock TorusGeometry can express.
+  const curve = vp.pathCurve & 0xF0;
+  if (curve === 0x20 || curve === 0x30) return true;
+  return (vp.profileHollow || 0) > 0.01
+      || (vp.profileBegin || 0) > 0.001 || (vp.profileEnd ?? 1) < 0.999
+      || (vp.pathBegin || 0) > 0.001 || (vp.pathEnd ?? 1) < 0.999
+      || Math.abs(vp.pathTwist || 0) > 0.01 || Math.abs(vp.pathTwistBegin || 0) > 0.01
+      || Math.abs((vp.pathScaleX ?? 1) - 1) > 0.02
+      || Math.abs((vp.pathScaleY ?? 1) - 1) > 0.02
+      || Math.abs(vp.shearX || 0) > 0.01 || Math.abs(vp.shearY || 0) > 0.01
+      || Math.abs(vp.taperX || 0) > 0.01 || Math.abs(vp.taperY || 0) > 0.01
+      || Math.abs(vp.radiusOffset || 0) > 0.01 || Math.abs(vp.skew || 0) > 0.01
+      || Math.abs((vp.revolutions ?? 1) - 1) > 0.01;
+}
+
+// Hollow hole shape: the profile's high nibble selects a non-conforming hole
+// (a square hole punched through a cylinder, say) instead of a scaled copy of
+// the outer profile.
+function hollowProfileFor(profileCurve, hollow, segs, begin, end) {
+  switch (profileCurve & 0xF0) {
+    case 0x10: return ngonProfile(segs, 0, 1, begin, end).map(p => [p[0] * hollow, p[1] * hollow]);
+    case 0x20: return ngonProfile(4, -0.375, 1, begin, end).map(p => [p[0] * hollow, p[1] * hollow]);
+    case 0x30: return ngonProfile(3, 0, 1, begin, end).map(p => [p[0] * hollow, p[1] * hollow]);
+    default: return profileFor(profileCurve, begin, end, segs).map(p => [p[0] * hollow, p[1] * hollow]);
+  }
+}
+
+// Path points, ported from LLPath::generate / LLPath::genNGon.
+// Each entry carries the frame the profile is swept through: a position, a
+// rotation, and a per-point scale (which is how taper is expressed).
+function buildPath(vp, steps) {
+  const begin = vp.pathBegin || 0;
+  const end = vp.pathEnd ?? 1;
+  const twistBegin = vp.pathTwistBegin || 0;
+  const twist = vp.pathTwist || 0;
+  const shearX = vp.shearX || 0, shearY = vp.shearY || 0;
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const pts = [];
+
+  if ((vp.pathCurve & 0xF0) === 0x20 || (vp.pathCurve & 0xF0) === 0x30) {
+    // Circular path: revolutions, skew and radius offset only exist here.
+    const revolutions = vp.revolutions || 1;
+    const skew = vp.skew || 0;
+    const skewMag = Math.abs(skew);
+    const holeX = (vp.pathScaleX ?? 1) * (1 - skewMag);
+    const holeY = vp.pathScaleY ?? 1;
+    let txB = 1, txE = 1 - (vp.taperX || 0);
+    let tyB = 1, tyE = 1 - (vp.taperY || 0);
+    if (txE > 1) { txB = 2 - txE; txE = 1; }
+    if (tyE > 1) { tyB = 2 - tyE; tyE = 1; }
+    let radiusStart = steps < 8 ? NGON_RADIUS[steps] : 0.5;
+    radiusStart *= 1 - holeY;
+    let radiusEnd = radiusStart;
+    const ro = vp.radiusOffset || 0;
+    if (ro < 0) radiusStart *= 1 + ro; else radiusEnd *= 1 - ro;
+
+    for (let i = 0; i <= steps; i++) {
+      const t = begin + (end - begin) * (i / steps);
+      const ang = 2 * Math.PI * revolutions * t;
+      const r = lerp(radiusStart, radiusEnd, t);
+      const sn = Math.sin(ang) * r, cs = Math.cos(ang) * r;
+      pts.push({
+        pos: [lerp(0, shearX, sn) + lerp(-skew, skew, t) * 0.5,
+              cs + lerp(0, shearY, sn),
+              sn],
+        scale: [holeX * lerp(txB, txE, t), holeY * lerp(tyB, tyE, t)],
+        twist: lerp(twistBegin, twist, t) * 2 * Math.PI - Math.PI,
+        bend: ang,   // rotation about the path axis (X)
+      });
+    }
+    return pts;
+  }
+
+  // Straight path. Taper is a begin/end pair rather than a single factor:
+  // a scale above 1 tapers the *bottom* instead of the top.
+  const sx = vp.pathScaleX ?? 1, sy = vp.pathScaleY ?? 1;
+  const beginScale = [sx > 1 ? 2 - sx : 1, sy > 1 ? 2 - sy : 1];
+  const endScale = [sx < 1 ? sx : 1, sy < 1 ? sy : 1];
+  for (let i = 0; i <= steps; i++) {
+    const t = begin + (end - begin) * (i / steps);
+    pts.push({
+      pos: [lerp(0, shearX, t), lerp(0, shearY, t), t - 0.5],
+      scale: [lerp(beginScale[0], endScale[0], t), lerp(beginScale[1], endScale[1], t)],
+      // LLPath uses pi, not two pi, for the straight-path twist.
+      twist: lerp(Math.PI * twistBegin, Math.PI * twist, t),
+      bend: 0,
+    });
+  }
+  return pts;
+}
+
+function buildVolumeGeometry(vp, scale, detail) {
+  volStats.calls++;
+  const lod = detail === 'low';
+  const segs = lod ? 12 : 24;
+  const circular = (vp.pathCurve & 0xF0) === 0x20 || (vp.pathCurve & 0xF0) === 0x30;
+  const twisted = Math.abs(vp.pathTwist || 0) > 0.01 || Math.abs(vp.pathTwistBegin || 0) > 0.01;
+  const steps = circular
+    ? Math.max(6, Math.round((lod ? 12 : 24) * (vp.revolutions || 1)))
+    : (twisted ? (lod ? 8 : 16) : 1);
+
+  const pBegin = vp.profileBegin || 0;
+  const pEnd = vp.profileEnd ?? 1;
+  const outer = profileFor(vp.profileCurve, pBegin, pEnd, segs);
+  if (outer.length < 2) { volStats.nullShortProfile++; return null; }
+  const hollow = Math.min(Math.max(vp.profileHollow || 0, 0), 0.95);
+  const inner = hollow > 0.01 ? hollowProfileFor(vp.profileCurve, hollow, segs, pBegin, pEnd) : null;
+  const profileOpen = pBegin > 0.001 || pEnd < 0.999;
+
+  const path = buildPath(vp, steps);
+  const n = outer.length;
+  if (inner && inner.length !== n) { volStats.nullRingMismatch++; return null; }
+
+  // Place a profile point into world space: scale, twist about Z, bend about
+  // the path axis, then translate onto the path.
+  const place = (pt, x, y) => {
+    const sx = x * pt.scale[0], sy = y * pt.scale[1];
+    const ct = Math.cos(pt.twist), st = Math.sin(pt.twist);
+    let px = sx * ct - sy * st, py = sx * st + sy * ct, pz = 0;
+    if (pt.bend) {
+      const cb = Math.cos(pt.bend), sb = Math.sin(pt.bend);
+      const ny = py * cb - pz * sb, nz = py * sb + pz * cb;
+      py = ny; pz = nz;
+    }
+    return [px + pt.pos[0], py + pt.pos[1], pz + pt.pos[2]];
+  };
+
+  const rings = path.map(pt => ({
+    out: outer.map(([x, y]) => place(pt, x, y)),
+    in: inner ? inner.map(([x, y]) => place(pt, x, y)) : null,
+  }));
+
+  const pos = [];
+  const quad = (a, b, c, d) => { pos.push(...a, ...b, ...c, ...a, ...c, ...d); };
+  const closedProfile = !profileOpen;
+  // A full-revolution circular path with no skew/taper/radius change closes on
+  // itself, so it needs no end caps and one extra connecting segment.
+  const pathClosed = circular && (vp.pathEnd ?? 1) - (vp.pathBegin || 0) > 0.999
+    && Math.abs(vp.skew || 0) < 0.001 && Math.abs(vp.radiusOffset || 0) < 0.001;
+
+  for (let i = 0; i < rings.length - 1; i++) {
+    const A = rings[i], B = rings[i + 1];
+    const last = closedProfile ? n : n - 1;
+    for (let j = 0; j < last; j++) {
+      const k = (j + 1) % n;
+      quad(A.out[j], B.out[j], B.out[k], A.out[k]);
+      if (inner) quad(A.in[k], B.in[k], B.in[j], A.in[j]);
+    }
+  }
+
+  if (!pathClosed) {
+    for (const [ring, flip] of [[rings[0], true], [rings[rings.length - 1], false]]) {
+      const last = closedProfile ? n : n - 1;
+      if (inner) {
+        for (let j = 0; j < last; j++) {
+          const k = (j + 1) % n;
+          if (flip) quad(ring.out[k], ring.in[k], ring.in[j], ring.out[j]);
+          else quad(ring.out[j], ring.in[j], ring.in[k], ring.out[k]);
+        }
+      } else {
+        const c = ring.out.reduce((acc, p) => [acc[0] + p[0] / n, acc[1] + p[1] / n, acc[2] + p[2] / n], [0, 0, 0]);
+        for (let j = 0; j < last; j++) {
+          const k = (j + 1) % n;
+          if (flip) pos.push(...c, ...ring.out[k], ...ring.out[j]);
+          else pos.push(...c, ...ring.out[j], ...ring.out[k]);
+        }
+      }
+    }
+  }
+
+  if (profileOpen) {
+    for (let i = 0; i < rings.length - 1; i++) {
+      const A = rings[i], B = rings[i + 1];
+      const cA = inner ? A.in[0] : A.out.reduce((a, p) => [a[0] + p[0] / n, a[1] + p[1] / n, a[2] + p[2] / n], [0, 0, 0]);
+      const cB = inner ? B.in[0] : B.out.reduce((a, p) => [a[0] + p[0] / n, a[1] + p[1] / n, a[2] + p[2] / n], [0, 0, 0]);
+      quad(A.out[0], cA, cB, B.out[0]);
+      const eA = inner ? A.in[n - 1] : cA;
+      const eB = inner ? B.in[n - 1] : cB;
+      quad(B.out[n - 1], eB, eA, A.out[n - 1]);
+    }
+  }
+
+  if (!pos.length) { volStats.nullNoTris++; return null; }
+  volStats.ok++;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  // Built in prim space (profile in XY, swept along Z); the rest of the viewer
+  // works in sim (x, y, z) -> three (x, z, -y), same as makePrimGeometry.
+  geo.rotateX(-Math.PI / 2);
+  geo.scale(Math.max(scale[0], 0.01), Math.max(scale[2], 0.01), Math.max(scale[1], 0.01));
+  geo.computeBoundingSphere();
+  return geo;
+}
 
 function makePrimGeometry(shape, scale, detail = 'high') {
   const sx = Math.max(scale[0], 0.05), sy = Math.max(scale[2], 0.05), sz = Math.max(scale[1], 0.05);
@@ -2200,7 +2469,9 @@ function upsertObject(msg) {
       } else {
         materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape, faceColors[0]);
       }
-      const instKey = instanceKeyFor(msg, shape, materials);
+      const volGeo = hasVolumeFeatures(msg.volumeParams, shape)
+        ? buildVolumeGeometry(msg.volumeParams, scale, 'high') : null;
+      const instKey = volGeo ? null : instanceKeyFor(msg, shape, materials);
       if (instKey) {
         // Proxy: shared unit geometry sized by .scale, so it still raycasts as
         // the real shape but adds no geometry and no draw call of its own.
@@ -2211,9 +2482,10 @@ function upsertObject(msg) {
         mesh.userData._realMaterial = materials;
         assignInstance(msg.localId, instKey, shape, materials);
       } else {
-        mesh = new THREE.Mesh(makePrimGeometry(shape, scale), materials);
+        mesh = new THREE.Mesh(volGeo || makePrimGeometry(shape, scale), materials);
         mesh.castShadow = true;
         mesh.receiveShadow = true;
+        if (volGeo) mesh.userData._volume = true;
       }
       mesh.userData._shape = shape;
       mesh.userData._scale = scale;
@@ -2226,10 +2498,21 @@ function upsertObject(msg) {
     const shape = resolveObjectShape(msg);
     const detail = mesh.userData._detail || 'high';
     const prevScale = mesh.userData._scaleKey;
-    const newKey = `${shape}:${msg.scale[0].toFixed(3)},${msg.scale[1].toFixed(3)},${msg.scale[2].toFixed(3)}:${detail}`;
+    // The volume signature belongs in the rebuild key: a prim is often created
+    // from an update that carries no shape parameters, and the hollow/cut/taper
+    // data arrives afterwards. Keying on scale alone meant that second message
+    // never rebuilt the geometry, so most featured prims stayed plain blocks.
+    const vsig = volumeSignature(msg.volumeParams);
+    const newKey = `${shape}:${msg.scale[0].toFixed(3)},${msg.scale[1].toFixed(3)},${msg.scale[2].toFixed(3)}:${detail}:${vsig}`;
     mesh.userData._shape = shape;
     mesh.userData._scale = msg.scale;
-    if (mesh.userData._instanceKey) {
+    if (mesh.userData._instanceKey && hasVolumeFeatures(msg.volumeParams, shape)) {
+      // It has just been revealed to need its own swept geometry.
+      unInstance(msg.localId, mesh);
+      const g = buildVolumeGeometry(msg.volumeParams, msg.scale, detail);
+      if (g) { disposeGeometry(mesh.geometry); mesh.geometry = g; mesh.userData._volume = true; }
+      mesh.userData._scaleKey = newKey;
+    } else if (mesh.userData._instanceKey) {
       // Instanced: geometry is the shared unit mesh, so resizing is just the
       // proxy's own scale -- syncInstanceMatrices carries it to the instance.
       mesh.scale.set(Math.max(msg.scale[0], 0.05), Math.max(msg.scale[2], 0.05), Math.max(msg.scale[1], 0.05));
@@ -2238,7 +2521,10 @@ function upsertObject(msg) {
       if (mesh.userData._isMeshAsset && mesh.userData._meshId) {
         applyMeshAssetToMesh(mesh, mesh.userData._meshId, msg.scale, mesh.userData._textureIds);
       } else if (!mesh.userData._isMeshAsset) {
-        const geom = makePrimGeometry(shape, msg.scale, detail);
+        const rebuilt = hasVolumeFeatures(msg.volumeParams, shape)
+          ? buildVolumeGeometry(msg.volumeParams, msg.scale, detail) : null;
+        const geom = rebuilt || makePrimGeometry(shape, msg.scale, detail);
+        mesh.userData._volume = !!rebuilt;
         disposeGeometry(mesh.geometry);
         mesh.geometry = geom;
         if (!mesh.material.map && (shape === 'tree' || shape === 'grass')) {
@@ -2280,6 +2566,7 @@ function upsertObject(msg) {
   // 3D Mesh asset handling (sculptType == 5, GLTF == 6, or shape == 'mesh' with valid asset UUID)
   if (!isAvatar && msg.sculptId && (msg.sculptType === 5 || msg.sculptType === 6 || msg.shape === 'mesh' || msg.isMesh)) {
     unInstance(msg.localId, mesh);
+    mesh.userData._volume = false;   // the asset owns the geometry from here
     mesh.userData._meshId = msg.sculptId;
     mesh.userData._textureIds = msg.textureIds || (msg.textureId ? [msg.textureId] : []);
     applyMeshAssetToMesh(mesh, msg.sculptId, msg.scale || [1,1,1], mesh.userData._textureIds);
@@ -2288,6 +2575,7 @@ function upsertObject(msg) {
   // Sculpted mesh handling (procedural RGB displacement)
   if (!isAvatar && msg.sculptId && msg.sculptType && msg.sculptType !== 5 && msg.sculptType !== 6) {
     unInstance(msg.localId, mesh);
+    mesh.userData._volume = false;   // the sculpt owns the geometry from here
     mesh.userData._sculptId = msg.sculptId;
     mesh.userData._sculptType = msg.sculptType;
     mesh.userData._sculptFlags = msg.sculptFlags || 0;
@@ -2354,6 +2642,7 @@ function upsertObject(msg) {
     pcode: msg.pcode,
     isAvatar,
     isSelf: msg.isSelf,
+    clickAction: msg.clickAction !== undefined ? msg.clickAction : (prev?.clickAction || 0),
     name,
     desc,
     text,
@@ -2826,7 +3115,7 @@ function onLoggedIn(msg) {
   document.getElementById('chatbar').style.display = 'flex';
   document.getElementById('toolbar').style.display = 'flex';
   document.getElementById('campad').style.display = 'flex';
-  document.getElementById('crosshair').style.display = 'block';
+  document.getElementById('crosshair').style.display = 'none';
   selectedSex = getSelectedSex();
   rebuildSelfAvatar(selectedSex, false);
   selfChatName = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
@@ -3029,15 +3318,11 @@ renderer.domElement.addEventListener('click', () => {
   if (document.activeElement && typeof document.activeElement.blur === 'function') {
     document.activeElement.blur();
   }
-  if (loggedIn && document.pointerLockElement !== renderer.domElement) renderer.domElement.requestPointerLock();
 });
 // double-click to touch pointed object without needing T
 renderer.domElement.addEventListener('dblclick', (e) => {
   if (selectedLocalId != null) {
-    const st = objectState.get(selectedLocalId);
-    const objName = getObjectName(st);
     touchObject(selectedLocalId);
-    addChatLine('System', `Touched "${objName}"`);
     e.preventDefault();
   }
 });
@@ -3056,17 +3341,20 @@ renderer.domElement.addEventListener('contextmenu', (e) => {
   }
 });
 renderer.domElement.addEventListener('mousedown', (e) => {
-  if (document.pointerLockElement !== renderer.domElement) return;
   if (e.button === 0) { mouseState.left = true; e.preventDefault(); }
   else if (e.button === 2) { mouseState.right = true; e.preventDefault(); }
+  if (loggedIn) renderer.domElement.requestPointerLock();
 });
 window.addEventListener('mouseup', (e) => {
   if (e.button === 0) mouseState.left = false;
   else if (e.button === 2) mouseState.right = false;
+  if (!mouseState.left && !mouseState.right && document.pointerLockElement === renderer.domElement) {
+    document.exitPointerLock();
+  }
 });
 
 document.addEventListener('mousemove', (e) => {
-  if (document.pointerLockElement !== renderer.domElement) return;
+  if (document.pointerLockElement !== renderer.domElement && !mouseState.left && !mouseState.right) return;
   yawEuler -= e.movementX * 0.0025;
   pitchEuler -= e.movementY * 0.0025;
   pitchEuler = Math.max(-1.4, Math.min(1.4, pitchEuler));
@@ -3192,7 +3480,19 @@ function updateTargetHint(st, dist) {
   const objName = getObjectName(st);
   const distStr = typeof dist === 'number' ? dist.toFixed(1) : dist;
   const isAv = st?.isAvatar;
-  const actionText = isAv ? 'Avatar' : 'Click/DblClick/E/T touch · G sit';
+  let actionText = '';
+  if (isAv) {
+    actionText = 'Avatar';
+  } else {
+    const actions = [];
+    if (st.clickAction === 1) actions.push(`Click to ${st.sitName || 'Sit'}`);
+    else if (st.clickAction === 2) actions.push(`Click to Buy`);
+    else if (st.clickAction === 3) actions.push(`Click to Pay`);
+    else if (st.clickAction === 4) actions.push(`Click to Open`);
+    else if (st.touchName) actions.push(`Click to ${st.touchName}`);
+    actions.push('G to sit');
+    actionText = actions.join(' · ');
+  }
   targetHint.innerHTML = `<span class="obj-name">${escapeHtml(objName)}</span> <span class="obj-dist">${distStr}m</span><div class="obj-actions">${actionText}</div>`;
 }
 
@@ -3227,7 +3527,6 @@ function hideTargetHint() {
 }
 const crosshairEl = document.getElementById('crosshair');
 let mouseUV = new THREE.Vector2(0,0);
-let useMousePick = false;
 renderer.domElement.addEventListener('mousemove', (e) => {
   lastMouseClientX = e.clientX;
   lastMouseClientY = e.clientY;
@@ -3235,9 +3534,6 @@ renderer.domElement.addEventListener('mousemove', (e) => {
     const rect = renderer.domElement.getBoundingClientRect();
     mouseUV.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     mouseUV.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-    useMousePick = true;
-  } else {
-    useMousePick = false;
   }
 });
 renderer.domElement.addEventListener('click', (e) => {
@@ -3259,8 +3555,7 @@ renderer.domElement.addEventListener('click', (e) => {
 });
 
 function pickObject() {
-  const uv = useMousePick && document.pointerLockElement !== renderer.domElement ? mouseUV : new THREE.Vector2(0,0);
-  raycaster.setFromCamera(uv, camera);
+  raycaster.setFromCamera(mouseUV, camera);
   raycaster.layers.enable(PROXY_LAYER);  // instanced prims pick via their proxy
   raycaster.far = TOUCH_RANGE;
   const entries = [...objectMeshes.entries()];
@@ -3290,15 +3585,9 @@ function pickObject() {
 
           updateTargetHint(st, hit[0].distance);
 
-          if (useMousePick && document.pointerLockElement !== renderer.domElement) {
-            targetHint.style.top = `${lastMouseClientY + 16}px`;
-            targetHint.style.left = `${lastMouseClientX}px`;
-            targetHint.style.transform = 'translate(-50%, 0)';
-          } else {
-            targetHint.style.top = '50%';
-            targetHint.style.left = '50%';
-            targetHint.style.transform = 'translate(-50%, 16px)';
-          }
+          targetHint.style.top = `${lastMouseClientY + 16}px`;
+          targetHint.style.left = `${lastMouseClientX}px`;
+          targetHint.style.transform = 'translate(-50%, 0)';
 
           showTargetHint();
           crosshairEl.classList.add('target');
@@ -3405,6 +3694,7 @@ function updatePrimCulling() {
     }
     mesh.visible = dist <= DRAW_DISTANCE;
     if (mesh.userData._isMeshAsset || mesh.userData._meshId) continue;
+    if (mesh.userData._volume) continue;   // swept geometry, not a stock shape
     const shape = mesh.userData._shape;
     const wantDetail = dist <= LOD_DISTANCE ? 'high' : 'low';
     if (mesh.userData._detail === wantDetail) continue;

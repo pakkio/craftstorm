@@ -8,9 +8,22 @@ const http = require('http');
 
 function httpRequest({ hostname, port, path, method = 'GET', body = null, headers = {}, timeoutMs = 15000 }) {
   return new Promise((resolve, reject) => {
+    // Node falls back to `Transfer-Encoding: chunked` for any request body it
+    // has no Content-Length for, and OpenSim's built-in web server does not
+    // read chunked request bodies -- it answers with an empty 404 rather than
+    // an error, so an XML-RPC login comes back unparseable and surfaces as a
+    // bogus "login rejected: login failed" instead of a transport failure.
+    // bridge.py never hit this: Python's http.client sets Content-Length
+    // itself for a str/bytes body. Send the body as one pre-measured buffer.
+    const payload = body == null ? null : (Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8'));
+    const finalHeaders = { ...headers };
+    if (payload !== null && !Object.keys(finalHeaders).some((h) => h.toLowerCase() === 'content-length')) {
+      finalHeaders['Content-Length'] = payload.length;
+    }
+
     const req = http.request(
       {
-        hostname, port, path, method, headers, timeout: timeoutMs,
+        hostname, port, path, method, headers: finalHeaders, timeout: timeoutMs,
         // OpenSim's built-in web server (OSWebServer) sends responses that
         // are technically non-conformant (observed: extra bytes after a
         // `Connection: close` response Node's strict llhttp parser treats
@@ -30,7 +43,7 @@ function httpRequest({ hostname, port, path, method = 'GET', body = null, header
     );
     req.on('timeout', () => req.destroy(new Error(`request to ${hostname}:${port}${path} timed out`)));
     req.on('error', reject);
-    if (body != null) req.write(body);
+    if (payload !== null) req.write(payload);
     req.end();
   });
 }

@@ -2977,10 +2977,13 @@ function handleBridgeMessage(msg) {
       }
       break;
     }
-    case 'chat':
-      addChatLine(msg.from, msg.message);
-      if (msg.from !== selfChatName) speakLine(msg.from, msg.message);
+    case 'chat': {
+      const dName = (msg.sourceId && displayNames.get(msg.sourceId)) || msg.from;
+      addChatLine(dName, msg.message);
+      // Fallback: check if either dName or msg.from matches selfChatName
+      if (dName !== selfChatName && msg.from !== selfChatName) speakLine(dName, msg.message);
       break;
+    }
   }
 }
 
@@ -3617,7 +3620,12 @@ const EYE_HEIGHT = 1.62;
 // (~3.03) * CameraOffsetScale (1.1) = ~3.34m. The web viewer previously sat
 // noticeably further back (4.8m), which alongside the too-wide FOV made the
 // world read as smaller/more distant than in the real client.
-const CAM_DISTANCE = 3.34;
+let camDistance = 3.34;
+document.addEventListener('wheel', (e) => {
+  if (cameraMode !== 'rear') return;
+  camDistance += e.deltaY * 0.005;
+  camDistance = Math.max(1.0, Math.min(30, camDistance));
+});
 // Front View preset (indra/newview/app_settings/camera/Front.xml
 // CameraOffsetRearView (2.2, 0, 0) * CameraOffsetScale 1 -- avatar-local +X is
 // "in front of the avatar", so this puts the camera facing back at them.
@@ -3822,7 +3830,7 @@ function animate() {
       const faceOffset = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(0, yawEuler, 0)).multiplyScalar(FRONT_DISTANCE);
       camera.position.copy(lookTarget).add(faceOffset);
     } else {
-      const camOffset = new THREE.Vector3(0, 0, CAM_DISTANCE).applyEuler(new THREE.Euler(pitchEuler, yawEuler, 0, 'YXZ'));
+      const camOffset = new THREE.Vector3(0, 0, camDistance).applyEuler(new THREE.Euler(pitchEuler, yawEuler, 0, 'YXZ'));
       camera.position.copy(lookTarget).add(camOffset);
     }
     camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);

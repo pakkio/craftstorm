@@ -3344,14 +3344,28 @@ renderer.domElement.addEventListener('contextmenu', (e) => {
     e.preventDefault();
   }
 });
+let mouseDragStartRot = null;
 renderer.domElement.addEventListener('mousedown', (e) => {
   if (e.button === 0) { mouseState.left = true; e.preventDefault(); }
   else if (e.button === 2) { mouseState.right = true; e.preventDefault(); }
+  mouseDragStartRot = { yaw: yawEuler, pitch: pitchEuler };
   if (loggedIn) renderer.domElement.requestPointerLock();
 });
 window.addEventListener('mouseup', (e) => {
   if (e.button === 0) mouseState.left = false;
   else if (e.button === 2) mouseState.right = false;
+
+  const rotDist = mouseDragStartRot ? Math.abs(yawEuler - mouseDragStartRot.yaw) + Math.abs(pitchEuler - mouseDragStartRot.pitch) : 100;
+  if (rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
+    raycaster.setFromCamera(mouseUV, camera);
+    raycaster.far = TOUCH_RANGE;
+    const hits = raycaster.intersectObjects([...objectMeshes.values()], true);
+    if (hits.length && hits[0].distance < TOUCH_RANGE) {
+      touchObject(selectedLocalId);
+    }
+  }
+  mouseDragStartRot = null;
+
   if (!mouseState.left && !mouseState.right && document.pointerLockElement === renderer.domElement) {
     document.exitPointerLock();
   }
@@ -3538,23 +3552,6 @@ renderer.domElement.addEventListener('mousemove', (e) => {
     const rect = renderer.domElement.getBoundingClientRect();
     mouseUV.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     mouseUV.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-  }
-});
-renderer.domElement.addEventListener('click', (e) => {
-  // when not locked, clicking an object directly touches it
-  if (document.pointerLockElement !== renderer.domElement && selectedLocalId!=null && loggedIn) {
-    // only touch if click was on canvas and not UI
-    const rect = renderer.domElement.getBoundingClientRect();
-    const x = ((e.clientX - rect.left)/rect.width)*2-1;
-    const y = -((e.clientY - rect.top)/rect.height)*2+1;
-    // quick ray test at click position
-    raycaster.setFromCamera(new THREE.Vector2(x,y), camera);
-    raycaster.far = TOUCH_RANGE;
-    const meshes = [...objectMeshes.values()];
-    const hits = raycaster.intersectObjects(meshes, true);
-    if (hits.length && hits[0].distance < TOUCH_RANGE) {
-      touchObject(selectedLocalId);
-    }
   }
 });
 

@@ -334,7 +334,7 @@ TEXTURE_FETCH_TIMEOUT = 25
 # binds on all interfaces and MCP tools can inspect session data and send chat.
 MCP_AUTH_TOKEN = os.environ.get("MCP_TOKEN")
 MCP_SERVER_NAME = "craftstorm-bridge"
-MCP_SERVER_VERSION = "0.3"
+MCP_SERVER_VERSION = "0.4"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MCP_START_TIME = time.time()
 MCP_MAX_BODY = 1048576  # refuse absurd POST bodies before reading them
@@ -4081,6 +4081,23 @@ def _mcp_snapshot():
     }
 
 
+def _mcp_is_spinning(obj):
+    """True when a cached object carries a nonzero TargetOmega vector."""
+    try:
+        return any(abs(float(v)) > 1e-9 for v in (obj.get("omega") or []))
+    except (TypeError, ValueError):
+        return False
+
+
+def _mcp_is_tex_animated(obj):
+    """True when a cached object carries an enabled texture animation."""
+    try:
+        ta = obj.get("textureAnim") or {}
+        return bool(int(ta.get("mode", 0)) & 1) and float(ta.get("rate", 0)) != 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _mcp_tool_defs():
     return [
         {
@@ -4259,12 +4276,16 @@ async def _mcp_call_tool(name, args):
             max_n = 50
         avatars_only = bool(args.get("avatars_only", False))
         filt = (args.get("name_filter") or "").lower()
+        avatar_anims = getattr(s, "avatar_anims", None) or {}
+        object_anims = getattr(s, "object_anims", None) or {}
         out = []
         for o in s.objects.values():
             if avatars_only and not o.get("isAvatar"):
                 continue
             if filt and filt not in str(o.get("name", "")).lower():
                 continue
+            fid = o.get("fullId")
+            playing = (avatar_anims.get(fid) or object_anims.get(fid)) if fid else None
             out.append({
                 "localId": o.get("localId"),
                 "fullId": o.get("fullId"),
@@ -4273,6 +4294,9 @@ async def _mcp_call_tool(name, args):
                 "pos": list(o["pos"]) if o.get("pos") else None,
                 "isAvatar": bool(o.get("isAvatar")),
                 "isSelf": bool(o.get("isSelf")),
+                "spinning": _mcp_is_spinning(o),
+                "texAnim": _mcp_is_tex_animated(o),
+                "playingAnims": len(playing or []),
             })
             if len(out) >= max_n:
                 break

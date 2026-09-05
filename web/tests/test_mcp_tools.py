@@ -24,12 +24,22 @@ def make_session(**overrides):
         "objects": {
             7: {"localId": 7, "fullId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
                 "name": "Cube", "shape": "box", "pos": [10.0, 20.0, 30.0],
-                "isAvatar": False},
+                "isAvatar": False, "omega": [0.0, 0.0, 1.5],
+                "textureAnim": {"mode": 1, "face": -1, "sizeX": 1, "sizeY": 1,
+                                "start": 0.0, "length": 0.0, "rate": 1.0}},
             9: {"localId": 9, "fullId": "99999999-8888-7777-6666-555555555555",
                 "name": "Syra", "pos": [11.0, 21.0, 25.0], "isAvatar": True},
         },
         "region_size": [256, 256],
         "region_handle": 12345,
+        "avatar_anims": {
+            "99999999-8888-7777-6666-555555555555": [
+                ("cccccccc-dddd-eeee-ffff-000000000010", 3)],
+        },
+        "object_anims": {
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee": [
+                ("cccccccc-dddd-eeee-ffff-000000000011", 1)],
+        },
     }
 
     async def send_teleport_local(x, y, z):
@@ -65,11 +75,13 @@ class ToolDefsTest(unittest.TestCase):
         defs = {d["name"]: d for d in bridge._mcp_tool_defs()}
         for name in ("bridge_status", "agent_info", "scene_summary", "list_objects",
                      "send_chat", "send_im", "object_details", "teleport_to",
-                     "touch_object", "sit_on", "stand_up", "object_properties"):
+                     "touch_object", "sit_on", "stand_up", "object_properties",
+                     "list_animations", "anim_clip_info"):
             self.assertIn(name, defs, f"missing tool {name}")
             self.assertIn("description", defs[name])
             self.assertIn("inputSchema", defs[name])
-        for name in ("object_details", "teleport_to", "sit_on", "object_properties"):
+        for name in ("object_details", "teleport_to", "sit_on", "object_properties",
+                     "anim_clip_info"):
             self.assertIn("required", defs[name]["inputSchema"])
 
     def test_unknown_tool_errors(self):
@@ -90,6 +102,7 @@ class LoggedOutTest(unittest.TestCase):
                 ("sit_on", {"fullId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}),
                 ("stand_up", {}),
                 ("object_properties", {"fullId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}),
+                ("list_animations", {}),
             ):
                 text, is_error = asyncio.run(bridge._mcp_call_tool(name, args))
                 self.assertTrue(is_error, name)
@@ -256,6 +269,125 @@ class PropWaiterTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.TimeoutError):
             await bridge.Session.wait_object_properties(s, "abc", timeout=0.05)
         self.assertEqual(s._prop_waiters, {})
+
+
+class AnimFlagHelperTest(unittest.TestCase):
+    def test_spinning(self):
+        self.assertTrue(bridge._mcp_is_spinning({"omega": [0, 0, 1.5]}))
+        self.assertFalse(bridge._mcp_is_spinning({"omega": [0.0, 0.0, 0.0]}))
+        self.assertFalse(bridge._mcp_is_spinning({}))
+        self.assertFalse(bridge._mcp_is_spinning({"omega": "bogus"}))
+        self.assertFalse(bridge._mcp_is_spinning({"omega": None}))
+
+    def test_tex_animated(self):
+        self.assertTrue(bridge._mcp_is_tex_animated({"textureAnim": {"mode": 1, "rate": 2.0}}))
+        self.assertFalse(bridge._mcp_is_tex_animated({"textureAnim": {"mode": 0, "rate": 1.0}}))
+        self.assertFalse(bridge._mcp_is_tex_animated({"textureAnim": {"mode": 1, "rate": 0.0}}))
+        self.assertFalse(bridge._mcp_is_tex_animated({}))
+        self.assertFalse(bridge._mcp_is_tex_animated({"textureAnim": None}))
+
+
+class ListObjectsFlagsTest(unittest.TestCase):
+    def test_animation_flags_present(self):
+        old = bridge.LAST_LOGGED_IN_SESSION
+        bridge.LAST_LOGGED_IN_SESSION = make_session()
+        try:
+            text, is_error = asyncio.run(bridge._mcp_call_tool("list_objects", {}))
+            self.assertFalse(is_error, text)
+            by_id = {o["localId"]: o for o in json.loads(text)["objects"]}
+            self.assertTrue(by_id[7]["spinning"])
+            self.assertTrue(by_id[7]["texAnim"])
+            self.assertEqual(by_id[7]["playingAnims"], 1)
+            self.assertFalse(by_id[9]["spinning"])
+            self.assertFalse(by_id[9]["texAnim"])
+            self.assertEqual(by_id[9]["playingAnims"], 1)
+        finally:
+            bridge.LAST_LOGGED_IN_SESSION = old
+
+
+class ListAnimationsTest(unittest.TestCase):
+    def test_all_targets(self):
+        old = bridge.LAST_LOGGED_IN_SESSION
+        bridge.LAST_LOGGED_IN_SESSION = make_session()
+        try:
+            text, is_error = asyncio.run(bridge._mcp_call_tool("list_animations", {}))
+            self.assertFalse(is_error, text)
+            body = json.loads(text)
+            self.assertEqual(body["count"], 2)
+            by_full = {t["fullId"]: t for t in body["targets"]}
+            av = by_full["99999999-8888-7777-6666-555555555555"]
+            self.assertTrue(av["isAvatar"])
+            self.assertEqual(av["localId"], 9)
+            self.assertEqual(av["anims"], [{"id": "cccccccc-dddd-eeee-ffff-000000000010", "seq": 3}])
+            ob = by_full["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]
+            self.assertFalse(ob["isAvatar"])
+            self.assertEqual(ob["localId"], 7)
+        finally:
+            bridge.LAST_LOGGED_IN_SESSION = old
+
+    def test_single_idle_and_unknown(self):
+        old = bridge.LAST_LOGGED_IN_SESSION
+        s = make_session(object_anims={})
+        bridge.LAST_LOGGED_IN_SESSION = s
+        try:
+            text, is_error = asyncio.run(bridge._mcp_call_tool(
+                "list_animations", {"fullId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}))
+            self.assertFalse(is_error, text)
+            self.assertEqual(json.loads(text)["anims"], [])
+            _, is_error = asyncio.run(bridge._mcp_call_tool(
+                "list_animations", {"fullId": "00000000-0000-0000-0000-000000000000"}))
+            self.assertTrue(is_error)
+        finally:
+            bridge.LAST_LOGGED_IN_SESSION = old
+
+
+class AnimClipInfoTest(unittest.TestCase):
+    CLIP_ID = "cccccccc-dddd-eeee-ffff-000000000020"
+
+    def test_cached_clip_metadata(self):
+        bridge.ANIM_CLIP_CACHE[self.CLIP_ID] = {
+            "duration": 2.5, "loop": True, "loopIn": 0.0, "loopOut": 2.5,
+            "priority": 4,
+            "joints": {
+                "mHead": {"pr": 4, "r": [[0.0, 0, 0, 0, 1], [1.0, 0, 0, 0, 1]]},
+                "mPelvis": {"pr": 4, "p": [[0.0, 0, 0.9, 0]]},
+            },
+        }
+        try:
+            text, is_error = asyncio.run(
+                bridge._mcp_call_tool("anim_clip_info", {"animId": self.CLIP_ID}))
+            self.assertFalse(is_error, text)
+            body = json.loads(text)
+            self.assertTrue(body["cached"])
+            self.assertEqual(body["duration"], 2.5)
+            self.assertTrue(body["loop"])
+            self.assertEqual(body["jointCount"], 2)
+            self.assertEqual(body["joints"], ["mHead", "mPelvis"])
+            self.assertEqual(body["rotKeys"], 2)
+            self.assertEqual(body["posKeys"], 1)
+        finally:
+            bridge.ANIM_CLIP_CACHE.pop(self.CLIP_ID, None)
+
+    def test_bad_and_uncached_ids(self):
+        _, is_error = asyncio.run(bridge._mcp_call_tool("anim_clip_info", {"animId": "bogus"}))
+        self.assertTrue(is_error)
+        text, is_error = asyncio.run(bridge._mcp_call_tool(
+            "anim_clip_info", {"animId": "cccccccc-dddd-eeee-ffff-000000000099"}))
+        self.assertTrue(is_error)
+        self.assertIn("not cached", text)
+
+    def test_works_logged_out(self):
+        old = bridge.LAST_LOGGED_IN_SESSION
+        bridge.LAST_LOGGED_IN_SESSION = None
+        bridge.ANIM_CLIP_CACHE[self.CLIP_ID] = {"duration": 1.0, "loop": False,
+                                                "joints": {"mHead": {"pr": 1, "r": []}}}
+        try:
+            text, is_error = asyncio.run(
+                bridge._mcp_call_tool("anim_clip_info", {"animId": self.CLIP_ID}))
+            self.assertFalse(is_error, text)
+        finally:
+            bridge.ANIM_CLIP_CACHE.pop(self.CLIP_ID, None)
+            bridge.LAST_LOGGED_IN_SESSION = old
 
 
 if __name__ == "__main__":

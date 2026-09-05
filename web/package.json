@@ -4,7 +4,8 @@
   "description": "OpenSim/CraftSim <-> browser bridge (Node.js port of bridge.py)",
   "main": "bridge.js",
   "scripts": {
-    "start": "node bridge.js"
+    "start": "node bridge.js",
+    "test": "node --test tests/*.test.mjs"
   },
   "keywords": [],
   "author": "",

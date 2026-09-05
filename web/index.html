@@ -27,6 +27,10 @@
   #hud { position: absolute; top: 10px; left: 10px; font-size: 12px; color: #cde; background: rgba(0,0,0,.35); padding: 8px 10px; border-radius: 6px; pointer-events: none; display: none; min-width: 320px; }
   #hud b { color: #fff; }
   #hud-stats { font-size: 11px; color: #8fb; margin-top: 4px; }
+  #hud-render { font-size: 13px; color: #cde; margin-top: 3px; font-family: monospace; letter-spacing: 0.5px; }
+  #hud-compass { position: relative; width: max-content; margin-top: 2px; font-family: monospace; }
+  #compass-tape { display: block; background: rgba(10,15,20,0.55); border: 1px solid rgba(100,160,200,0.25); border-radius: 4px; }
+  #hud-hdg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); font-size: 10px; color: #ffd166; letter-spacing: 1px; background: rgba(10,15,20,.65); padding: 0 4px; border-radius: 3px; white-space: nowrap; }
   /* #hud is pointer-events:none so it never eats clicks meant for the world;
      the slider has to opt back in or it cannot be dragged. */
   #hud-draw { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
@@ -40,6 +44,24 @@
   }
   #chatlog div { margin: 2px 0; }
   #chatlog .name { color: #7fd08a; font-weight: 600; }
+
+  /* Instant messages live apart from public chat, in their own colours:
+     public names are green, IM names are purple, outgoing lines blue. */
+  #implog {
+    position: absolute; left: 400px; bottom: 54px; width: 340px; max-height: 220px; overflow-y: auto;
+    background: rgba(20,12,28,.62); border: 1px solid rgba(150,110,220,.35); border-radius: 6px;
+    padding: 6px 10px; font-size: 13px; display: none;
+  }
+  #implog div { margin: 2px 0; }
+  #implog .im-name { color: #d18aff; font-weight: 600; }
+  #implog .im-out { color: #8ab8ff; font-style: italic; }
+  #implog .im-head { color: #b79ced; font-size: 11px; letter-spacing: 1px; border-bottom: 1px solid rgba(150,110,220,.3); padding-bottom: 2px; margin-bottom: 4px; }
+  #imtoast {
+    position: absolute; right: 10px; bottom: 120px; max-width: 300px; display: none;
+    background: rgba(30,18,44,.92); border: 1px solid rgba(150,110,220,.6); border-radius: 6px;
+    padding: 8px 12px; font-size: 13px; color: #e8d5ff; z-index: 60; pointer-events: none;
+  }
+  #imtoast b { color: #d18aff; }
 
   #chatbar { position: absolute; left: 10px; bottom: 12px; width: 380px; display: none; gap: 6px; }
   #chatbar input { flex: 1; padding: 8px; border-radius: 6px; border: 1px solid #354; background: rgba(14,20,24,.8); color: #eee; box-sizing: border-box; width: 100%; }
@@ -128,16 +150,20 @@
 
 <div id="hud">
   <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk &nbsp; <b>Shift</b> run &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>Space</b> jump &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
-  <div><b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> set display name &nbsp; Hover or click object: <b>T/E/DoubleClick/RightClick</b> touch, <b>G</b> sit &nbsp; <b>Chat:</b> <code>/tp X Y</code></div>
+  <div><b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> set display name &nbsp; Hover or click object: <b>T/E/DoubleClick/RightClick</b> touch, <b>G</b> sit &nbsp; <b>DoubleClick</b> ground: teleport &nbsp; <b>C</b> wireframe &nbsp; <b>Chat:</b> <code>/tp X Y | name</code>, <code>/im name msg</code></div>
   <div id="hud-draw">
     <label for="draw-distance">Draw distance</label>
     <input id="draw-distance" type="range" min="10" max="256" step="1" value="128">
     <span id="draw-distance-value">128m</span>
   </div>
   <div id="hud-stats">Objs: 0 | Avatars: 0</div>
+  <div id="hud-render">RENDER —</div>
+  <div id="hud-compass"><canvas id="compass-tape" width="110" height="20"></canvas><span id="hud-hdg">—</span></div>
 </div>
 
-<div id="chatlog"></div>
+ <div id="chatlog"></div>
+ <div id="implog"><div class="im-head">IM</div></div>
+ <div id="imtoast"></div>
 <div id="chatbar">
   <input id="chat-input" placeholder="Press Enter to chat..." maxlength="250">
 </div>
@@ -214,6 +240,6 @@
 <div id="version-badge" style="position: absolute; top: 10px; right: 10px; font-size: 11px; color: #9bb; background: rgba(10,15,20,0.7); border: 1px solid rgba(100,160,200,0.25); padding: 4px 8px; border-radius: 4px; pointer-events: none; z-index: 100; font-family: monospace;">
 </div>
 
-<script type="module" src="app.js?v=100.4"></script>
+<script type="module" src="app.js?v=100.40"></script>
 </body>
 </html>

@@ -26,11 +26,15 @@ one can just be sliced off. Requires: pip install -r web/requirements.txt.
 
 Run: python3 web/bridge.py
 Then open http://localhost:8088/ in a browser.
+
+MCP is disabled by default. To expose POST /mcp, start with a strong token:
+MCP_TOKEN='replace-with-a-secret' python3 web/bridge.py
 """
 import asyncio
 import base64
 import concurrent.futures
 import hashlib
+import hmac
 import http.client
 import io
 import json
@@ -45,6 +49,7 @@ import uuid as uuidlib
 import xml.etree.ElementTree as ET
 import xml.sax.saxutils as saxutils
 import zlib
+from collections import OrderedDict
 
 from PIL import Image
 import imagecodecs
@@ -54,14 +59,13 @@ import gzip
 import llsd
 
 def _log(msg):
+    # stdout only. This used to *also* append to /tmp/bridge.log, which is the
+    # very file the launch command already pipes stdout into
+    # (`python3 bridge.py 2>&1 | tee -a /tmp/bridge.log`) -- so every line was
+    # written twice, by two independent writers appending to one file. Where
+    # the log goes is the launcher's business; redirect stdout to move it.
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[{ts}] {msg}"
-    print(line, flush=True)
-    try:
-        with open("/tmp/bridge.log", "a") as f:
-            f.write(line + "\n")
-    except Exception:
-        pass
+    print(f"[{ts}] {msg}", flush=True)
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = 8088  # single port for both the static page and the WebSocket
@@ -91,8 +95,10 @@ MAX_TEXTURE_EDGE = int(os.environ.get("CRAFTSTORM_TEXTURE_SIZE", "512"))
 JPEG_QUALITY = int(os.environ.get("CRAFTSTORM_TEXTURE_QUALITY", "88"))
 TEXTURE_CACHE_VERSION = f"v2-{MAX_TEXTURE_EDGE}q{JPEG_QUALITY}"
 MESH_CACHE_VERSION = "v3"     # bump whenever _decode_mesh_asset's output changes (v3: joint overrides)
+ANIM_CACHE_VERSION = "v1"      # bump whenever _decode_anim_asset's output changes
 TEXTURE_CACHE_DIR = os.path.join(CACHE_DIR, "textures", TEXTURE_CACHE_VERSION)
 MESH_CACHE_DIR = os.path.join(CACHE_DIR, "meshes", MESH_CACHE_VERSION)
+ANIM_CACHE_DIR = os.path.join(CACHE_DIR, "anims", ANIM_CACHE_VERSION)
 # Bump when the decoding of anything stored in an object entry changes: cached
 # entries are replayed verbatim and are never re-parsed, so a decoder fix would
 # otherwise keep serving values produced by the old, wrong parser.
@@ -122,7 +128,7 @@ def _cache_sweep():
         return 0, 0
     cutoff = time.time() - CACHE_MAX_AGE_DAYS * 86400
     removed = freed = 0
-    for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR):
+    for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR):
         for dirpath, _dirnames, filenames in os.walk(root):
             for name in filenames:
                 path = os.path.join(dirpath, name)
@@ -207,6 +213,33 @@ def _mesh_cache_store(mesh_id, data):
         _log(f"mesh cache write failed for {mesh_id[:8]}: {e}")
 
 
+def _anim_cache_path(anim_id):
+    return os.path.join(ANIM_CACHE_DIR, anim_id[:2], f"{anim_id}.json.gz")
+
+
+def _anim_cache_load(anim_id):
+    path = _anim_cache_path(anim_id)
+    try:
+        with gzip.open(path, "rb") as f:
+            data = f.read()
+    except (OSError, EOFError):
+        return None
+    _cache_touch(path)
+    return data
+
+
+def _anim_cache_store(anim_id, data):
+    path = _anim_cache_path(anim_id)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with gzip.open(tmp, "wb", compresslevel=6) as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError as e:
+        _log(f"anim cache write failed for {anim_id[:8]}: {e}")
+
+
 def _object_cache_path(region_key):
     safe = "".join(c if c.isalnum() or c in "-._" else "_" for c in region_key)
     # gzip: a full region is ~20MB of JSON and the file is rewritten whenever
@@ -243,15 +276,68 @@ def _object_cache_store(region_key, entries):
         _log(f"object cache write failed for {region_key}: {e}")
 
 LAST_LOGGED_IN_SESSION = None
-TEXTURE_PNG_CACHE = {}  # texture uuid -> PNG bytes
-MESH_JSON_CACHE = {}  # mesh uuid -> JSON bytes
+# In-memory image caches. Unbounded dicts here are a slow server-side leak: a
+# busy region serves thousands of distinct (texture, edge, format) variants per
+# session, each up to ~1MB. LRU caps keep hot textures in RAM while old ones
+# fall back to the on-disk cache / refetch path.
+TEXTURE_CACHE_MAX_ENTRIES = int(os.environ.get("CRAFTSTORM_TEX_MEM_CACHE", "512"))
+MESH_CACHE_MAX_ENTRIES = int(os.environ.get("CRAFTSTORM_MESH_MEM_CACHE", "256"))
+TEXTURE_PNG_CACHE = OrderedDict()  # (texture uuid, edge, format) -> encoded image bytes
+MESH_JSON_CACHE = OrderedDict()  # mesh uuid -> JSON bytes
+
+
+def _mem_cache_get(cache, key, cap):
+    try:
+        value = cache.get(key)
+    except Exception:
+        return None
+    if value is None:
+        return None
+    try:
+        cache.move_to_end(key)
+    except Exception:
+        pass
+    return value
+
+
+def _mem_cache_put(cache, key, value, cap):
+    try:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > cap:
+            cache.popitem(last=False)
+    except Exception:
+        pass
 
 IN_FLIGHT_MESHES = {}    # mesh uuid -> asyncio.Future
+ANIM_CLIP_CACHE = OrderedDict()  # anim uuid -> decoded compact clip dict
+ANIM_CACHE_MAX_ENTRIES = int(os.environ.get("CRAFTSTORM_ANIM_MEM_CACHE", "128"))
+IN_FLIGHT_ANIMS = {}     # anim uuid -> asyncio.Future
 IN_FLIGHT_TEXTURES = {}  # texture uuid -> asyncio.Future
 
 TEXTURE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="texfetch")
 MESH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="meshfetch")
 TEXTURE_FETCH_TIMEOUT = 25
+
+# --------------------------------------------------------------------------
+# MCP (Model Context Protocol) endpoint: POST /mcp, Streamable-HTTP style.
+#
+# The sim itself already serves its own MCP catalog at /mcp-craftsim on :80
+# (see OpenSim/ApplicationPlugins/McpServer); this is the *bridge's* catalog:
+# what this process natively knows -- login/session state, the object stream
+# it holds for the browser, and the one action it can take for others (chat).
+# Same Bearer token as the sim's endpoint so a single token drives both.
+# Stateless: one JSON-RPC message per POST, no session ids, stdlib only like
+# the rest of this file.
+# --------------------------------------------------------------------------
+# MCP is opt-in. There is deliberately no fallback credential: this bridge
+# binds on all interfaces and MCP tools can inspect session data and send chat.
+MCP_AUTH_TOKEN = os.environ.get("MCP_TOKEN")
+MCP_SERVER_NAME = "craftstorm-bridge"
+MCP_SERVER_VERSION = "0.3"
+MCP_PROTOCOL_VERSION = "2024-11-05"
+MCP_START_TIME = time.time()
+MCP_MAX_BODY = 1048576  # refuse absurd POST bodies before reading them
 
 # --------------------------------------------------------------------------
 # LLUDP wire format constants (verified against this repo's own viewer
@@ -297,12 +383,23 @@ MSG = {
     "RequestObjectPropertiesFamily": (FREQ_MEDIUM, 5),
     "ObjectPropertiesFamily": (FREQ_MEDIUM, 10),
     "ObjectProperties": (FREQ_MEDIUM, 9),
+    "TeleportLocationRequest": (FREQ_LOW, 63),
+    "TeleportLocal": (FREQ_LOW, 64),
+    "ImprovedInstantMessage": (FREQ_LOW, 254),
+    "AvatarAnimation": (FREQ_HIGH, 20),
+    "ObjectAnimation": (FREQ_HIGH, 30),
 }
 NUM_TO_NAME = {}
 for _name, (_freq, _num) in MSG.items():
     NUM_TO_NAME[(_freq, _num)] = _name
 
 # Prim parameter quantisation (indra/llmath/llvolume.h)
+# indra/llprimitive/object_flags.h. Only the bit we actually test, named, so it
+# cannot drift back into a magic number: 0x10 was used here, which is
+# FLAGS_OBJECT_ANY_OWNER -- set on essentially every object in a public region,
+# so every prim read as phantom and nothing ever collided.
+FLAGS_PHANTOM = 1 << 10
+
 CUT_QUANTA = 0.00002
 SCALE_QUANTA = 0.01
 SHEAR_QUANTA = 0.01
@@ -608,6 +705,7 @@ class Session:
         self.circuit_code = None
         self.sim_host = None
         self.self_local_id = None
+        self.region_handle = 0     # from AgentMovementComplete; teleport needs it
         self.objects = {}  # local_id -> dict(full_id, pcode, pos, rot, scale)
         # ObjectUpdateCached bookkeeping: the sim announces static content by
         # local id + CRC only, expecting the viewer to have it on disk. This
@@ -624,13 +722,34 @@ class Session:
         # stream), so the nearest-first ordering has to be imposed here.
         self._sent_to_browser = set()  # local ids the browser currently holds
         self._visibility_task = None
+        # Region cells turn the 4Hz visibility pass from a full-region scan
+        # into a lookup of only the cells intersecting the draw radius.
+        self._visibility_cells = {}
+        self._visibility_cells_dirty = True
+        # Object bursts are batched for one browser frame. The client expands
+        # the batch back into budgeted messages, avoiding JSON/WebSocket task
+        # overhead without reintroducing a long main-thread upsert burst.
+        self._browser_objects = {}
+        self._browser_transforms = {}
+        self._browser_flush_task = None
         self.region_key = None       # grid host + region name, once known
+        self.region_size = [256, 256]  # from login response; see do_login
         self.disk_objects = {}       # local_id -> {"crc": n, "obj": {...}} from disk
         self._cache_task = None
         self._cache_dirty = False
         self.keys = 0       # current AgentUpdate control-flag bitmask from browser
         self.yaw = 0.0
         self.cam_pos = None  # set once the browser reports its camera
+        # Pending object-properties requests: fullId.lower() -> [Future, ...].
+        # The browser path is fire-and-forget, but the MCP object_properties
+        # tool needs request/response, so waiters rendezvous here (see
+        # wait_object_properties and _resolve_prop_waiters).
+        self._prop_waiters = {}
+        # Animation state: fullId -> [(anim asset UUID, sequence id)].
+        # AvatarAnimation/ObjectAnimation carry the FULL playing set (not
+        # deltas), so these are overwritten whole on every message.
+        self.avatar_anims = {}
+        self.object_anims = {}
         self.alive = False
         self._send_task = None
         self.get_texture_url = None
@@ -653,9 +772,51 @@ class Session:
 
     async def to_browser(self, obj):
         try:
-            await self.ws.send(json.dumps(obj))
+            # Compact separators save ~5-10% on every frame's object traffic
+            # with zero protocol change (same JSON, less whitespace).
+            await self.ws.send(json.dumps(obj, separators=(",", ":")))
         except Exception:
             pass
+
+    def _queue_browser_object(self, obj):
+        local_id = obj["localId"]
+        self._browser_objects[local_id] = obj
+        self._browser_transforms.pop(local_id, None)
+        self._schedule_browser_flush()
+
+    def _queue_browser_transform(self, obj):
+        local_id = obj["localId"]
+        queued_object = self._browser_objects.get(local_id)
+        if queued_object is not None:
+            queued_object["pos"] = obj.get("pos")
+            queued_object["rot"] = obj.get("rot")
+            return
+        self._browser_transforms[local_id] = {
+            "localId": local_id, "pos": obj.get("pos"), "rot": obj.get("rot"),
+        }
+        self._schedule_browser_flush()
+
+    def _schedule_browser_flush(self):
+        if self._browser_flush_task is None or self._browser_flush_task.done():
+            self._browser_flush_task = asyncio.ensure_future(self._flush_browser_updates())
+
+    async def _flush_browser_updates(self):
+        # One display refresh is enough to combine packets in the same UDP
+        # burst while retaining interaction latency.
+        await asyncio.sleep(1 / 60)
+        objects, transforms = self._browser_objects, self._browser_transforms
+        self._browser_objects, self._browser_transforms = {}, {}
+        if objects:
+            await self.to_browser({"type": "objects", "objects": list(objects.values())})
+        if transforms:
+            # Hot path: pack transforms as flat arrays (~45% smaller than
+            # dicts). The client expands both forms, so mixed-version tabs
+            # keep working during deploys.
+            packed = []
+            for t in transforms.values():
+                p = pack_transform(t)
+                packed.append(p if p is not None else t)
+            await self.to_browser({"type": "object_transforms", "objects": packed})
 
     # ---------------- login ----------------
     def xmlrpc_login(self, login_uri, first, last, passwd, start="last"):
@@ -738,12 +899,24 @@ class Session:
         self.sock.setblocking(False)
         self.sock.connect(self.sim_host)
 
+        # Varregion size rides along in the login response (LLLoginResponse).
+        # The browser needs it to clamp prediction at region borders the sim
+        # enforces but the client cannot see -- without it the avatar walks
+        # off into the void while the server stays clamped behind.
+        try:
+            region_size = [int(float(result.get("region_size_x", 256))),
+                           int(float(result.get("region_size_y", 256)))]
+        except (TypeError, ValueError):
+            region_size = [256, 256]
+        self.region_size = region_size
+
         await self.to_browser({
             "type": "login_ok",
             "firstName": result.get("first_name", first),
             "lastName": result.get("last_name", last),
             "region": result.get("region_x", ""),
             "startPos": result.get("start_location", ""),
+            "regionSize": region_size,
         })
 
         global LAST_LOGGED_IN_SESSION
@@ -944,6 +1117,130 @@ class Session:
         body += struct.pack("<i", channel)
         await self.send("ChatFromViewer", body, reliable=True)
 
+    async def send_im(self, to_agent_id, message):
+        # Dialog 0 = MESSAGE_FROM_AGENT, the plain 1:1 IM (llinstantmessage.h).
+        # ParentEstateID/RegionID/EstateID are unknown on this single-region
+        # circuit, so they go as zero -- OpenSim routes 1:1 IMs off
+        # AgentID/SessionID plus its own recipient lookup.
+        try:
+            to_bytes = uuid_to_bytes(to_agent_id)
+        except Exception:
+            raise ValueError(f"bad agent UUID: {to_agent_id}")
+        if not self.agent_id or not self.session_id:
+            raise RuntimeError("not logged in")
+        message = str(message or "")
+        if not message.strip():
+            raise ValueError("message must not be empty")
+        from_name = f"{self.first_name} {self.last_name}".strip() or "Someone"
+        pos = self._ref_pos()
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body += struct.pack("<B", 0)                        # FromGroup FALSE
+        body += to_bytes                                     # ToAgentID
+        body += struct.pack("<I", 0)                         # ParentEstateID
+        body += uuid_to_bytes("00000000-0000-0000-0000-000000000000")
+        body += struct.pack("<fff", pos[0], pos[1], pos[2])  # Position
+        body += struct.pack("<B", 0)                         # Offline
+        body += struct.pack("<B", 0)                         # Dialog: message
+        body += uuid_to_bytes(str(uuidlib.uuid4()))          # ID (im session)
+        body += struct.pack("<I", int(time.time()))          # Timestamp
+        body += variable_field(from_name.encode("utf-8") + b"\x00", 1)
+        body += variable_field(message.encode("utf-8") + b"\x00", 2)
+        body += variable_field(b"", 2)                       # BinaryBucket
+        body += struct.pack("<I", 0)                         # EstateBlock.EstateID
+        body += struct.pack("<B", 0)                         # MetaData: 0 blocks
+        _log(f"im out to={to_agent_id[:8]} '{message[:80]}'")
+        await self.send("ImprovedInstantMessage", body, reliable=True)
+
+    def _parse_anim_list(self, data, pos):
+        """Sender UUID + AnimationList block shared by Avatar/ObjectAnimation.
+
+        Returns (sender_full_id, [(anim_id, seq_id)], pos). Zero-UUID entries
+        (stops) are dropped -- the playing set is what the browser needs.
+        """
+        sender_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+        count = data[pos]; pos += 1
+        anims = []
+        for _ in range(count):
+            anim_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+            seq_id = struct.unpack_from("<i", data, pos)[0]; pos += 4
+            if anim_id != ZERO_UUID_STR:
+                anims.append((anim_id, seq_id))
+        return sender_id, anims, pos
+
+    def _handle_avatar_animation(self, data, pos):
+        try:
+            sender_id, anims, pos = self._parse_anim_list(data, pos)
+            # Skip the trailing AnimationSourceList + PhysicalAvatarEventList.
+            nsrc = data[pos]; pos += 1
+            pos += 16 * nsrc
+            nphys = data[pos]; pos += 1
+            for _ in range(nphys):
+                _, pos = self._read_variable(data, pos, 1)
+            self.avatar_anims[sender_id] = anims
+            local_id = None
+            for lid, o in self.objects.items():
+                if o.get("isAvatar") and o.get("fullId") == sender_id:
+                    local_id = lid
+                    break
+            for anim_id, _ in anims:
+                if anim_id not in ANIM_CLIP_CACHE and anim_id not in IN_FLIGHT_ANIMS:
+                    asyncio.ensure_future(_ensure_anim_clip(self, anim_id))
+            asyncio.ensure_future(self.to_browser({
+                "type": "avatar_anim", "fullId": sender_id, "localId": local_id,
+                "anims": [{"id": aid, "seq": seq} for aid, seq in anims],
+            }))
+        except Exception as e:
+            _log(f"Error handling AvatarAnimation: {e}")
+
+    def _handle_object_animation(self, data, pos):
+        try:
+            sender_id, anims, _ = self._parse_anim_list(data, pos)
+            self.object_anims[sender_id] = anims
+            local_id = None
+            for lid, o in self.objects.items():
+                if not o.get("isAvatar") and o.get("fullId") == sender_id:
+                    local_id = lid
+                    break
+            for anim_id, _ in anims:
+                if anim_id not in ANIM_CLIP_CACHE and anim_id not in IN_FLIGHT_ANIMS:
+                    asyncio.ensure_future(_ensure_anim_clip(self, anim_id))
+            asyncio.ensure_future(self.to_browser({
+                "type": "object_anim", "fullId": sender_id, "localId": local_id,
+                "anims": [{"id": aid, "seq": seq} for aid, seq in anims],
+            }))
+        except Exception as e:
+            _log(f"Error handling ObjectAnimation: {e}")
+
+    def _handle_im(self, data, pos):
+        # Inbound ImprovedInstantMessage. Only plain agent messages (dialog 0)
+        # are forwarded; typing pings, busy replies and session invites are
+        # logged and dropped -- this bridge tracks no IM sessions.
+        from_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+        pos += 16  # SessionID
+        from_group = data[pos]; pos += 1
+        pos += 16  # ToAgentID (us)
+        pos += 4   # ParentEstateID
+        pos += 16  # RegionID
+        pos += 12  # Position
+        pos += 1   # Offline
+        dialog = data[pos]; pos += 1
+        pos += 16  # ID
+        pos += 4   # Timestamp
+        from_name, pos = self._read_variable(data, pos, 1)
+        message, pos = self._read_variable(data, pos, 2)
+        fname = from_name.rstrip(b"\x00").decode("utf-8", "replace")
+        mtxt = message.rstrip(b"\x00").decode("utf-8", "replace")
+        if dialog != 0 or from_group:
+            _log(f"im in dialog={dialog} group={from_group} from={fname} (dropped)")
+            return
+        _log(f"im in from={fname} msg='{mtxt[:120]}'")
+        asyncio.ensure_future(self.to_browser({
+            "type": "im",
+            "from": fname,
+            "fromId": from_id,
+            "message": mtxt,
+        }))
+
     async def send_agent_update(self):
         import math
         yaw = self.yaw
@@ -1014,6 +1311,26 @@ class Session:
         await self.send_agent_update()
         self.keys &= ~CTRL_STAND_UP
 
+    async def send_teleport_local(self, x, y, z):
+        """Same-region teleport (TeleportLocationRequest -> TeleportLocal).
+
+        The browser cannot simply move its own playerPos: the sim keeps sending
+        the agent's real position, and the client would be snapped straight back
+        to it. The move has to be asked for here so the sim is the one that
+        relocates the agent.
+        """
+        if not self.alive or not self.agent_id or not self.sock:
+            return
+        if not self.region_handle:
+            _log("teleport: no region handle yet, ignoring")
+            return
+        _log(f"teleport local to ({x:.1f},{y:.1f},{z:.1f})")
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body += struct.pack("<Q", self.region_handle)
+        body += struct.pack("<fff", x, y, z)          # Position
+        body += struct.pack("<fff", 1.0, 0.0, 0.0)    # LookAt
+        await self.send("TeleportLocationRequest", body, reliable=True)
+
     async def send_request_object_properties(self, target_full_id):
         _log(f"request object properties {target_full_id}")
         if not self.alive or not self.agent_id or not self.sock:
@@ -1021,6 +1338,33 @@ class Session:
         agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
         body = agent + struct.pack("<I", 0) + uuid_to_bytes(target_full_id)
         await self.send("RequestObjectPropertiesFamily", body, reliable=False)
+
+    async def wait_object_properties(self, full_id, timeout=10.0):
+        """Request an object's name/desc and wait for the sim's reply.
+
+        The sim answers with ObjectPropertiesFamily (or ObjectProperties);
+        both handlers resolve registered waiters via _resolve_prop_waiters
+        while still forwarding to the browser as before. Raises
+        asyncio.TimeoutError when the sim stays silent.
+        """
+        key = str(full_id).lower()
+        loop = asyncio.get_event_loop()
+        fut = loop.create_future()
+        self._prop_waiters.setdefault(key, []).append(fut)
+        try:
+            await self.send_request_object_properties(full_id)
+            return await asyncio.wait_for(fut, timeout)
+        finally:
+            lst = self._prop_waiters.get(key)
+            if lst:
+                try:
+                    lst.remove(fut)
+                except ValueError:
+                    pass
+                if not lst:
+                    self._prop_waiters.pop(key, None)
+            if not fut.done():
+                fut.cancel()
 
     async def logout(self):
         _log(f"logout agent {self.agent_id[:8] if self.agent_id else '?'} alive={self.alive}")
@@ -1099,6 +1443,12 @@ class Session:
                 asyncio.ensure_future(self.send("CompletePingCheck", bytes([ping_id])))
             elif name == "ChatFromSimulator":
                 self._handle_chat(data, pos)
+            elif name == "AvatarAnimation":
+                self._handle_avatar_animation(data, pos)
+            elif name == "ObjectAnimation":
+                self._handle_object_animation(data, pos)
+            elif name == "ImprovedInstantMessage":
+                self._handle_im(data, pos)
             elif name == "ObjectUpdateCompressed":
                 self._handle_object_update_compressed(data, pos)
             elif name == "ObjectUpdateCached":
@@ -1111,6 +1461,8 @@ class Session:
                 self._handle_kill_object(data, pos)
             elif name == "AgentMovementComplete":
                 self._handle_movement_complete(data, pos)
+            elif name == "TeleportLocal":
+                self._handle_teleport_local(data, pos)
             elif name == "RegionHandshake":
                 self._handle_region_handshake(data, pos)
             elif name == "AvatarAppearance":
@@ -1159,10 +1511,23 @@ class Session:
             "message": mtxt,
         }))
 
+    def _handle_teleport_local(self, data, pos):
+        """Sim's confirmation of a same-region teleport (Info: AgentID,
+        LocationID, Position, LookAt, TeleportFlags)."""
+        pos += 16 + 4  # AgentID, LocationID
+        x, y, z = struct.unpack_from("<fff", data, pos)
+        _log(f"teleport local complete pos=({x:.1f},{y:.1f},{z:.1f})")
+        self.cam_pos = [x, y, z]
+        asyncio.ensure_future(self.to_browser({"type": "self_pos", "pos": [x, y, z]}))
+
     def _handle_movement_complete(self, data, pos):
         pos += 16 + 16  # AgentID, SessionID
         x, y, z = struct.unpack_from("<fff", data, pos)
-        _log(f"movement complete pos=({x:.1f},{y:.1f},{z:.1f})")
+        # Position(12) + LookAt(12) then RegionHandle -- the only message we
+        # parse that carries it, and TeleportLocationRequest cannot be built
+        # without it.
+        self.region_handle = struct.unpack_from("<Q", data, pos + 24)[0]
+        _log(f"movement complete pos=({x:.1f},{y:.1f},{z:.1f}) handle={self.region_handle}")
         self.cam_pos = [x, y, z]
         asyncio.ensure_future(self.to_browser({"type": "self_pos", "pos": [x, y, z]}))
 
@@ -1383,6 +1748,51 @@ class Session:
         t = 1.0 - (x * x + y * y + z * z)
         w = t ** 0.5 if t > 0 else 0.0
         return [x, y, z, w]
+    @staticmethod
+    def _parse_full_omega(objdata, n):
+        """Angular velocity from a full ObjectUpdate ObjectData block.
+        Layout per LLViewerObject::processUpdateMessage (60-byte records, or
+        76 with a 16-byte avatar collision plane first): pos(12) vel(12)
+        acc(12) theta(12) omega(12) after the `off` base. Returns [x,y,z]
+        rad/s in the object-local frame, or None when the block is too short
+        to contain one. Zeros are meaningful (spin stopped), not missing.
+        """
+        if n not in (60, 76):
+            return None
+        off = 16 if n == 76 else 0
+        if len(objdata) < off + 60:
+            return None
+        try:
+            return list(struct.unpack_from("<fff", objdata, off + 48))
+        except Exception:
+            return None
+
+    # llSetTextureAnim block (TA_BLOCK_SIZE = 16): U8 mode, S8 face, U8 sizeX,
+    # U8 sizeY, F32 start, F32 length, F32 rate. Layout per
+    # LLTextureAnim::packTAMessage (indra/llprimitive/lltextureanim.cpp); a
+    # short block means "off" exactly like the viewer's unpackTAMessage.
+    TA_ON = 0x01
+
+    @staticmethod
+    def _parse_texture_anim(ta):
+        """Decode a TextureAnim variable block into a plain dict.
+
+        Returns None when the block is absent/short (caller keeps whatever the
+        object had -- compressed updates carry no TA block at all). A present
+        block with mode&ON==0 is returned as-is: that is the script/sim's
+        authoritative "animation stopped".
+        """
+        if not ta or len(ta) != 16:
+            return None
+        try:
+            mode = ta[0]
+            face = struct.unpack_from("<b", ta, 1)[0]
+            size_x, size_y = ta[2], ta[3]
+            start, length, rate = struct.unpack_from("<fff", ta, 4)
+            return {"mode": mode, "face": face, "sizeX": size_x, "sizeY": size_y,
+                    "start": start, "length": length, "rate": rate}
+        except Exception:
+            return None
 
     # --- helpers for particles (legacy 86-byte PSBlock) ---
     @staticmethod
@@ -1581,6 +1991,7 @@ class Session:
             desc_raw, pos = self._read_variable(data, pos, 1)
             name = name_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
             desc = desc_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
+            _resolve_prop_waiters(self, object_id, {"fullId": object_id, "name": name, "desc": desc})
             asyncio.ensure_future(self.to_browser({
                 "type": "object_properties",
                 "fullId": object_id,
@@ -1612,6 +2023,10 @@ class Session:
                 desc = desc_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
                 touch_name = touch_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
                 sit_name = sit_raw.rstrip(b"\x00").decode("utf-8", "replace").strip()
+                _resolve_prop_waiters(self, object_id, {
+                    "fullId": object_id, "name": name, "desc": desc,
+                    "touchName": touch_name, "sitName": sit_name,
+                })
                 asyncio.ensure_future(self.to_browser({
                     "type": "object_properties",
                     "fullId": object_id,
@@ -1645,7 +2060,7 @@ class Session:
         num_objects = data[pos]; pos += 1
         _log(f"ObjectUpdateCompressed {num_objects} objs")
         for _ in range(num_objects):
-            flags_unused = struct.unpack_from("<I", data, pos)[0]; pos += 4  # UpdateFlags
+            update_flags = struct.unpack_from("<I", data, pos)[0]; pos += 4  # UpdateFlags
             blob, pos = self._read_variable(data, pos, 2)
             try:
                 obj = self._parse_compressed_blob(blob)
@@ -1653,6 +2068,7 @@ class Session:
                 _log(f"compressed parse error: {e}")
                 continue
             if obj:
+                obj["isPhantom"] = bool(update_flags & FLAGS_PHANTOM)
                 self.objects[obj["localId"]] = obj
                 self._publish_object(obj)
 
@@ -1716,6 +2132,7 @@ class Session:
             queued += 1
         if from_disk:
             self._cache_dirty = True
+            self._visibility_cells_dirty = True
         if queued or from_disk:
             _log(f"ObjectUpdateCached {num_objects} objs, {queued} misses queued, "
                  f"{from_disk} served from disk cache")
@@ -1738,14 +2155,23 @@ class Session:
     DROP_DISTANCE = DRAW_DISTANCE * 1.5
     VISIBILITY_INTERVAL = 0.25
     VISIBILITY_BUDGET = 60  # objects released to the browser per tick
+    VISIBILITY_CELL_SIZE = 64
 
     def _ref_pos(self):
-        """Reference point for distance tests: the avatar if we know it, else
-        the browser's reported camera (which starts at a region-centre guess)."""
+        """Reference point for distance tests: the browser's live camera if
+        known (10Hz, tracks the view even when the server avatar is stuck),
+        else the avatar, else a region-centre guess. Gating on the camera is
+        what keeps the draw-distance bubble following the user as they walk:
+        gating on the server avatar instead stranded visibility wherever the
+        sim last moved it (e.g. clamped at a region border the prediction
+        walked past), and matches the sim's own interest list, which is also
+        driven by the AgentUpdate CameraCenter."""
+        if self.cam_pos:
+            return self.cam_pos
         me = self.objects.get(self.self_local_id)
         if me and me.get("pos"):
             return me["pos"]
-        return self.cam_pos or [128.0, 128.0, 25.0]
+        return [128.0, 128.0, 25.0]
 
     @staticmethod
     def _dist(a, b):
@@ -1788,6 +2214,30 @@ class Session:
         off = self._rotate(pos[:3], prot)
         return [ppos[0] + off[0], ppos[1] + off[1], ppos[2] + off[2]]
 
+    def _rebuild_visibility_cells(self):
+        cells = {}
+        cell_size = self.VISIBILITY_CELL_SIZE
+        for local_id, obj in self.objects.items():
+            if obj.get("isAvatar"):
+                continue
+            pos = self._abs_pos(obj)
+            if not pos:
+                continue
+            key = (math.floor(pos[0] / cell_size), math.floor(pos[1] / cell_size))
+            cells.setdefault(key, []).append(local_id)
+        self._visibility_cells = cells
+        self._visibility_cells_dirty = False
+
+    def _visibility_cell_ids(self, ref, radius):
+        cell_size = self.VISIBILITY_CELL_SIZE
+        min_x = math.floor((ref[0] - radius) / cell_size)
+        max_x = math.floor((ref[0] + radius) / cell_size)
+        min_y = math.floor((ref[1] - radius) / cell_size)
+        max_y = math.floor((ref[1] + radius) / cell_size)
+        for x in range(min_x, max_x + 1):
+            for y in range(min_y, max_y + 1):
+                yield from self._visibility_cells.get((x, y), ())
+
     # Diagnostic: what an avatar is actually wearing, as the sim reports it.
     # Worn prims are the one class of object whose reported position is a
     # small joint-relative offset rather than a region coordinate, so they
@@ -1823,6 +2273,8 @@ class Session:
         invisible-but-audible NPC is worse than a slightly heavier scene.
         """
         local_id = obj["localId"]
+        if not obj.get("isAvatar"):
+            self._visibility_cells_dirty = True
         if obj.get("isAvatar") and obj.get("fullId"):
             self.queue_display_name(obj["fullId"])
         self._log_if_attachment(obj)
@@ -1832,11 +2284,11 @@ class Session:
             self.self_local_id = local_id
         if obj.get("isAvatar") or obj.get("isSelf"):
             self._sent_to_browser.add(local_id)
-            asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
+            self._queue_browser_object(obj)
             return
         if local_id in self._sent_to_browser:
             # Already on screen: movement and property updates go straight out.
-            asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
+            self._queue_browser_object(obj)
             return
         # First sighting: hold it. Releasing here would republish in sim arrival
         # order, which measurement showed is unrelated to distance -- the whole
@@ -1893,7 +2345,7 @@ class Session:
         if parent_id:
             self._release_with_parents(parent_id, _depth + 1)
         self._sent_to_browser.add(local_id)
-        asyncio.ensure_future(self.to_browser({"type": "object", **obj}))
+        self._queue_browser_object(obj)
 
     async def _visibility_loop(self):
         """Release withheld objects nearest-first as the avatar moves.
@@ -1907,6 +2359,8 @@ class Session:
             await asyncio.sleep(self.VISIBILITY_INTERVAL)
             try:
                 ref = self._ref_pos()
+                if self._visibility_cells_dirty:
+                    self._rebuild_visibility_cells()
                 # Roots that still have visible children must stay: killing one
                 # would strand its subtree in the browser's scene graph.
                 held_parents = set()
@@ -1914,21 +2368,35 @@ class Session:
                     o = self.objects.get(lid)
                     if o and o.get("parentId"):
                         held_parents.add(o["parentId"])
-                pending = []
-                for local_id, obj in self.objects.items():
-                    if obj.get("isAvatar"):
+                # Visible objects are a bounded set, so checking their drop
+                # distance stays cheap. Withheld objects come only from cells
+                # intersecting the draw radius rather than every region prim.
+                for local_id in tuple(self._sent_to_browser):
+                    obj = self.objects.get(local_id)
+                    if not obj or obj.get("isAvatar"):
                         continue
                     pos = self._abs_pos(obj)
                     if not pos:
-                        continue  # parent not known yet; retry next tick
+                        continue
                     d = self._dist(pos, ref)
+                    if d > self.DROP_DISTANCE and local_id not in held_parents:
+                        self._sent_to_browser.discard(local_id)
+                        self._browser_objects.pop(local_id, None)
+                        self._browser_transforms.pop(local_id, None)
+                        asyncio.ensure_future(
+                            self.to_browser({"type": "kill", "localId": local_id}))
+                pending = []
+                for local_id in self._visibility_cell_ids(ref, self.DRAW_DISTANCE):
                     if local_id in self._sent_to_browser:
-                        if d > self.DROP_DISTANCE and local_id not in held_parents:
-                            self._sent_to_browser.discard(local_id)
-                            asyncio.ensure_future(
-                                self.to_browser({"type": "kill", "localId": local_id}))
-                    elif d <= self.DRAW_DISTANCE:
-                        pending.append((d, local_id))
+                        continue
+                    obj = self.objects.get(local_id)
+                    if not obj:
+                        continue
+                    pos = self._abs_pos(obj)
+                    if pos:
+                        d = self._dist(pos, ref)
+                        if d <= self.DRAW_DISTANCE:
+                            pending.append((d, local_id))
                 if not pending:
                     continue
                 pending.sort()  # nearest first
@@ -2037,6 +2505,18 @@ class Session:
                 obj["title"] = extras["title"]
             if extras.get("text"):
                 obj["text"] = extras["text"]
+            # llTargetOmega angular velocity (rad/s, object-local frame): when
+            # flags&0x80 the sim appends it right after Owner (fixed offsets:
+            # 64-byte header + SpecialCode(4) + Owner(16) = Omega at 84..96).
+            # Parsed here instead of inside _extract_compressed_extras so none
+            # of its offset logic is touched. Zeros are stored, not dropped:
+            # an exactly-zero omega is the sim's authoritative "spin stopped"
+            # (the viewer resets its accumulated spin on it too).
+            try:
+                if len(b) >= 96 and (struct.unpack_from("<I", b, 64)[0] & 0x80):
+                    obj["omega"] = list(struct.unpack_from("<fff", b, 84))
+            except Exception:
+                pass
         except Exception:
             obj["textureId"] = None
             obj["textureIds"] = []
@@ -2261,7 +2741,7 @@ class Session:
             scale = list(struct.unpack_from("<fff", data, pos)); pos += 12
             objdata, pos = self._read_variable(data, pos, 1)
             parent_id = struct.unpack_from("<I", data, pos)[0]; pos += 4  # ParentID
-            pos += 4  # UpdateFlags
+            update_flags = struct.unpack_from("<I", data, pos)[0]; pos += 4  # UpdateFlags
             path_curve = data[pos]; profile_curve = data[pos+1]
             shape = self._shape_from_pcode(pcode) or self._shape_from_path_profile(path_curve, profile_curve)
             # Same quantisation as the compressed path -- see the note there.
@@ -2359,11 +2839,13 @@ class Session:
             pos += 1 + 12 + 12  # JointType, JointPivot, JointAxisOrAnchor
             position, rot = [0, 0, 0], [0, 0, 0, 1]
             n = len(objdata)
+            omega = None
             if n in (60, 76):
                 off = 16 if n == 76 else 0
                 position = list(struct.unpack_from("<fff", objdata, off))
                 rv = struct.unpack_from("<fff", objdata, off + 36)
                 rot = self._quat_from_vec3(*rv)
+                omega = self._parse_full_omega(objdata, n)
             particle = None
             if len(_ps) >= 86:
                 try:
@@ -2374,12 +2856,14 @@ class Session:
             texture_id = bytes_to_uuid(_te[0:16]) if len(_te) >= 16 else None
             if texture_id == ZERO_UUID_STR:
                 texture_id = texture_ids[0] if texture_ids else None
+            texture_anim = self._parse_texture_anim(_ta)
             obj = {
                 "fullId": full_id, "localId": local_id, "pcode": pcode,
                 "scale": scale, "pos": position, "rot": rot,
                 "isAvatar": pcode == PCODE_AVATAR,
                 "isSelf": full_id == self.agent_id,
                 "parentId": parent_id,
+                "isPhantom": bool(update_flags & FLAGS_PHANTOM),
                 "attachPoint": attachment_id_from_state(state),
                 "shape": shape,
                 "clickAction": click_action,
@@ -2394,6 +2878,13 @@ class Session:
                 "flexible": flexible,
                 "volumeParams": volume_params,
             }
+            if omega is not None:
+                # Authoritative spin state (zeros = stopped), like compressed.
+                obj["omega"] = omega
+            if texture_anim is not None:
+                # Present even when mode&ON==0: that is the authoritative stop.
+                # Absent/short block -> key omitted -> browser keeps old state.
+                obj["textureAnim"] = texture_anim
             if len(_tx) > 0:
                 txt = _tx.rstrip(b"\x00").decode("utf-8", "replace").strip()
                 if txt:
@@ -2470,7 +2961,19 @@ class Session:
             if "fullId" not in obj:
                 continue
             self.objects[local_id] = obj
-            self._publish_object(obj)
+            if not obj.get("isAvatar"):
+                self._visibility_cells_dirty = True
+            if obj.get("isSelf"):
+                # Self movement is authoritative camera correction, not a
+                # scene-object rebuild.
+                asyncio.ensure_future(self.to_browser({"type": "self_pos", "pos": position}))
+            elif local_id in self._sent_to_browser:
+                # Terse updates contain only transform state. Sending the
+                # complete texture/shape dictionary for each animation tick
+                # needlessly reparses and re-upserts the object in the tab.
+                self._queue_browser_transform(obj)
+            else:
+                self._publish_object(obj)
 
     @staticmethod
     def _u16_to_f32(ival, lower, upper):
@@ -2481,7 +2984,13 @@ class Session:
         for _ in range(num):
             local_id = struct.unpack_from("<I", data, pos)[0]; pos += 4
             _log(f"kill object localId={local_id}")
-            self.objects.pop(local_id, None)
+            gone = self.objects.pop(local_id, None)
+            if gone and gone.get("fullId"):
+                self.avatar_anims.pop(gone["fullId"], None)
+                self.object_anims.pop(gone["fullId"], None)
+            self._visibility_cells_dirty = True
+            self._browser_objects.pop(local_id, None)
+            self._browser_transforms.pop(local_id, None)
             # Forget the cached-update bookkeeping too, so a later
             # ObjectUpdateCached for this id counts as a fresh miss.
             self.object_crcs.pop(local_id, None)
@@ -2565,7 +3074,7 @@ async def serve_static(path, writer):
     await writer.drain()
 
 
-def _fetch_and_decode_texture(get_texture_url, texture_id):
+def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_EDGE, format="auto"):
     parsed = urllib.parse.urlsplit(get_texture_url)
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     conn = http.client.HTTPConnection(parsed.hostname, port, timeout=20)
@@ -2589,7 +3098,7 @@ def _fetch_and_decode_texture(get_texture_url, texture_id):
             im = Image.fromarray(arr[:, :, :3], "RGB").convert("RGBA")
         else:
             im = Image.fromarray(arr[:, :, 0], "L").convert("RGBA")
-    return _encode_for_browser(im)
+    return _encode_for_browser(im, max_edge, format)
 
 
 # Sim textures are authored at up to 2048x2048 and re-encoding them 1:1 as PNG
@@ -2597,11 +3106,23 @@ def _fetch_and_decode_texture(get_texture_url, texture_id):
 # single session, which is what actually starves the browser (and leaves nearby
 # surfaces untextured while it chews through the backlog). Cap the long edge and
 # pick the cheaper of the two encodings instead.
-def _encode_for_browser(im):
-    """Downscale to MAX_TEXTURE_EDGE and encode as JPEG unless alpha is needed."""
+#
+# format='webp' is the stepping stone toward GPU-compressed (KTX2/Basis)
+# delivery: same negotiation path (client ?format=, server Content-Type sniff,
+# per-format cache keys), ~25-35% smaller than JPEG at the same quality, and
+# decodable by every modern browser's ImageBitmap with no wasm transcoder.
+# Alpha textures stay PNG regardless -- the client's opacity signal is the
+# Content-Type (png => blend), and WebP-with-alpha would misreport as opaque.
+# Full KTX2 still needs: BasisU transcoder + ETC1S/UASTC encode here + WebGL
+# compressed-texture upload there; see web/assets/texture_format.js TODO.
+WEBP_QUALITY = int(os.environ.get("CRAFTSTORM_WEBP_QUALITY", "85"))
+
+
+def _encode_for_browser(im, max_edge=MAX_TEXTURE_EDGE, format="auto"):
+    """Downscale to max_edge and encode as PNG (alpha) / WebP or JPEG (opaque)."""
     w, h = im.size
-    if max(w, h) > MAX_TEXTURE_EDGE:
-        scale = MAX_TEXTURE_EDGE / float(max(w, h))
+    if max(w, h) > max_edge:
+        scale = max_edge / float(max(w, h))
         im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
     # A fully opaque alpha channel is pure overhead, and JPEG is several times
     # smaller than PNG for the photographic content most prim faces carry.
@@ -2609,6 +3130,11 @@ def _encode_for_browser(im):
     out = io.BytesIO()
     if alpha is not None and alpha.getextrema()[0] < 255:
         im.save(out, format="PNG", optimize=True)
+    elif format == "webp":
+        try:
+            im.convert("RGB").save(out, format="WEBP", quality=WEBP_QUALITY, method=4)
+        except Exception:
+            im.convert("RGB").save(out, format="JPEG", quality=JPEG_QUALITY, optimize=True)
     else:
         im.convert("RGB").save(out, format="JPEG", quality=JPEG_QUALITY, optimize=True)
     return out.getvalue()
@@ -2918,15 +3444,370 @@ def _fetch_and_decode_mesh(session, mesh_id):
     raise RuntimeError(f"Mesh fetch failed across endpoints: {last_err}")
 
 
+# --------------------------------------------------------------------------
+# Skeletal animation (.anim) decode.
+#
+# Binary layout per LLKeyframeMotion::deserialize
+# (indra/llcharacter/llkeyframemotion.cpp) over a nameless
+# LLDataPackerBinaryBuffer (sequential little-endian, C strings are
+# NUL-terminated):
+#   U16 version, U16 sub_version (1.0 current; 0.1 is the old packing with
+#     F32 times and euler-angle keys, still seen on the grid)
+#   S32 base_priority, F32 duration, string emote_name,
+#   F32 loop_in, F32 loop_out, S32 loop, F32 ease_in, F32 ease_out,
+#   U32 hand_pose, U32 num_joints,
+#   per joint: string name, S32 joint_priority,
+#     S32 num_rot_keys, per key: U16 time_q + U16 x,y,z in [-1,1]
+#       (old: F32 time + F32 euler XYZ degrees via mayaQ ZYX),
+#     S32 num_pos_keys, per key: U16 time_q + U16 x,y,z in +/-5m
+#       (old: F32 time + F32 vec3, clamped to +/-5m),
+#   followed by an IK-constraints tail which is never consumed here.
+#
+# Deliberate deviations from the C++ loader, all fail-open instead of
+# fail-closed: unknown joints are skipped (not fatal to the whole asset),
+# non-finite header floats reject the asset, per-key counts are capped so a
+# corrupt length prefix cannot allocate the tab to death. Ease durations and
+# the emote/hand pose are parsed for cursor correctness and then dropped --
+# v1 plays every track at full weight (see web/assets/anim_clip.js).
+# --------------------------------------------------------------------------
+ANIM_MAX_JOINTS = 216
+ANIM_MAX_KEYS_PER_CURVE = 8192
+ANIM_MAX_TOTAL_KEYS = 200000
+ANIM_MAX_DURATION = 60.0
+ANIM_MAX_STRING = 256
+
+
+class _AnimTruncated(Exception):
+    pass
+
+
+class _AnimReader:
+    def __init__(self, data):
+        self.d = data
+        self.p = 0
+
+    def need(self, n):
+        if self.p + n > len(self.d):
+            raise _AnimTruncated()
+
+    def u16(self):
+        self.need(2)
+        v = struct.unpack_from("<H", self.d, self.p)[0]
+        self.p += 2
+        return v
+
+    def s32(self):
+        self.need(4)
+        v = struct.unpack_from("<i", self.d, self.p)[0]
+        self.p += 4
+        return v
+
+    def u32(self):
+        self.need(4)
+        v = struct.unpack_from("<I", self.d, self.p)[0]
+        self.p += 4
+        return v
+
+    def f32(self):
+        self.need(4)
+        v = struct.unpack_from("<f", self.d, self.p)[0]
+        self.p += 4
+        if not math.isfinite(v):
+            raise ValueError("non-finite float in anim asset")
+        return v
+
+    def vec3(self):
+        return (self.f32(), self.f32(), self.f32())
+
+    def cstring(self):
+        end = self.d.find(b"\x00", self.p, self.p + ANIM_MAX_STRING + 1)
+        if end < 0:
+            raise _AnimTruncated()
+        s = self.d[self.p:end].decode("utf-8", "replace")
+        self.p = end + 1
+        return s
+
+
+def _anim_u16(ival, lower, upper):
+    """U16_to_F32 (indra/llmath/llquantize.h), including the snap-to-zero."""
+    v = ival / 65535.0 * (upper - lower) + lower
+    if abs(v) < (upper - lower) / 65535.0:
+        v = 0.0
+    return v
+
+
+def _anim_quat_from_vec(x, y, z):
+    t = 1.0 - (x * x + y * y + z * z)
+    w = math.sqrt(t) if t > 0 else 0.0
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    if n > 0:
+        x, y, z, w = x / n, y / n, z / n, w / n
+    return (x, y, z, w)
+
+
+def _anim_quat_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
+
+
+def _anim_maya_q(x_deg, y_deg, z_deg):
+    """mayaQ ZYX (indra/llmath/llquaternion.cpp): ret = zQ * yQ * xQ."""
+    def axis_q(deg, ax):
+        h = math.radians(deg) / 2.0
+        s, c = math.sin(h), math.cos(h)
+        return (s * ax[0], s * ax[1], s * ax[2], c)
+
+    return _anim_quat_mul(_anim_quat_mul(
+        axis_q(z_deg, (0.0, 0.0, 1.0)),
+        axis_q(y_deg, (0.0, 1.0, 0.0))),
+        axis_q(x_deg, (1.0, 0.0, 0.0)))
+
+
+def _decode_anim_asset(raw_bytes):
+    """Decode .anim bytes to a compact clip dict, or None when unusable."""
+    if not raw_bytes or len(raw_bytes) < 32:
+        return None
+    try:
+        r = _AnimReader(raw_bytes)
+        version, sub = r.u16(), r.u16()
+        old_version = (version == 0 and sub == 1)
+        if not old_version and (version != 1 or sub != 0):
+            _log(f"anim: unsupported version {version}.{sub}")
+            return None
+        priority = r.s32()
+        duration = r.f32()
+        if not (0 < duration <= ANIM_MAX_DURATION):
+            return None
+        r.cstring()  # emote_name (parsed, unused in v1)
+        loop_in, loop_out = r.f32(), r.f32()
+        loop = bool(r.s32())
+        ease_in, ease_out = r.f32(), r.f32()
+        r.u32()  # hand_pose (parsed, unused in v1)
+        num_joints = r.u32()
+        if num_joints == 0 or num_joints > ANIM_MAX_JOINTS:
+            return None
+        joints = {}
+        total_keys = 0
+        for _ in range(num_joints):
+            name = r.cstring()
+            joint_prio = r.s32()
+            rot_keys, pos_keys = {}, {}
+            nrot = r.s32()
+            if nrot < 0 or nrot > ANIM_MAX_KEYS_PER_CURVE:
+                return None
+            for _ in range(nrot):
+                if old_version:
+                    t = r.f32()
+                    ex, ey, ez = r.vec3()
+                    q = _anim_maya_q(ex, ey, ez)
+                else:
+                    tq, qx, qy, qz = r.u16(), r.u16(), r.u16(), r.u16()
+                    t = _anim_u16(tq, 0.0, duration)
+                    q = _anim_quat_from_vec(
+                        _anim_u16(qx, -1.0, 1.0),
+                        _anim_u16(qy, -1.0, 1.0),
+                        _anim_u16(qz, -1.0, 1.0))
+                if not (0 <= t <= duration):
+                    return None
+                rot_keys[round(t, 3)] = [round(v, 4) for v in q]
+            npos = r.s32()
+            if npos < 0 or npos > ANIM_MAX_KEYS_PER_CURVE:
+                return None
+            for _ in range(npos):
+                if old_version:
+                    t = r.f32()
+                    px, py, pz = r.vec3()
+                    px = min(5.0, max(-5.0, px))
+                    py = min(5.0, max(-5.0, py))
+                    pz = min(5.0, max(-5.0, pz))
+                else:
+                    tq, qx, qy, qz = r.u16(), r.u16(), r.u16(), r.u16()
+                    t = _anim_u16(tq, 0.0, duration)
+                    px, py, pz = (_anim_u16(qx, -5.0, 5.0),
+                                  _anim_u16(qy, -5.0, 5.0),
+                                  _anim_u16(qz, -5.0, 5.0))
+                if not (0 <= t <= duration):
+                    return None
+                pos_keys[round(t, 3)] = [round(px, 3), round(py, 3), round(pz, 3)]
+            total_keys += len(rot_keys) + len(pos_keys)
+            if total_keys > ANIM_MAX_TOTAL_KEYS:
+                return None
+            # mScreen/mRoot must never animate (viewer rejects the asset for
+            # these; skipping the joint keeps the rest of a dance playable).
+            if name in ("mScreen", "mRoot") or (not rot_keys and not pos_keys):
+                continue
+            entry = {"pr": joint_prio}
+            if rot_keys:
+                entry["r"] = [[t] + v for t, v in sorted(rot_keys.items())]
+            if pos_keys:
+                entry["p"] = [[t] + v for t, v in sorted(pos_keys.items())]
+            joints[name] = entry
+        if not joints:
+            return None
+        return {"duration": round(duration, 3), "loop": loop,
+                "loopIn": round(loop_in, 3), "loopOut": round(loop_out, 3),
+                "easeIn": round(ease_in, 3), "easeOut": round(ease_out, 3),
+                "priority": priority, "joints": joints}
+    except (_AnimTruncated, ValueError, struct.error):
+        return None
+    except Exception as e:
+        _log(f"anim decode failed: {e}")
+        return None
+
+
+def _anim_cap_combos(session):
+    """Ordered (base_url, param) candidates for generic asset fetches.
+
+    ViewerAsset is the modern generic cap (?asset_id=); older sims only
+    answer the legacy per-type params, and this bridge already relies on the
+    GetTexture handler serving arbitrary assets (?texture_id=) as its mesh
+    fallback -- so every combination is tried and the first one that yields
+    decodable animation bytes wins and is memoized on the session.
+    """
+    bases = []
+    for attr in ("get_mesh_url", "get_texture_url"):
+        url = getattr(session, attr, None)
+        if url and url not in bases:
+            bases.append(url)
+    return [(b, p) for b in bases for p in ("asset_id", "mesh_id", "texture_id")]
+
+
+ANIM_FETCH_TIMEOUT = 15
+
+
+def _fetch_anim_asset(session, anim_id):
+    """Blocking fetch+decode of one .anim asset. Runs in an executor."""
+    sentinel = object()
+    memo = getattr(session, "_anim_cap", sentinel)
+    if memo is None:
+        raise RuntimeError("no working animation asset cap on this session")
+    combos = [memo] if memo is not sentinel else _anim_cap_combos(session)
+    if not combos:
+        raise RuntimeError("no asset caps yet")
+    last_err = "no candidate worked"
+    for base_url, param in combos:
+        try:
+            parsed = urllib.parse.urlsplit(base_url)
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=ANIM_FETCH_TIMEOUT)
+            conn.request("GET", f"{parsed.path}?{param}={anim_id}")
+            resp = conn.getresponse()
+            raw = resp.read()
+            conn.close()
+            if resp.status != 200 or not raw:
+                last_err = f"{param} -> HTTP {resp.status}"
+                continue
+            clip = _decode_anim_asset(raw)
+            if not clip:
+                last_err = f"{param} -> 200 but not an animation"
+                continue
+            session._anim_cap = (base_url, param)
+            return clip
+        except Exception as e:
+            last_err = str(e)
+            continue
+    session._anim_cap = None
+    raise RuntimeError(f"animation fetch failed across endpoints: {last_err}")
+
+
+async def _ensure_anim_clip(session, anim_id):
+    """Memory -> disk -> network for one clip. Returns the clip or None."""
+    clip = _mem_cache_get(ANIM_CLIP_CACHE, anim_id, ANIM_CACHE_MAX_ENTRIES)
+    if clip is not None:
+        return clip
+    loop = asyncio.get_event_loop()
+
+    def _load_disk():
+        raw = _anim_cache_load(anim_id)
+        if not raw:
+            return None
+        try:
+            clip = json.loads(raw.decode("utf-8"))
+            return clip if isinstance(clip, dict) and clip.get("joints") else None
+        except Exception:
+            return None
+
+    clip = await loop.run_in_executor(MESH_EXECUTOR, _load_disk)
+    if clip is not None:
+        _mem_cache_put(ANIM_CLIP_CACHE, anim_id, clip, ANIM_CACHE_MAX_ENTRIES)
+        return clip
+    future = IN_FLIGHT_ANIMS.get(anim_id)
+    if future is None:
+        future = loop.create_future()
+        IN_FLIGHT_ANIMS[anim_id] = future
+
+        async def _do_fetch():
+            try:
+                clip = await loop.run_in_executor(
+                    MESH_EXECUTOR, _fetch_anim_asset, session, anim_id)
+                _mem_cache_put(ANIM_CLIP_CACHE, anim_id, clip, ANIM_CACHE_MAX_ENTRIES)
+                loop.run_in_executor(
+                    MESH_EXECUTOR, _anim_cache_store, anim_id,
+                    json.dumps(clip, separators=(",", ":")).encode("utf-8"))
+                if not future.done():
+                    future.set_result(clip)
+            except Exception as ex:
+                if not future.done():
+                    future.set_exception(ex)
+            finally:
+                IN_FLIGHT_ANIMS.pop(anim_id, None)
+
+        asyncio.create_task(_do_fetch())
+    try:
+        return await future
+    except Exception as e:
+        _log(f"anim fetch failed for {anim_id[:8]}: {e}")
+        return None
+
+
+async def serve_anim(anim_id, writer):
+    clip = _mem_cache_get(ANIM_CLIP_CACHE, anim_id, ANIM_CACHE_MAX_ENTRIES)
+    if clip is None:
+        clip = await asyncio.get_event_loop().run_in_executor(
+            MESH_EXECUTOR, _anim_cache_load, anim_id)
+        if clip is not None:
+            try:
+                clip = json.loads(clip.decode("utf-8"))
+            except Exception:
+                clip = None
+        if isinstance(clip, dict) and clip.get("joints"):
+            _mem_cache_put(ANIM_CLIP_CACHE, anim_id, clip, ANIM_CACHE_MAX_ENTRIES)
+            _log(f"anim disk hit {anim_id[:8]}")
+    if clip is None:
+        session = LAST_LOGGED_IN_SESSION
+        if not session or not session.alive:
+            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+        clip = await _ensure_anim_clip(session, anim_id)
+        if clip is None:
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+    else:
+        _log(f"anim cache hit {anim_id[:8]}")
+    json_bytes = json.dumps(clip, separators=(",", ":")).encode("utf-8")
+    header = (
+        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        f"Cache-Control: max-age=86400\r\nContent-Length: {len(json_bytes)}\r\nConnection: close\r\n\r\n"
+    ).encode()
+    writer.write(header + json_bytes)
+    await writer.drain()
+
+
 async def serve_mesh(mesh_id, writer):
-    json_bytes = MESH_JSON_CACHE.get(mesh_id)
+    json_bytes = _mem_cache_get(MESH_JSON_CACHE, mesh_id, MESH_CACHE_MAX_ENTRIES)
     if json_bytes is None:
         # Decoded LLSD mesh geometry is expensive to rebuild and was previously
         # memory-only, so every restart re-fetched and re-decoded every asset.
         json_bytes = await asyncio.get_event_loop().run_in_executor(
             MESH_EXECUTOR, _mesh_cache_load, mesh_id)
         if json_bytes:
-            MESH_JSON_CACHE[mesh_id] = json_bytes
+            _mem_cache_put(MESH_JSON_CACHE, mesh_id, json_bytes, MESH_CACHE_MAX_ENTRIES)
             _log(f"mesh disk hit {mesh_id[:8]} {len(json_bytes)} bytes")
     if json_bytes is None:
         session = LAST_LOGGED_IN_SESSION
@@ -2948,7 +3829,7 @@ async def serve_mesh(mesh_id, writer):
                         loop.run_in_executor(MESH_EXECUTOR, _fetch_and_decode_mesh, session, mesh_id),
                         TEXTURE_FETCH_TIMEOUT,
                     )
-                    MESH_JSON_CACHE[mesh_id] = data
+                    _mem_cache_put(MESH_JSON_CACHE, mesh_id, data, MESH_CACHE_MAX_ENTRIES)
                     _log(f"mesh ok {mesh_id[:8]} {len(data)} bytes")
                     loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_store, mesh_id, data)
                     if not future.done():
@@ -2982,15 +3863,81 @@ async def serve_mesh(mesh_id, writer):
     await writer.drain()
 
 
-async def serve_texture(texture_id, writer):
-    png = TEXTURE_PNG_CACHE.get(texture_id)
+def parse_texture_edge(path, default=MAX_TEXTURE_EDGE):
+    """Extract ?edge= from a /texture/<uuid> request path, clamped to valid range."""
+    edge, _ = parse_texture_params(path)
+    return edge
+
+
+def parse_texture_params(path, default_edge=MAX_TEXTURE_EDGE):
+    """Extract (?edge=, ?format=) from a /texture/<uuid> request path.
+
+    format is 'webp' only when explicitly requested; anything else means the
+    legacy auto behavior (PNG for alpha, JPEG otherwise). Kept separate from
+    the cache key normalization in serve_texture so unit tests can cover
+    parsing without touching the network.
+    """
+    edge, fmt = default_edge, "auto"
+    if "?" not in path:
+        return edge, fmt
+    query = path.split("?", 1)[1]
+    for part in query.split("&"):
+        if part.startswith("edge="):
+            try:
+                edge = max(128, min(MAX_TEXTURE_EDGE, int(part[5:])))
+            except ValueError:
+                edge = default_edge
+        elif part.startswith("format="):
+            if part[7:].lower() == "webp":
+                fmt = "webp"
+    return edge, fmt
+
+
+def pack_transform(obj):
+    """Compact a terse transform into [localId,x,y,z,qx,qy,qz,qw].
+
+    The per-tick transform path is the hottest wire traffic (every moving
+    avatar/physical object). Dicts with string keys cost ~2x the bytes of a
+    flat array; positions round to mm and quats to 4dp with no visible error.
+    """
+    pos = obj.get("pos") or [0, 0, 0]
+    rot = obj.get("rot") or [0, 0, 0, 1]
+    try:
+        return [
+            int(obj["localId"]),
+            round(float(pos[0]), 3), round(float(pos[1]), 3), round(float(pos[2]), 3),
+            round(float(rot[0]), 4), round(float(rot[1]), 4),
+            round(float(rot[2]), 4), round(float(rot[3]), 4),
+        ]
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+
+
+def unpack_transform(packed):
+    """Inverse of pack_transform; accepts legacy dicts unchanged."""
+    if isinstance(packed, dict):
+        return packed
+    if isinstance(packed, (list, tuple)) and len(packed) == 8:
+        lid, x, y, z, qx, qy, qz, qw = packed
+        return {"localId": int(lid), "pos": [x, y, z], "rot": [qx, qy, qz, qw]}
+    return None
+
+
+async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"):
+    edge = max(128, min(MAX_TEXTURE_EDGE, edge))
+    if format != "webp":
+        format = "auto"
+    cache_key = (texture_id, edge, format)
+    png = _mem_cache_get(TEXTURE_PNG_CACHE, cache_key, TEXTURE_CACHE_MAX_ENTRIES)
     if png is None:
         # Disk before network: this survives a bridge restart and skips the
-        # JPEG2000 decode, which is the expensive half.
-        png = await asyncio.get_event_loop().run_in_executor(
+        # JPEG2000 decode, which is the expensive half. Disk holds full-res
+        # auto encodes only; graded/webp variants stay memory-only to avoid
+        # exploding the on-disk format matrix.
+        png = None if (edge != MAX_TEXTURE_EDGE or format != "auto") else await asyncio.get_event_loop().run_in_executor(
             TEXTURE_EXECUTOR, _texture_cache_load, texture_id)
         if png:
-            TEXTURE_PNG_CACHE[texture_id] = png
+            _mem_cache_put(TEXTURE_PNG_CACHE, cache_key, png, TEXTURE_CACHE_MAX_ENTRIES)
             _log(f"texture disk hit {texture_id[:8]} {len(png)} bytes")
     if png is None:
         session = LAST_LOGGED_IN_SESSION
@@ -3001,27 +3948,28 @@ async def serve_texture(texture_id, writer):
             return
 
         loop = asyncio.get_event_loop()
-        future = IN_FLIGHT_TEXTURES.get(texture_id)
+        future = IN_FLIGHT_TEXTURES.get(cache_key)
         if future is None:
             future = loop.create_future()
-            IN_FLIGHT_TEXTURES[texture_id] = future
+            IN_FLIGHT_TEXTURES[cache_key] = future
             async def _do_tex_fetch():
                 try:
                     _log(f"texture fetch {texture_id[:8]}...")
                     data = await asyncio.wait_for(
-                        loop.run_in_executor(TEXTURE_EXECUTOR, _fetch_and_decode_texture, session.get_texture_url, texture_id),
+                        loop.run_in_executor(TEXTURE_EXECUTOR, _fetch_and_decode_texture, session.get_texture_url, texture_id, edge, format),
                         TEXTURE_FETCH_TIMEOUT,
                     )
-                    TEXTURE_PNG_CACHE[texture_id] = data
+                    _mem_cache_put(TEXTURE_PNG_CACHE, cache_key, data, TEXTURE_CACHE_MAX_ENTRIES)
                     _log(f"texture ok {texture_id[:8]} {len(data)} bytes")
-                    loop.run_in_executor(TEXTURE_EXECUTOR, _texture_cache_store, texture_id, data)
+                    if edge == MAX_TEXTURE_EDGE and format == "auto":
+                        loop.run_in_executor(TEXTURE_EXECUTOR, _texture_cache_store, texture_id, data)
                     if not future.done():
                         future.set_result(data)
                 except Exception as ex:
                     if not future.done():
                         future.set_exception(ex)
                 finally:
-                    IN_FLIGHT_TEXTURES.pop(texture_id, None)
+                    IN_FLIGHT_TEXTURES.pop(cache_key, None)
             asyncio.create_task(_do_tex_fetch())
 
         try:
@@ -3038,10 +3986,14 @@ async def serve_texture(texture_id, writer):
             return
     else:
         _log(f"texture cache hit {texture_id[:8]}")
-    # _encode_for_browser picks PNG or JPEG per texture, so sniff rather than
-    # hardcode: a JPEG served as image/png decodes in browsers but not in every
-    # canvas/WebGL path, and three.js texture loading is one of the strict ones.
-    ctype = "image/png" if png[:4] == b"\x89PNG" else "image/jpeg"
+    # Sniff the bytes: PNG magic => png, RIFF....WEBP => webp, else jpeg.
+    # Hardcoding would mislabel and break strict ImageBitmap paths.
+    if png[:4] == b"\x89PNG":
+        ctype = "image/png"
+    elif png[:4] == b"RIFF" and png[8:12] == b"WEBP":
+        ctype = "image/webp"
+    else:
+        ctype = "image/jpeg"
     header = (
         f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n"
         f"Cache-Control: max-age=86400\r\nContent-Length: {len(png)}\r\nConnection: close\r\n\r\n"
@@ -3092,6 +4044,474 @@ class WSConn:
         await self.writer.drain()
 
 
+def _resolve_prop_waiters(session, full_id, props):
+    """Deliver a parsed properties reply to wait_object_properties callers.
+
+    Duck-typed on purpose (only touches session._prop_waiters) so it stays
+    unit-testable without a live UDP circuit. Never raises: a broken waiter
+    must not break the packet handler or the browser forward.
+    """
+    try:
+        waiters = getattr(session, "_prop_waiters", None)
+        if not waiters:
+            return
+        pending = waiters.pop(str(full_id).lower(), [])
+        for fut in pending:
+            if not fut.done():
+                fut.set_result(props)
+    except Exception:
+        pass
+
+
+def _mcp_snapshot():
+    """Summarise the bridge's single live session, or None when logged out."""
+    s = LAST_LOGGED_IN_SESSION
+    if s is None or not s.alive or not s.agent_id:
+        return None
+    me = s.objects.get(s.self_local_id) if s.self_local_id else None
+    return {
+        "logged_in": True,
+        "first_name": s.first_name,
+        "last_name": s.last_name,
+        "display_name": s.display_name,
+        "agent_id": s.agent_id,
+        "region_key": s.region_key,
+        "object_count": len(s.objects),
+        "self_pos": list(me["pos"]) if me and me.get("pos") else None,
+    }
+
+
+def _mcp_tool_defs():
+    return [
+        {
+            "name": "bridge_status",
+            "description": "Bridge process health: uptime, listener port, cache sizes and the live session summary (null when logged out).",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "agent_info",
+            "description": "Who this bridge is logged in as (names, agent id, region, position). Null session when logged out.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "scene_summary",
+            "description": "What the bridge currently holds for the browser: region key, object/avatar counts and own position.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "list_objects",
+            "description": "List objects the bridge has received from the sim (localId, fullId, name, shape, pos).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max": {"type": "integer", "description": "Max objects to return (default 50, cap 500)."},
+                    "avatars_only": {"type": "boolean", "description": "Only return avatar objects."},
+                    "name_filter": {"type": "string", "description": "Case-insensitive substring on the object name."},
+                },
+            },
+        },
+        {
+            "name": "send_chat",
+            "description": "Say something in-world as the logged-in agent via ChatFromViewer. Fails when logged out.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": {"type": "string", "description": "Chat text."},
+                    "channel": {"type": "integer", "description": "Chat channel (default 0 = public)."},
+                },
+                "required": ["message"],
+            },
+        },
+        {
+            "name": "send_im",
+            "description": "Send a private instant message to one avatar by UUID via ImprovedInstantMessage. NPCs have no IM inbox and will not answer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targetId": {"type": "string", "description": "Recipient avatar UUID."},
+                    "message": {"type": "string", "description": "Message text."},
+                },
+                "required": ["targetId", "message"],
+            },
+        },
+        {
+            "name": "object_details",
+            "description": "Full cached object entry by localId (pos, rot, scale, shape, textures, flags) as the bridge holds it. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "localId": {"type": "integer", "description": "Object local ID."},
+                },
+                "required": ["localId"],
+            },
+        },
+        {
+            "name": "teleport_to",
+            "description": "Same-region teleport to sim coordinates (clamped to region borders) via TeleportLocationRequest. Fails when logged out or before login completes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number", "description": "Sim X (east)."},
+                    "y": {"type": "number", "description": "Sim Y (north)."},
+                    "z": {"type": "number", "description": "Sim Z (up)."},
+                },
+                "required": ["x", "y", "z"],
+            },
+        },
+        {
+            "name": "touch_object",
+            "description": "Touch (grab + release) an object by localId, or by fullId which is resolved against the cached scene. Same packet pair as the browser touch button.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "localId": {"type": "integer", "description": "Object local ID."},
+                    "fullId": {"type": "string", "description": "Object UUID (alternative to localId)."},
+                },
+            },
+        },
+        {
+            "name": "sit_on",
+            "description": "Sit on an object by fullId via AgentRequestSit + AgentSit. Same packets as the browser sit button.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fullId": {"type": "string", "description": "Target object UUID."},
+                },
+                "required": ["fullId"],
+            },
+        },
+        {
+            "name": "stand_up",
+            "description": "Stand up (CTRL_STAND_UP agent update). No arguments.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "object_properties",
+            "description": "Ask the sim for an object's proper name/description by fullId and wait for its reply (RequestObjectPropertiesFamily). Times out when the sim stays silent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fullId": {"type": "string", "description": "Object UUID."},
+                    "timeout": {"type": "number", "description": "Seconds to wait for the sim (default 10, clamped 1-30)."},
+                },
+                "required": ["fullId"],
+            },
+        },
+        {
+            "name": "list_animations",
+            "description": "Who is playing what: per-avatar/per-object animation state as last reported by the sim (AvatarAnimation/ObjectAnimation), or one target by fullId. Answers whether an animal/avatar is actually animated sim-side.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fullId": {"type": "string", "description": "Avatar or object UUID; omit for every target with state."},
+                },
+            },
+        },
+        {
+            "name": "anim_clip_info",
+            "description": "Metadata for a decoded animation clip by anim UUID (duration, loop, priority, joint names and key counts). Clips land in cache when the sim reports them playing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "animId": {"type": "string", "description": "Animation asset UUID."},
+                },
+                "required": ["animId"],
+            },
+        },
+    ]
+
+
+async def _mcp_call_tool(name, args):
+    """Run one bridge MCP tool. Returns (text, is_error)."""
+    s = LAST_LOGGED_IN_SESSION
+    if name == "bridge_status":
+        snap = _mcp_snapshot()
+        return json.dumps({
+            "server": MCP_SERVER_NAME,
+            "version": MCP_SERVER_VERSION,
+            "uptime_s": int(time.time() - MCP_START_TIME),
+            "port": PORT,
+            "texture_cache": len(TEXTURE_PNG_CACHE),
+            "mesh_cache": len(MESH_JSON_CACHE),
+            "anim_cache": len(ANIM_CLIP_CACHE),
+            "session": snap,
+        }), False
+    if name == "agent_info":
+        return json.dumps({"session": _mcp_snapshot()}), False
+    if name == "scene_summary":
+        if s is None or not s.alive or not s.agent_id:
+            return json.dumps({"logged_in": False}), False
+        avatars = sum(1 for o in s.objects.values() if o.get("isAvatar"))
+        me = s.objects.get(s.self_local_id) if s.self_local_id else None
+        return json.dumps({
+            "logged_in": True,
+            "region_key": s.region_key,
+            "object_count": len(s.objects),
+            "avatar_count": avatars,
+            "self_pos": list(me["pos"]) if me and me.get("pos") else None,
+        }), False
+    if name == "list_objects":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: the bridge holds no scene right now", True
+        try:
+            max_n = max(1, min(500, int(args.get("max", 50))))
+        except (TypeError, ValueError):
+            max_n = 50
+        avatars_only = bool(args.get("avatars_only", False))
+        filt = (args.get("name_filter") or "").lower()
+        out = []
+        for o in s.objects.values():
+            if avatars_only and not o.get("isAvatar"):
+                continue
+            if filt and filt not in str(o.get("name", "")).lower():
+                continue
+            out.append({
+                "localId": o.get("localId"),
+                "fullId": o.get("fullId"),
+                "name": o.get("name"),
+                "shape": o.get("shape"),
+                "pos": list(o["pos"]) if o.get("pos") else None,
+                "isAvatar": bool(o.get("isAvatar")),
+                "isSelf": bool(o.get("isSelf")),
+            })
+            if len(out) >= max_n:
+                break
+        return json.dumps({"count": len(out), "objects": out}), False
+    if name == "send_chat":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: cannot send chat", True
+        message = str(args.get("message", ""))
+        if not message.strip():
+            return "message must not be empty", True
+        try:
+            channel = int(args.get("channel", 0))
+        except (TypeError, ValueError):
+            channel = 0
+        await s.send_chat(message, channel)
+        return json.dumps({"sent": True, "channel": channel}), False
+    if name == "send_im":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: cannot send IM", True
+        try:
+            await s.send_im(args.get("targetId", ""), args.get("message", ""))
+        except (ValueError, RuntimeError) as e:
+            return str(e), True
+        return json.dumps({"sent": True, "targetId": args.get("targetId", "")}), False
+    if name == "object_details":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: the bridge holds no scene right now", True
+        try:
+            local_id = int(args.get("localId"))
+        except (TypeError, ValueError):
+            return "localId must be an integer", True
+        obj = s.objects.get(local_id)
+        if obj is None:
+            return f"unknown localId: {local_id}", True
+        out = {"localId": local_id, "object": obj}
+        anims = (getattr(s, "avatar_anims", None) or {}).get(obj.get("fullId")) or \
+            (getattr(s, "object_anims", None) or {}).get(obj.get("fullId"))
+        if anims:
+            out["anims"] = [{"id": aid, "seq": seq} for aid, seq in anims]
+        return json.dumps(out, default=str), False
+    if name == "teleport_to":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: cannot teleport", True
+        try:
+            x, y, z = float(args["x"]), float(args["y"]), float(args["z"])
+        except (TypeError, ValueError, KeyError):
+            return "x, y and z must be numbers", True
+        if not s.region_handle:
+            return "no region handle yet: wait for login to complete", True
+        try:
+            size_x, size_y = float(s.region_size[0]), float(s.region_size[1])
+        except (TypeError, ValueError, IndexError):
+            size_x, size_y = 256.0, 256.0
+        # Same border clamp as the browser's /tp path: the sim enforces these
+        # walls and would clamp behind our back otherwise.
+        x = min(size_x - 0.5, max(0.5, x))
+        y = min(size_y - 0.5, max(0.5, y))
+        await s.send_teleport_local(x, y, z)
+        return json.dumps({"teleported": True, "pos": [x, y, z]}), False
+    if name == "touch_object":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: cannot touch", True
+        local_id = args.get("localId")
+        if local_id is None and args.get("fullId"):
+            want = str(args.get("fullId")).lower()
+            for o in s.objects.values():
+                if str(o.get("fullId", "")).lower() == want:
+                    local_id = o.get("localId")
+                    break
+            if local_id is None:
+                return f"unknown fullId: {args.get('fullId')}", True
+        try:
+            local_id = int(local_id)
+        except (TypeError, ValueError):
+            return "localId must be an integer (or pass fullId)", True
+        if local_id not in s.objects:
+            return f"unknown localId: {local_id}", True
+        await s.send_touch(local_id)
+        return json.dumps({"touched": True, "localId": local_id}), False
+    if name == "sit_on":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: cannot sit", True
+        try:
+            target = str(uuidlib.UUID(str(args.get("fullId", ""))))
+        except (ValueError, TypeError, AttributeError):
+            return "fullId must be a valid UUID", True
+        await s.send_sit(target)
+        return json.dumps({"sat": True, "fullId": target}), False
+    if name == "stand_up":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: cannot stand", True
+        await s.send_stand()
+        return json.dumps({"standing": True}), False
+    if name == "object_properties":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: cannot query properties", True
+        try:
+            full_id = str(uuidlib.UUID(str(args.get("fullId", ""))))
+        except (ValueError, TypeError, AttributeError):
+            return "fullId must be a valid UUID", True
+        try:
+            timeout = float(args.get("timeout", 10.0))
+        except (TypeError, ValueError):
+            timeout = 10.0
+        timeout = min(30.0, max(1.0, timeout))
+        try:
+            props = await s.wait_object_properties(full_id, timeout)
+        except asyncio.TimeoutError:
+            return f"timed out waiting for the sim after {timeout:g}s", True
+        return json.dumps(props), False
+    if name == "list_animations":
+        if s is None or not s.alive or not s.agent_id:
+            return "not logged in: no animation state right now", True
+
+        def _entry(full_id, anims, is_avatar):
+            local_id = None
+            for lid, o in s.objects.items():
+                if o.get("fullId") == full_id:
+                    local_id = lid
+                    is_avatar = bool(o.get("isAvatar"))
+                    break
+            return {"fullId": full_id, "localId": local_id, "isAvatar": is_avatar,
+                    "anims": [{"id": aid, "seq": seq} for aid, seq in anims]}
+
+        if args.get("fullId"):
+            full_id = str(args.get("fullId"))
+            anims = s.avatar_anims.get(full_id)
+            is_avatar = True
+            if anims is None:
+                anims = s.object_anims.get(full_id)
+                is_avatar = False
+            if anims is None:
+                known = any(o.get("fullId") == full_id for o in s.objects.values())
+                if not known:
+                    return f"unknown fullId: {full_id}", True
+                anims = []
+            return json.dumps(_entry(full_id, anims, is_avatar)), False
+        out = []
+        for full_id, anims in s.avatar_anims.items():
+            out.append(_entry(full_id, anims, True))
+        for full_id, anims in s.object_anims.items():
+            out.append(_entry(full_id, anims, False))
+        return json.dumps({"count": len(out), "targets": out}), False
+    if name == "anim_clip_info":
+        try:
+            anim_id = str(uuidlib.UUID(str(args.get("animId", ""))))
+        except (ValueError, TypeError, AttributeError):
+            return "animId must be a valid UUID", True
+        clip = ANIM_CLIP_CACHE.get(anim_id)
+        if clip is None:
+            return ("clip not cached yet; clips are fetched when the sim "
+                    "reports them playing (see list_animations)"), True
+        joints = clip.get("joints") or {}
+        rot_keys = sum(len(j.get("r") or []) for j in joints.values())
+        pos_keys = sum(len(j.get("p") or []) for j in joints.values())
+        return json.dumps({
+            "id": anim_id, "cached": True,
+            "duration": clip.get("duration"), "loop": bool(clip.get("loop")),
+            "loopIn": clip.get("loopIn"), "loopOut": clip.get("loopOut"),
+            "priority": clip.get("priority"),
+            "jointCount": len(joints), "joints": sorted(joints),
+            "rotKeys": rot_keys, "posKeys": pos_keys,
+        }), False
+    return f"unknown tool: {name}", True
+
+
+async def serve_mcp(reader, headers, writer):
+    async def _send(status, obj):
+        body = b"" if obj is None else json.dumps(obj).encode()
+        writer.write(
+            f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body
+        )
+        await writer.drain()
+
+    if not MCP_AUTH_TOKEN:
+        await _send("404 Not Found", None)
+        return
+    supplied = headers.get("authorization", "")
+    expected = f"Bearer {MCP_AUTH_TOKEN}"
+    if not hmac.compare_digest(supplied, expected):
+        await _send("403 Forbidden", None)
+        return
+    try:
+        length = int(headers.get("content-length", "0"))
+    except ValueError:
+        length = 0
+    if length <= 0 or length > MCP_MAX_BODY:
+        await _send("400 Bad Request", None)
+        return
+    try:
+        raw = await reader.readexactly(length)
+    except (asyncio.IncompleteReadError, ConnectionResetError):
+        return
+    try:
+        msg = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        await _send("400 Bad Request", {"jsonrpc": "2.0", "id": None,
+                                        "error": {"code": -32700, "message": "Parse error"}})
+        return
+    if isinstance(msg, list):
+        await _send("400 Bad Request", {"jsonrpc": "2.0", "id": None,
+                                        "error": {"code": -32600, "message": "Batches not supported"}})
+        return
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        await _send("200 OK", {"jsonrpc": "2.0", "id": msg_id, "result": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
+        }})
+    elif method == "notifications/initialized":
+        await _send("202 Accepted", None)
+    elif method == "tools/list":
+        await _send("200 OK", {"jsonrpc": "2.0", "id": msg_id,
+                               "result": {"tools": _mcp_tool_defs()}})
+    elif method == "tools/call":
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            args = {}
+        try:
+            text, is_error = await _mcp_call_tool(params.get("name", ""), args)
+        except Exception as e:
+            text, is_error = f"tool failed: {e}", True
+        result = {"content": [{"type": "text", "text": text}]}
+        if is_error:
+            result["isError"] = True
+        await _send("200 OK", {"jsonrpc": "2.0", "id": msg_id, "result": result})
+    elif method in ("ping", "resources/list", "prompts/list"):
+        key = {"ping": {}, "resources/list": {"resources": []},
+               "prompts/list": {"prompts": []}}[method]
+        await _send("200 OK", {"jsonrpc": "2.0", "id": msg_id, "result": key})
+    else:
+        await _send("200 OK", {"jsonrpc": "2.0", "id": msg_id,
+                               "error": {"code": -32601, "message": f"Method not found: {method}"}})
+
+
 async def handle_conn(reader, writer):
     try:
         req = await read_http_request(reader)
@@ -3105,7 +4525,9 @@ async def handle_conn(reader, writer):
         if headers.get("upgrade", "").lower() != "websocket":
             try:
                 clean_path = path.split("?", 1)[0]
-                if clean_path.startswith("/texture/"):
+                if method == "POST" and clean_path.rstrip("/") == "/mcp":
+                    await serve_mcp(reader, headers, writer)
+                elif clean_path.startswith("/texture/"):
                     texture_id = clean_path[len("/texture/"):]
                     try:
                         texture_id = str(uuidlib.UUID(texture_id))
@@ -3113,7 +4535,19 @@ async def handle_conn(reader, writer):
                         writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         await writer.drain()
                     else:
-                        await serve_texture(texture_id, writer)
+                        # Distance-graded textures (?edge=) + format negotiation
+                        # (?format=webp). Missing/invalid params mean full auto.
+                        edge, fmt = parse_texture_params(path)
+                        await serve_texture(texture_id, writer, edge, fmt)
+                elif clean_path.startswith("/anim/"):
+                    anim_id = clean_path[len("/anim/"):]
+                    try:
+                        anim_id = str(uuidlib.UUID(anim_id))
+                    except ValueError:
+                        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                    else:
+                        await serve_anim(anim_id, writer)
                 elif clean_path.startswith("/mesh/"):
                     mesh_id = clean_path[len("/mesh/"):]
                     try:
@@ -3194,6 +4628,9 @@ async def dispatch(session: Session, cmd: dict):
     elif t == "chat":
         _log(f"dispatch chat '{cmd.get('message','')[:40]}'")
         await session.send_chat(cmd.get("message", ""), cmd.get("channel", 0))
+    elif t == "im":
+        _log(f"dispatch im to={str(cmd.get('targetId',''))[:8]} '{str(cmd.get('message',''))[:40]}'")
+        await session.send_im(cmd.get("targetId", ""), cmd.get("message", ""))
     elif t == "set_display_name":
         name = (cmd.get("name") or "").strip()
         if name:
@@ -3231,6 +4668,13 @@ async def dispatch(session: Session, cmd: dict):
         # *sent* -- so the browser reports what it actually built, and it
         # lands next to the object traffic that produced it.
         _log(f"[client-diag] {cmd.get('text', '')}")
+    elif t == "teleport":
+        try:
+            x, y, z = (float(cmd["x"]), float(cmd["y"]), float(cmd["z"]))
+        except (TypeError, ValueError, KeyError):
+            return
+        _log(f"dispatch teleport ({x:.1f},{y:.1f},{z:.1f})")
+        await session.send_teleport_local(x, y, z)
     elif t == "request_object_properties":
         full_id = cmd.get("fullId")
         if full_id:
@@ -3242,6 +4686,10 @@ async def main():
     if removed:
         _log(f"cache sweep: evicted {removed} entries unused for "
              f"{CACHE_MAX_AGE_DAYS:g} days ({freed / 1048576:.1f} MB freed)")
+    if MCP_AUTH_TOKEN:
+        _log("MCP endpoint enabled at POST /mcp")
+    else:
+        _log("MCP endpoint disabled; set MCP_TOKEN to enable it")
     servers = []
     for p in (PORT,):
         try:

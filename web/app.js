@@ -1,4 +1,21 @@
 import * as THREE from './vendor/three.module.js';
+import { createCollisionSystem } from './collision.js';
+import { isWireframe, setWireframe, toggleWireframe } from './wireframe.js';
+import { textureEdgeForPriority } from './assets/texture_lod.js';
+import { createTextureBlobStore } from './assets/idb_texture_store.js';
+import { buildTextureUrl, detectWebPSupport } from './assets/texture_format.js';
+import { estimateScreenPx, tinyVisibility } from './assets/screen_lod.js';
+import { filterPickRoots } from './assets/raycast_budget.js';
+import { intersectObjectsAccelerated } from './assets/bvh.js';
+import { BenchRecorder, formatBenchSummary, BENCH_DEFAULT_SECONDS } from './assets/benchmark.js';
+import { spinStep, isSpinning } from './assets/object_spin.js';
+import { texAnimFrame, isTexAnimActive, texAnimFaceIndices } from './assets/texture_anim.js';
+import { sampleJoint, blendRotations, blendPositions } from './assets/anim_clip.js';
+import { createAnimTarget, reconcileTracks, jointContributors, targetJoints } from './assets/anim_state.js';
+import { BridgeClient } from './runtime/bridge_client.js';
+import { parseChatCommand } from './input/chat_commands.js';
+import { createImPanel } from './ui/im_panel.js';
+import { createObjectRegistry } from './scene/object_registry.js';
 
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
@@ -6,7 +23,7 @@ import * as THREE from './vendor/three.module.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.4 (2026-09-04 23:30) - fitted mesh: collision volumes + bind frames';
+const APP_BUILD = 'v100.40 (2026-09-06) - viewer-faithful anim blend+ease, smart rig parenting';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -44,7 +61,11 @@ camera.position.set(0, 20, 0);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const MAX_PIXEL_RATIO = Math.min(window.devicePixelRatio, 1.5);
+const MIN_PIXEL_RATIO = 0.75;
+let renderPixelRatio = MAX_PIXEL_RATIO;
+let renderScaleCooldown = 0;
+renderer.setPixelRatio(renderPixelRatio);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -57,6 +78,22 @@ window.addEventListener('resize', () => {
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
+
+// Dynamic resolution is the browser equivalent of a viewer's render-quality
+// slider: preserve input and world simulation under GPU pressure, then recover
+// detail gradually once frame time is healthy again.
+function updateRenderScale(dt, frameMs) {
+  renderScaleCooldown -= dt;
+  if (renderScaleCooldown > 0) return;
+  let next = renderPixelRatio;
+  if (frameMs > 45) next = Math.max(MIN_PIXEL_RATIO, renderPixelRatio - 0.1);
+  else if (frameMs < 22) next = Math.min(MAX_PIXEL_RATIO, renderPixelRatio + 0.05);
+  if (next === renderPixelRatio) return;
+  renderPixelRatio = Math.round(next * 20) / 20;
+  renderer.setPixelRatio(renderPixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  renderScaleCooldown = frameMs > 45 ? 0.5 : 2.0;
+}
 
 // Lights — hemisphere + sun with shadows
 scene.add(new THREE.HemisphereLight(0xdfefff, 0x4a5a3a, 0.9));
@@ -339,6 +376,38 @@ function terrainHeightAt(simX, simY) {
 
 
 const playerPos = new THREE.Vector3(0, 20, 0);
+// Region extent in metres, sim frame: [sizeX, sizeY]. Arrives in login_ok
+// (default 256); the sim clamps avatars at these borders and the prediction
+// must respect the same walls, or it walks off into the void while the
+// server stays clamped behind -- the only correction then is the 5m snap.
+let regionSize = [256, 256];
+// Last position the sim reported for our own avatar. The sim is authoritative
+// about what the avatar is standing on -- it knows about surfaces this client
+// has no collision volume for -- so animate() uses this as a floor rather than
+// letting local gravity pull us through them.
+const serverPlayerPos = new THREE.Vector3();
+let haveServerPos = false;
+// Only a gross desync (teleport, region cross) justifies yanking the camera.
+// Anything smaller is absorbed by the floor rule below: hard-snapping on every
+// update fought the gravity integration and produced a ~4Hz vertical sawtooth
+// (fall toward our own lower idea of the ground, cross the threshold, get
+// snapped back up, repeat -- at GRAVITY=20 a 0.5m fall takes only 0.22s).
+const SERVER_SNAP_DISTANCE = 5;
+// How far we may drift horizontally from the sim's idea of us before its
+// height stops being evidence about the ground under our feet -- otherwise
+// running off a ledge would hover on the stale height until the sim caught up.
+const SERVER_FLOOR_MAX_DRIFT = 2;
+// ...and how far it may lift us. A small disagreement means a floor this client
+// does not model, which is the case worth correcting. A large one means the
+// sim's copy of the avatar is somewhere else entirely -- lagging behind a
+// deliberate descent, mid-teleport -- and treating that as ground would pin us
+// in mid-air, which is what made holding PgDn stop responding.
+const SERVER_FLOOR_MAX_LIFT = 3;
+// Stands in for a collision result when collision is off or has faulted: the
+// move is passed through untouched, with no floor or ceiling opinion. Reused
+// rather than allocated per frame; `move` is filled in at the call site.
+const UNCOLLIDED = { move: null, floorY: null, hitCeiling: false };
+let collisionDisabled = false;
 
 // --------------------------------------------------------------------
 // Texture handling — per-face + baked avatars
@@ -363,20 +432,59 @@ const textureCache = new Map(); // textureId -> THREE.Texture (may still be load
 // requests are ever in flight; everything else waits in a priority queue
 // so avatar bakes and close-up prims always win the race.
 const MAX_CONCURRENT_TEXTURE_FETCHES = 6;
+// Pending-queue backstop: login bursts can queue thousands of far textures;
+// beyond this the farthest waiting entries are dropped (they re-request if
+// approached). Prevents unbounded queue growth + sort cost on huge regions.
+const MAX_QUEUED_TEXTURE_FETCHES = 1500;
 let activeTextureFetches = 0;
 const textureFetchQueue = []; // {textureId, tex, attempt, priority}
 // O(1) lookup for the priority-bump path below, instead of scanning the
 // whole queue to find the entry for a texture that's already waiting.
 const textureQueueIndex = new Map(); // tex -> queue entry
+// Session-cumulative download accounting for the HUD's x/y (y = total seen).
+let texIssued = 0, texSettled = 0, texBytes = 0, texIdbHits = 0;
+// Requests served straight from a completed cache entry (no fetch at all).
+let texCacheHits = 0;
+// Persistent blob cache (IndexedDB, memory fallback): reloads become disk
+// hits instead of hundreds of refetches + JPEG2000 decodes.
+const textureBlobStore = createTextureBlobStore();
+function textureWireFormat() {
+  try {
+    return detectWebPSupport() ? 'webp' : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
 
 function textureDistancePriority(pos) {
   const dist = pos ? pos.distanceTo(playerPos) : Infinity;
   return 2 + Math.min(8, Math.floor(dist / 15));
 }
 
+// Distance-graded texture resolution lives in assets/texture_lod.js so tests
+// can import the pure mapping without booting the whole scene.
+
 function loadTexture(textureId, onReady, priority = 9) {
   if (!textureId || textureId === '00000000-0000-0000-0000-000000000000') return null;
+  const wantEdge = textureEdgeForPriority(priority);
   let tex = textureCache.get(textureId);
+  if (tex && tex.userData.ready) {
+    texCacheHits++;
+    // Progressive upgrade: this texture was fetched small while far away and
+    // something close wants it sharp now. Refetch at the larger edge and swap
+    // the image in place; materials already referencing the texture object
+    // pick it up via needsUpdate with no rebind.
+    if (wantEdge > (tex.userData.edge || 0) && !tex.userData.upgrading && !tex.userData.failed) {
+      if (activeTextureFetches < MAX_CONCURRENT_TEXTURE_FETCHES) {
+        tex.userData.upgrading = true;
+        activeTextureFetches++;
+        texIssued++;
+        fetchTextureImage(textureId, tex, 0, wantEdge, true);
+      }
+      // Else: all fetch slots busy -- skip for now. The next close-up
+      // loadTexture for this id will retry the upgrade when a slot frees.
+    }
+  }
   if (!tex) {
     tex = new THREE.Texture();
     tex.colorSpace = THREE.SRGBColorSpace;
@@ -392,11 +500,15 @@ function loadTexture(textureId, onReady, priority = 9) {
     // upside down. The flip is done once at bitmap creation instead (see
     // fetchTextureImage), which every browser honours the same way.
     tex.flipY = false;
-    tex.userData = { ready: false, waiters: [], priority };
+    tex.userData = { ready: false, waiters: [], priority, edge: wantEdge, texId: textureId };
     textureCache.set(textureId, tex);
-    enqueueTextureFetch(textureId, tex, 0, priority);
+    texIssued++;
+    enqueueTextureFetch(textureId, tex, 0, priority, wantEdge);
   } else if (!tex.userData.ready && priority < tex.userData.priority) {
     tex.userData.priority = priority;
+    // A closer request also wants more pixels: bump the queued edge up so the
+    // in-flight fetch returns the sharp variant instead of a blurry one.
+    if (wantEdge > (tex.userData.edge || 0)) tex.userData.edge = wantEdge;
     // Just relabel the entry -- no resort here. Six requests run at a time,
     // so most pushes land while every slot is already busy, and a queue of
     // hundreds/thousands (the norm right after widening draw distance)
@@ -407,7 +519,7 @@ function loadTexture(textureId, onReady, priority = 9) {
     // frees up and pumpTextureFetchQueue is about to pick the next item, so
     // that's the only place this sorts now.
     const queued = textureQueueIndex.get(tex);
-    if (queued) queued.priority = priority;
+    if (queued) { queued.priority = priority; queued.edge = tex.userData.edge; }
   }
   if (onReady) {
     if (tex.userData.ready) onReady(tex);
@@ -416,10 +528,19 @@ function loadTexture(textureId, onReady, priority = 9) {
   return tex;
 }
 
-function enqueueTextureFetch(textureId, tex, attempt, priority) {
-  const entry = { textureId, tex, attempt, priority };
+function enqueueTextureFetch(textureId, tex, attempt, priority, edge) {
+  const entry = { textureId, tex, attempt, priority, edge: edge ?? tex.userData?.edge ?? 512 };
   textureFetchQueue.push(entry);
   textureQueueIndex.set(tex, entry);
+  // Backstop: drop the farthest waiting entries beyond the cap. In-flight and
+  // ready-upgrade paths are untouched; dropped ids simply re-request later.
+  if (textureFetchQueue.length > MAX_QUEUED_TEXTURE_FETCHES) {
+    textureFetchQueue.sort((a, b) => a.priority - b.priority);
+    while (textureFetchQueue.length > MAX_QUEUED_TEXTURE_FETCHES) {
+      const dropped = textureFetchQueue.pop();
+      textureQueueIndex.delete(dropped.tex);
+    }
+  }
   pumpTextureFetchQueue();
 }
 
@@ -431,7 +552,7 @@ function pumpTextureFetchQueue() {
     const item = textureFetchQueue.shift();
     textureQueueIndex.delete(item.tex);
     activeTextureFetches++;
-    fetchTextureImage(item.textureId, item.tex, item.attempt);
+    fetchTextureImage(item.textureId, item.tex, item.attempt, item.edge);
   }
 }
 
@@ -444,28 +565,84 @@ function markTextureOpacity(tex, contentType) {
   tex.userData.opaque = !!contentType && contentType.indexOf('png') === -1;
 }
 
-function fetchTextureImage(textureId, tex, attempt = 0) {
-  fetch(`/texture/${textureId}`).then((resp) => {
-    if (!resp.ok) throw new Error(String(resp.status));
-    markTextureOpacity(tex, resp.headers.get('content-type'));
-    return resp.blob();
-  }).then((blob) => createImageBitmap(blob, { imageOrientation: 'flipY' })).then((bitmap) => {
-    // 'flipY' hands WebGL the rows bottom-up, so texcoord v=0 is the bottom
-    // of the picture -- the convention the geometry assumes (see loadTexture).
+function fetchTextureImage(textureId, tex, attempt = 0, edge = 512, isUpgrade = false) {
+  const format = textureWireFormat();
+  const url = buildTextureUrl(textureId, edge, format);
+  // Persistent-cache first: reloads and revisited regions skip the network
+  // entirely. Failures fall through to HTTP (IDB miss is the common case).
+  textureBlobStore.get(textureId, edge, format).then((cached) => {
+    if (cached && cached.blob) {
+      texIdbHits++;
+      markTextureOpacity(tex, cached.contentType);
+      return decodeTextureBlob(cached.blob, tex, edge, isUpgrade);
+    }
+    return fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, url);
+  }).catch(() => fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, url));
+}
+
+function decodeTextureBlob(blob, tex, edge, isUpgrade) {
+  texBytes += blob.size || 0;
+  return createImageBitmap(blob, { imageOrientation: 'flipY' }).then((bitmap) => {
+    finishTextureDecode(tex, bitmap, edge);
+  }).catch((err) => {
+    // Corrupt blob (e.g. truncated IDB entry): retry once over HTTP unless
+    // this was already the network path's own decode.
     activeTextureFetches--;
-    tex.image = bitmap;
-    tex.needsUpdate = true;
-    tex.userData.ready = true;
-    for (const cb of tex.userData.waiters) cb(tex);
-    tex.userData.waiters.length = 0;
+    if (isUpgrade) tex.userData.upgrading = false;
+    if (!isUpgrade && (tex.userData.decodeRetries || 0) < 1) {
+      tex.userData.decodeRetries = (tex.userData.decodeRetries || 0) + 1;
+      setTimeout(() => enqueueTextureFetch(tex.userData.texId, tex, 0, tex.userData.priority, edge), 500);
+    }
     pumpTextureFetchQueue();
-  }).catch(() => {
-    // Unchanged retry policy: the bridge answers 503 until the GetTexture CAP
-    // is negotiated, so early requests are expected to fail and be retried.
+  });
+}
+
+function finishTextureDecode(tex, bitmap, edge) {
+  // 'flipY' hands WebGL the rows bottom-up, so texcoord v=0 is the bottom
+  // of the picture -- the convention the geometry assumes (see loadTexture).
+  activeTextureFetches--;
+  const oldImage = tex.image;
+  tex.image = bitmap;
+  tex.needsUpdate = true;
+  tex.userData.ready = true;
+  tex.userData.edge = edge;
+  tex.userData.upgrading = false;
+  if (oldImage && oldImage.close) { try { oldImage.close(); } catch {} }
+  texSettled++;
+  for (const cb of tex.userData.waiters) cb(tex);
+  tex.userData.waiters.length = 0;
+  pumpTextureFetchQueue();
+}
+
+function fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, url) {
+  fetch(url).then((resp) => {
+    if (!resp.ok) throw new Error(String(resp.status));
+    const contentType = resp.headers.get('content-type');
+    markTextureOpacity(tex, contentType);
+    return resp.blob().then((blob) => ({ blob, contentType }));
+  }).then(({ blob, contentType }) => {
+    // Persist for reloads; fire-and-forget (quota errors resolve, not reject,
+    // per the store contract).
+    textureBlobStore.put(textureId, edge, format, { blob, contentType });
+    return decodeTextureBlob(blob, tex, edge, isUpgrade);
+  }).catch((err) => {
     activeTextureFetches--;
-    if (attempt < 10) {
+    if (isUpgrade) tex.userData.upgrading = false;
+    // Only a 503 is worth retrying: that is the bridge saying the GetTexture
+    // CAP is still being negotiated, which early requests are expected to race.
+    // A 404 is the asset server reporting the texture does not exist, and a 504
+    // is a fetch the bridge already gave up on ("not retried", in its own log)
+    // -- re-asking ten times with backoff cannot change either answer, and each
+    // attempt holds one of the six concurrent slots that the textures which
+    // *do* exist are queued behind.
+    const status = Number(err && err.message);
+    const permanent = status === 404 || status === 400 || status === 504;
+    if (permanent) {
+      tex.userData.failed = true;
+      texSettled++;
+    } else if (attempt < 10) {
       const delay = Math.min(500 * 1.6 ** attempt, 8000);
-      setTimeout(() => enqueueTextureFetch(textureId, tex, attempt + 1, tex.userData.priority), delay);
+      setTimeout(() => enqueueTextureFetch(textureId, tex, attempt + 1, tex.userData.priority, isUpgrade ? edge : tex.userData.edge), delay);
     }
     pumpTextureFetchQueue();
   });
@@ -1583,10 +1760,42 @@ function cycleSex() {
 // --------------------------------------------------------------------
 // Object / prim rendering — box/sphere/cylinder + per-face textures + particles
 // --------------------------------------------------------------------
-const objectMeshes = new Map(); // localId -> THREE.Object3D
-const objectState = new Map();  // localId -> {fullId, pcode, isAvatar, textureId, textureIds, particle, shape}
-const particleSystems = new Map(); // localId -> ParticleSystem
-const pendingTextures = new Map();
+const registry = createObjectRegistry();
+const objectMeshes = registry.meshes; // localId -> THREE.Object3D
+const objectState = registry.state;   // localId -> {fullId, pcode, isAvatar, textureId, textureIds, particle, shape}
+// Picking used to materialize these maps and a Set on every animation frame.
+// Keep the stable roots/index current as objects arrive or leave instead.
+const pickRoots = [];
+const pickRootIndex = new Map(); // localId -> index in pickRoots
+const pickLocalId = new WeakMap();
+function registerPickRoot(localId, mesh) {
+  pickLocalId.set(mesh, localId);
+  if (pickRootIndex.has(localId)) return;
+  pickRootIndex.set(localId, pickRoots.length);
+  pickRoots.push(mesh);
+}
+function unregisterPickRoot(localId) {
+  const index = pickRootIndex.get(localId);
+  if (index === undefined) return;
+  const last = pickRoots.pop();
+  if (index < pickRoots.length) {
+    pickRoots[index] = last;
+    pickRootIndex.set(pickLocalId.get(last), index);
+  }
+  pickRootIndex.delete(localId);
+}
+const { updateSpatialHash, removeFromSpatialHash, checkCollision } =
+  createCollisionSystem({ objectMeshes, objectState });
+// llTargetOmega: localIds with a nonzero sim angular velocity. A Set (not a
+// per-frame scan of all objects) because spinning objects are rare and the
+// check must run every animation frame.
+const spinSet = new Set();
+// llSetTextureAnim: localIds with an active texture animation. Same
+// membership pattern as spinSet -- animated faces are rare, scanning the whole
+// scene per frame for them would be pure overhead.
+const texAnimSet = new Set();
+const particleSystems = registry.particles; // localId -> ParticleSystem
+const pendingTextures = registry.pendingTextures;
 window.objectMeshes = objectMeshes; window.objectState = objectState; window.particleSystems = particleSystems;
 
 let currentRegionName = 'Nexus';
@@ -1610,9 +1819,103 @@ function updateHudStats() {
     const simY = (-playerPos.z).toFixed(1);
     const simZ = playerPos.y.toFixed(1);
     const pendingMeshes = pendingMeshFetches.size + pendingSculptFetches.size;
-    const fetching = pendingMeshes > 0 ? ` &nbsp;|&nbsp; <b>Downloading:</b> ${pendingMeshes}` : '';
-    el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span> &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount}${fetching} &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
+    // Load light: green = idle/smooth, yellow = working, orange = heavy,
+    // red = main thread starved (single stall >= 400ms or sustained >= 120ms
+    // average). Peak is per HUD tick; average is an EMA over frames.
+    const avgMs = loadAvgMs, peakMs = loadPeakMs;
+    loadPeakMs = 0;
+    let loadColor = '#3ddc84', loadWord = 'idle';
+    if (peakMs >= 400 || avgMs >= 120) { loadColor = '#ff5252'; loadWord = 'unresponsive'; }
+    else if (peakMs >= 150 || avgMs >= 60) { loadColor = '#ff9f1c'; loadWord = 'heavy'; }
+    else if (peakMs >= 60 || avgMs >= 30) { loadColor = '#ffd166'; loadWord = 'busy'; }
+    const loadDot = `<span title="frame ${avgMs.toFixed(0)}ms avg, ${peakMs.toFixed(0)}ms peak (${loadWord}, shed ${shedLevel})" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${loadColor};margin-right:4px;vertical-align:baseline;"></span>`;
+    const fetching = ` &nbsp;|&nbsp; <b>Load:</b> ${loadDot}${avgMs.toFixed(0)}ms` +
+      ` &nbsp;|&nbsp; <b>Tex:</b> ${texSettled}/${texIssued}` +
+      ` <span style="color:#8fb;" title="wire bytes + IndexedDB hits">(${(texBytes / 1048576).toFixed(1)}MB${texIdbHits ? `, idb:${texIdbHits}` : ''})</span>` +
+      ` &nbsp;|&nbsp; <b>Mesh:</b> ${meshSettled}/${meshIssued}` +
+      (pendingMeshes > 0 ? ` <span style="color:#8fb;">(active)</span>` : '') +
+      (msgQueue.length > 0 ? ` <span style="color:#ffb020;" title="bridge messages waiting for a frame budget">Q:${msgQueue.length}</span>` : '');
+    if (loadColor === '#ff5252') {
+      // Red frame: report the scene so the cause can be found and fixed --
+      // the light must stay out of the red, not get used to it.
+      send({ type: 'diag', text: JSON.stringify({
+        hitch: { peak: +peakMs.toFixed(0), avg: +avgMs.toFixed(1), shed: shedLevel,
+                 q: msgQueue.length, objs: objectMeshes.size },
+      }) });
+    }
+    // Active-render savings: roots drawn vs managed (% off by cone+range
+    // gate), cumulative enter/quit churn, and texture cache hit rate.
+    const offPct = renderManaged > 0 ? Math.round((1 - renderVisible / renderManaged) * 100) : 0;
+    const texReq = texCacheHits + texIssued;
+    const cachePct = texReq > 0 ? Math.round(texCacheHits / texReq * 100) : 100;
+    const renderInfo = { offPct, cachePct };
+    const gpu = renderer.info.render;
+    const cpu = `msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / ` +
+      `pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms`;
+    const ri = document.getElementById('hud-render');
+    if (ri) {
+      ri.innerHTML = `<b>RENDER</b> ${renderVisible}/${renderManaged}` +
+        ` <span style="color:#7fe0a8;">(${offPct}% off${tinyCulledLastTick ? `, tiny:${tinyCulledLastTick}` : ''})</span>` +
+        ` &nbsp; <span style="color:#3ddc84;">+${lastTickIn} in</span>` +
+        ` <span style="color:#ffb020;">−${lastTickOut} out</span>` +
+        ` <span style="color:#8fb;" title="cumulative since login">tot +${renderEntered}/-${renderExited}</span>` +
+        ` <span title="${cpu}"> · ${gpu.calls} draws / ${(gpu.triangles / 1000).toFixed(0)}k tris / ${renderPixelRatio.toFixed(2)}×</span>`;
+    }
+    el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span> &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount}${fetching} &nbsp;|&nbsp; <b>Cache:</b> ${renderInfo.cachePct}% &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
+    const compass = document.getElementById('hud-hdg');
+    if (compass) compass.textContent = compassHeading();
+    drawCompassTape();
+    refreshImPanel();
   });
+}
+
+// Visual heading tape: scrolling 110° strip, cardinal ticks around the
+// current bearing, centre caret. Drawn in the throttled HUD batch (10Hz),
+// not per frame.
+const TAPE_POINTS = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' };
+function drawCompassTape() {
+  const cv = document.getElementById('compass-tape');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  const deg = ((yawEuler * 180 / Math.PI) % 360 + 360) % 360;
+  const pxPerDeg = 1.5, midX = W / 2;
+  ctx.clearRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.font = '8px monospace';
+  const start = Math.floor((deg - 36) / 5) * 5;
+  for (let t = start; t <= deg + 36; t += 5) {
+    const norm = ((t % 360) + 360) % 360;
+    const x = midX + (t - deg) * pxPerDeg;
+    const label = TAPE_POINTS[norm];
+    if (label !== undefined) {
+      ctx.fillStyle = (norm === 0) ? '#ff8080' : '#ffd166';
+      ctx.fillText(label, x, 8);
+      ctx.fillStyle = '#cde';
+      ctx.fillRect(x - 0.5, 10, 1, 6);
+    } else if (norm % 15 === 0) {
+      ctx.fillStyle = '#8fb';
+      ctx.fillRect(x - 0.5, 12, 1, 4);
+    } else {
+      ctx.fillStyle = 'rgba(160,190,205,0.5)';
+      ctx.fillRect(x - 0.5, 13, 1, 3);
+    }
+  }
+  // Centre caret + digital readout of what's under it.
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(midX - 0.5, 1, 1, 3);
+  ctx.beginPath();
+  ctx.moveTo(midX - 3, 1); ctx.lineTo(midX + 3, 1); ctx.lineTo(midX, 5); ctx.fill();
+}
+
+// Bearing clockwise from north, matching the sim frame the bridge derives
+// from this same yaw (cam_at = [sin yaw, cos yaw], +Y = north, +X = east).
+const COMPASS_POINTS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+                        'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+function compassHeading() {
+  const deg = ((yawEuler * 180 / Math.PI) % 360 + 360) % 360;
+  const point = COMPASS_POINTS[Math.round(deg / 22.5) % 16];
+  return `${String(Math.round(deg)).padStart(3, '0')}°${point}`;
 }
 
 function mergeBufferGeometries(geometries) {
@@ -1944,6 +2247,7 @@ function applySculptToMesh(mesh, sculptId, sculptType, sculptFlags, scale, lod =
 function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
   if (!pendingSculptFetches.has(sculptId)) {
     pendingSculptFetches.set(sculptId, new Set());
+    meshIssued++;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
@@ -1954,7 +2258,7 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
       ctx.drawImage(img, 0, 0);
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
       const waiting = pendingSculptFetches.get(sculptId) || [];
-      pendingSculptFetches.delete(sculptId); updateHudStats();
+      pendingSculptFetches.delete(sculptId); meshSettled++; updateHudStats();
 
       for (const targetMesh of waiting) {
         if (!targetMesh || !targetMesh.parent) continue;
@@ -1969,6 +2273,9 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
       }
     };
     img.src = `/texture/${sculptId}`;
+    img.onerror = () => {
+      if (pendingSculptFetches.delete(sculptId)) { meshSettled++; updateHudStats(); }
+    };
   }
   pendingSculptFetches.get(sculptId).add(mesh); updateHudStats();
 }
@@ -1978,6 +2285,51 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
 // --------------------------------------------------------------------
 const meshAssetCache = new Map();
 const pendingMeshFetches = new Map();
+// Session-cumulative asset download accounting (mesh + sculpt share a counter).
+let meshIssued = 0, meshSettled = 0;
+const MESH_ASSET_LOAD_DISTANCE = 96;
+const MESH_WORKER_MIN_VERTICES = 2048;
+let meshWorkerRequestId = 0;
+const meshWorkerPending = new Map();
+let meshBuildWorker = null;
+if (typeof Worker !== 'undefined') {
+  try {
+    meshBuildWorker = new Worker('./assets/mesh_worker.js', { type: 'module' });
+    meshBuildWorker.onmessage = ({ data }) => {
+      const resolve = meshWorkerPending.get(data.id);
+      if (!resolve) return;
+      meshWorkerPending.delete(data.id);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(data.pos), 3));
+      if (data.hasNormals) geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(data.norm), 3));
+      else geo.computeVertexNormals();
+      geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(data.uv), 2));
+      const IndexType = data.index32 ? Uint32Array : Uint16Array;
+      geo.setIndex(new THREE.BufferAttribute(new IndexType(data.idx), 1));
+      for (const [start, count, materialIndex] of data.groups) geo.addGroup(start, count, materialIndex);
+      geo.computeBoundingSphere();
+      resolve(geo);
+    };
+    meshBuildWorker.onerror = () => {
+      // Pending callers retain their current placeholder; future requests use
+      // the synchronous fallback rather than letting a worker crash break the scene.
+      meshBuildWorker?.terminate();
+      meshBuildWorker = null;
+    };
+  } catch { meshBuildWorker = null; }
+}
+
+function requestStaticMeshGeometry(meshData, scale) {
+  const vertices = meshData.faces.reduce((sum, face) => sum + Math.floor((face.positions?.length || 0) / 3), 0);
+  if (!meshBuildWorker || vertices < MESH_WORKER_MIN_VERTICES) {
+    return Promise.resolve(buildMeshAssetGeometry(meshData, scale, false));
+  }
+  return new Promise((resolve) => {
+    const id = ++meshWorkerRequestId;
+    meshWorkerPending.set(id, resolve);
+    meshBuildWorker.postMessage({ id, faces: meshData.faces, scale });
+  });
+}
 
 // SL is Z-up, three.js Y-up: simToThree's (x, y, z) -> (x, z, -y) as a
 // matrix, so an affine transform expressed in SL's frame can be carried over
@@ -2172,9 +2524,15 @@ function emptyGeometry() {
 
 function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) {
   const host = meshData.skin ? riggedHostFor(targetMesh.userData._localId) : null;
+  // Mesh faces honour the TextureEntry tint/transform like prim faces do --
+  // without this every worn mesh attachment rendered untinted (wrong colours).
+  const faceColors = targetMesh.userData._faceColors || [];
+  const faceXf = targetMesh.userData._faceTexTransforms || [];
   const mats = meshData.faces.map((f, faceIdx) => {
     const tid = textureIds[faceIdx] || textureIds[0];
-    return makePrimMaterial(tid, null, priority, 'mesh');
+    return makePrimMaterial(tid, null, priority, 'mesh',
+                            faceColors[faceIdx] || faceColors[0],
+                            faceXf[faceIdx] || faceXf[0]);
   });
   const old = targetMesh.userData._riggedMesh;
   if (old) {
@@ -2194,8 +2552,28 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
     targetMesh.add(sm);
     targetMesh.userData._riggedMesh = sm;
   } else {
-    targetMesh.geometry = buildMeshAssetGeometry(meshData, scale, false);
     targetMesh.material = mats.length === 1 ? mats[0] : mats;
+    const buildToken = Symbol('mesh-build');
+    targetMesh.userData._meshBuildToken = buildToken;
+    targetMesh.geometry = emptyGeometry();
+    // Large static mesh buffer assembly runs in a worker; small meshes take
+    // the synchronous path through the same promise and land next microtask.
+    requestStaticMeshGeometry(meshData, scale).then((geometry) => {
+      if (targetMesh.userData._meshBuildToken !== buildToken || !targetMesh.parent) {
+        disposeGeometry(geometry);
+        return;
+      }
+      // An animesh rig mounted here owns the rendering (skinned child); a
+      // plain static rebuild would double-draw underneath it, so re-mount on
+      // the fresh bake instead. No rig, no behaviour change.
+      if (targetMesh.userData._animRig) {
+        disposeGeometry(geometry);
+        remountAnimRig(targetMesh, meshData);
+        return;
+      }
+      disposeGeometry(targetMesh.geometry);
+      targetMesh.geometry = geometry;
+    });
   }
   targetMesh.userData._riggedHost = host;
   targetMesh.userData._isMeshAsset = true;
@@ -2216,8 +2594,15 @@ function refreshRiggedMesh(mesh) {
                       mesh.userData._textureIds || [], textureDistancePriority(mesh.position));
 }
 
-function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
+function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = [], sourcePos = mesh.position, allowDefer = true) {
   if (!meshId || meshId === '00000000-0000-0000-0000-000000000000') return;
+  if (allowDefer && sourcePos.distanceTo(playerPos) > MESH_ASSET_LOAD_DISTANCE) {
+    // Keep the inexpensive prim placeholder until the mesh has enough screen
+    // presence to justify downloading and constructing its full buffers.
+    mesh.userData._deferredMeshAsset = { meshId, scale, textureIds };
+    return;
+  }
+  delete mesh.userData._deferredMeshAsset;
   const priority = textureDistancePriority(mesh.position);
 
   if (meshAssetCache.has(meshId)) {
@@ -2227,6 +2612,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
 
   if (!pendingMeshFetches.has(meshId)) {
     pendingMeshFetches.set(meshId, new Set());
+    meshIssued++;
     fetch(`/mesh/${meshId}?fmt=${MESH_FORMAT}`)
       .then(res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2235,7 +2621,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
       .then(meshData => {
         meshAssetCache.set(meshId, meshData);
         const waiting = pendingMeshFetches.get(meshId) || [];
-        pendingMeshFetches.delete(meshId); updateHudStats();
+        pendingMeshFetches.delete(meshId); meshSettled++; updateHudStats();
         for (const targetMesh of waiting) {
           if (!targetMesh) continue;
           // Killed while the fetch was in flight: nothing to dress any more.
@@ -2246,7 +2632,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = []) {
         }
       })
       .catch(err => {
-        pendingMeshFetches.delete(meshId); updateHudStats();
+        pendingMeshFetches.delete(meshId); meshSettled++; updateHudStats();
       });
   }
   pendingMeshFetches.get(meshId).add(mesh); updateHudStats();
@@ -2450,6 +2836,45 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
   return mat;
 }
 
+// Signature of a TextureEntry colour block, so colour-only updates (llSetColor)
+// are recognised without touching shared materials when nothing changed.
+function faceColorKey(faceColors) {
+  if (!faceColors || !faceColors.length) return '';
+  return faceColors.map(c => c ? c.join(',') : '').join(';');
+}
+
+// Applies arrived face colours to an already-built prim by swapping in the
+// (shared, cached) material for the new colour -- never by mutating: creation
+// hands out shared makePrimMaterial instances, so a direct .color.set would
+// retint every unrelated prim with the same texture. Mesh/sculpt assets keep
+// their own materials (skinned children share the objects), so they are out
+// of scope here.
+function refreshFaceColors(mesh, msg, shape, priority) {
+  const faceColors = msg.faceColors;
+  if (!faceColors || !faceColors.length) return false;
+  // Instanced proxies keep the shared proxy material; their colour moves via
+  // assignInstance in the caller (instance key includes the colour).
+  if (mesh.userData._instanceKey) return false;
+  const sig = faceColorKey(faceColors);
+  if (mesh.userData._colorKey === sig) return false;
+  if (mesh.userData._meshId || mesh.userData._sculptId) return false;
+  mesh.userData._colorKey = sig;
+  const ids = msg.textureIds && msg.textureIds.length ? msg.textureIds
+            : (msg.textureId ? [msg.textureId] : []);
+  const faceXf = msg.faceTexTransforms || [];
+  if (!Array.isArray(mesh.material)) {
+    mesh.material = makePrimMaterial(ids[0] || msg.textureId, null, priority, shape,
+                                     faceColors[0], faceXf[0]);
+  } else {
+    mesh.material.forEach((m, i) => {
+      mesh.material[i] = makePrimMaterial(ids[i] || ids[0], null, priority, shape,
+                                          faceColors[i] || faceColors[0],
+                                          faceXf[i] || faceXf[0]);
+    });
+  }
+  return true;
+}
+
 // --------------------------------------------------------------------
 // Instanced prims
 //
@@ -2479,6 +2904,12 @@ const INSTANCEABLE_SHAPES = new Set([
 const unitGeometryCache = new Map();
 const instanceGroups = new Map();   // key -> group
 const instanceOf = new Map();       // localId -> { group, index }
+const dirtyInstanceIds = new Set();
+const dirtyInstanceGroups = new Set();
+// A material/shape group spanning a whole region defeats frustum and shadow
+// culling: one visible lamp keeps hundreds of distant lamps in the draw. Cell
+// ownership gives each InstancedMesh a tight bound, like a viewer octree leaf.
+const INSTANCE_CELL_SIZE = 64;
 const _proxyMaterial = new THREE.MeshBasicMaterial({ visible: false });
 
 function unitPrimGeometry(shape) {
@@ -2512,8 +2943,12 @@ function instanceKeyFor(msg, shape, material) {
   if (!INSTANCEABLE_SHAPES.has(shape)) return null;
   if (msg.sculptId || msg.isMesh) return null;            // own geometry, loaded async
   if (msg.light || msg.text || msg.flexible || msg.particle) return null;
+  if (msg.textureAnim && isTexAnimActive(msg.textureAnim)) return null; // own UV scroll
   if (Array.isArray(material)) return null;               // per-face textures
-  return `${shape}|${material.uuid}`;
+  const pos = msg.pos || [0, 0, 0];
+  const cx = Math.floor(pos[0] / INSTANCE_CELL_SIZE);
+  const cy = Math.floor(pos[1] / INSTANCE_CELL_SIZE);
+  return `${shape}|${material.uuid}|${cx},${cy}`;
 }
 
 function growInstanceGroup(group, needed) {
@@ -2542,7 +2977,10 @@ const _zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
 
 function assignInstance(localId, key, shape, material) {
   const existing = instanceOf.get(localId);
-  if (existing && existing.group.key === key) return existing;
+  if (existing && existing.group.key === key) {
+    dirtyInstanceIds.add(localId);
+    return existing;
+  }
   if (existing) releaseInstance(localId);
   let group = instanceGroups.get(key);
   if (!group) {
@@ -2555,7 +2993,20 @@ function assignInstance(localId, key, shape, material) {
   group.idByIndex[index] = localId;
   const rec = { group, index };
   instanceOf.set(localId, rec);
+  dirtyInstanceIds.add(localId);
   return rec;
+}
+
+function updateInstancedPlacement(localId, mesh, simPos) {
+  if (!mesh.userData._instanceKey) return;
+  const material = mesh.userData._realMaterial || mesh.material;
+  const nextKey = instanceKeyFor({ pos: simPos }, mesh.userData._shape, material);
+  if (nextKey && nextKey !== mesh.userData._instanceKey) {
+    assignInstance(localId, nextKey, mesh.userData._shape, material);
+    mesh.userData._instanceKey = nextKey;
+  } else {
+    dirtyInstanceIds.add(localId);
+  }
 }
 
 // Shared unit geometry is handed to every proxy in a group, so the asset paths
@@ -2601,24 +3052,28 @@ function releaseInstance(localId) {
   if (rec.group.mesh) rec.group.mesh.instanceMatrix.needsUpdate = true;
   rec.group.idByIndex[rec.index] = undefined;
   rec.group.free.push(rec.index);
+  dirtyInstanceGroups.add(rec.group);
   instanceOf.delete(localId);
 }
 
 // The proxy's world matrix is the single source of truth, so linkset parenting
 // and terse-update movement need no special handling here.
 function syncInstanceMatrices() {
-  const touched = new Set();
-  for (const [localId, rec] of instanceOf) {
+  for (const localId of dirtyInstanceIds) {
+    const rec = instanceOf.get(localId);
+    if (!rec) continue;
     const proxy = objectMeshes.get(localId);
     if (!proxy || !rec.group.mesh) continue;
     proxy.updateWorldMatrix(true, false);
     rec.group.mesh.setMatrixAt(rec.index, proxy.matrixWorld);
-    touched.add(rec.group);
+    dirtyInstanceGroups.add(rec.group);
   }
-  for (const g of touched) {
+  dirtyInstanceIds.clear();
+  for (const g of dirtyInstanceGroups) {
     g.mesh.instanceMatrix.needsUpdate = true;
     g.mesh.computeBoundingSphere();
   }
+  dirtyInstanceGroups.clear();
 }
 
 // Profiling hook: lets a headless run report how much of the scene actually
@@ -2995,11 +3450,160 @@ function makePrimGeometry(shape, scale, detail = 'high') {
   }
 }
 
+// Effective texture-anim state for an upsert: an explicit block wins (even a
+// mode-0 stop); otherwise a mesh that already owns dedicated anim materials
+// keeps animating (compressed updates carry no TA block).
+function texAnimActiveFor(msg, mesh) {
+  if (msg.textureAnim !== undefined) return isTexAnimActive(msg.textureAnim);
+  return !!(mesh && mesh.userData._animFaces);
+}
+
+// Animated faces need dedicated material+texture clones: shared prim
+// materials (and their shared textures) are used by every prim with the same
+// texture, so scrolling one's UVs would scroll them all. The clone adopts the
+// shared map's image and static transform on arrival, then scrolls on top.
+function ensureTexAnimMaterials(mesh, msg, anim) {
+  if (!isTexAnimActive(anim)) {
+    const recs = mesh.userData._animFaces;
+    if (recs) {
+      // Authoritative stop: park every face back on its static transform.
+      // Dedicated materials stay (harmless); the next rebuild replaces them.
+      for (const k of Object.keys(recs)) {
+        const rec = recs[k];
+        rec.tex.repeat.fromArray(rec.base.repeat);
+        rec.tex.offset.fromArray(rec.base.offset);
+        rec.tex.rotation = rec.base.rotation;
+      }
+      delete mesh.userData._animFaces;
+    }
+    return;
+  }
+  if (mesh.userData._instanceKey) return; // caller un-instances first
+  if (!mesh.material) return; // avatar roots and the like have no faces
+  const faceCount = Array.isArray(mesh.material) ? mesh.material.length : 1;
+  if (faceCount <= 0) return;
+  const faces = texAnimFaceIndices(anim.face, faceCount);
+  const recs = mesh.userData._animFaces || {};
+  const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds
+    : (msg.textureId ? [msg.textureId] : []);
+  const priority = textureDistancePriority(mesh.position);
+  const fresh = {};
+  for (const f of faces) {
+    const cur = Array.isArray(mesh.material) ? mesh.material[f] : mesh.material;
+    const rec = recs[f];
+    if (rec && rec.mat === cur) { fresh[f] = rec; continue; }
+    const tid = texIds[f] || texIds[0];
+    const sharedMap = cur ? cur.map : null;
+    if (!cur || !sharedMap) {
+      // Texture not in hand yet (or face genuinely untextured): stay on the
+      // shared material this frame; the next ensure retries once it loads.
+      if (tid) loadTexture(tid, null, priority);
+      continue;
+    }
+    const mat = cur.clone();
+    mat.userData._texAnimOwn = true;
+    const tex = sharedMap.clone();
+    tex.center.set(0.5, 0.5);
+    tex.needsUpdate = true;
+    mat.map = tex;
+    if (Array.isArray(mesh.material)) mesh.material[f] = mat;
+    else mesh.material = mat;
+    if (isWireframe()) setWireframe(mat, true);
+    fresh[f] = {
+      mat, tex, sharedMat: cur,
+      base: { repeat: [tex.repeat.x, tex.repeat.y],
+              offset: [tex.offset.x, tex.offset.y], rotation: tex.rotation },
+    };
+  }
+  // Absent entry (not empty object) means "retry next ensure": covers textures
+  // still downloading and mesh assets whose faces don't exist yet.
+  if (Object.keys(fresh).length) mesh.userData._animFaces = fresh;
+  else delete mesh.userData._animFaces;
+}
+
+// Per-frame UV step for all texture-animated objects. Membership-tracked, so
+// the idle cost is one Set-size check; each entry is a handful of uniform
+// writes plus an image-pointer comparison for late texture arrivals.
+function stepTextureAnims(t) {
+  for (const lid of texAnimSet) {
+    const mesh = objectMeshes.get(lid);
+    const st = objectState.get(lid);
+    const anim = st && st.textureAnim;
+    if (!mesh || !st || st.isAvatar || !isTexAnimActive(anim)) {
+      if (mesh) ensureTexAnimMaterials(mesh, st || {}, null);
+      texAnimSet.delete(lid);
+      continue;
+    }
+    let recs = mesh.userData._animFaces;
+    if (!recs) {
+      ensureTexAnimMaterials(mesh, st, anim);
+      recs = mesh.userData._animFaces;
+      if (!recs) continue;
+    }
+    const frame = texAnimFrame(anim, t);
+    for (const k of Object.keys(recs)) {
+      const f = +k;
+      const cur = Array.isArray(mesh.material) ? mesh.material[f] : (f === 0 ? mesh.material : null);
+      const rec = recs[f];
+      if (!rec || !cur || cur !== rec.mat) {
+        // Materials were rebuilt underneath (colour/texture refresh, mesh
+        // asset arrival): re-clone from whatever is current now.
+        ensureTexAnimMaterials(mesh, st, anim);
+        break;
+      }
+      // Late static transform / image arrival on the shared material.
+      const sharedMap = rec.sharedMat.map;
+      if (sharedMap && sharedMap !== rec.lastSharedMap) {
+        rec.lastSharedMap = sharedMap;
+        rec.base = { repeat: [sharedMap.repeat.x, sharedMap.repeat.y],
+                     offset: [sharedMap.offset.x, sharedMap.offset.y],
+                     rotation: sharedMap.rotation };
+        if (sharedMap.image && rec.tex.image !== sharedMap.image) {
+          rec.tex.image = sharedMap.image;
+          rec.tex.needsUpdate = true;
+        }
+      }
+      if (rec.mat.transparent !== rec.sharedMat.transparent) {
+        rec.mat.transparent = rec.sharedMat.transparent;
+      }
+      if (rec.mat.alphaTest !== rec.sharedMat.alphaTest) {
+        rec.mat.alphaTest = rec.sharedMat.alphaTest;
+        rec.mat.needsUpdate = true;
+      }
+      const b = rec.base, tex = rec.tex;
+      if (frame.kind === 'rotate') {
+        tex.repeat.fromArray(b.repeat);
+        tex.offset.fromArray(b.offset);
+        tex.rotation = b.rotation - frame.rot;
+      } else if (frame.kind === 'scale') {
+        tex.repeat.set(b.repeat[0] * frame.scale, b.repeat[1] * frame.scale);
+        tex.offset.fromArray(b.offset);
+        tex.rotation = b.rotation;
+      } else {
+        tex.repeat.set(b.repeat[0] * frame.scaleS, b.repeat[1] * frame.scaleT);
+        tex.offset.set(b.offset[0] + frame.offS, b.offset[1] + frame.offT);
+        tex.rotation = b.rotation;
+      }
+    }
+  }
+}
+
 function upsertObject(msg) {
   if (msg.isSelf) {
+    const serverPos = simToThree(msg.pos);
     if (!flying) {
-      worldFloorY = simToThree(msg.pos).y - 0.8;
+      worldFloorY = serverPos.y - 0.8;
       repositionGroundWater();
+    }
+    serverPlayerPos.copy(serverPos);
+    haveServerPos = true;
+    if (playerPos.distanceTo(serverPos) > SERVER_SNAP_DISTANCE) {
+      send({ type: 'diag', text: JSON.stringify({
+        serverSnap: { from: round1(playerPos), to: round1(serverPos),
+                      dist: +playerPos.distanceTo(serverPos).toFixed(1) },
+      }) });
+      playerPos.copy(serverPos);
+      verticalVel = 0;
     }
     if (selfLocalId !== msg.localId) {
       selfLocalId = msg.localId;
@@ -3064,6 +3668,7 @@ function upsertObject(msg) {
       mesh.userData._shape = shape;
       mesh.userData._scale = scale;
       mesh.userData._localId = msg.localId;
+      mesh.userData._colorKey = faceColorKey(msg.faceColors);
       mesh.userData._detail = 'high';
       mesh.userData._scaleKey = `${shape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:high`;
     }
@@ -3086,6 +3691,11 @@ function upsertObject(msg) {
       unInstance(msg.localId, mesh);
       const g = buildVolumeGeometry(msg.volumeParams, msg.scale, detail);
       if (g) { disposeGeometry(mesh.geometry); mesh.geometry = g; mesh.userData._volume = true; }
+      mesh.userData._scaleKey = newKey;
+    } else if (mesh.userData._instanceKey && texAnimActiveFor(msg, mesh)) {
+      // A texture-animated prim needs its own UV scroll: the shared
+      // InstancedMesh material cannot scroll per instance.
+      unInstance(msg.localId, mesh);
       mesh.userData._scaleKey = newKey;
     } else if (mesh.userData._instanceKey) {
       // Instanced: geometry is the shared unit mesh, so resizing is just the
@@ -3110,9 +3720,13 @@ function upsertObject(msg) {
       }
       mesh.userData._scaleKey = newKey;
     }
-    if (msg.textureIds || msg.textureId) {
+    if (msg.textureIds || msg.textureId || msg.faceColors) {
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
       const priority = textureDistancePriority(mesh.position);
+      // Colour-only updates (llSetColor) rebuild via the shared cache; the
+      // legacy map refresh below is skipped then so it can't clobber the
+      // coherent material (colour + transform) just installed.
+      const colorChanged = refreshFaceColors(mesh, msg, shape, priority);
       if (mesh.userData._instanceKey) {
         // Materials are shared and immutable now, so a texture change means
         // moving to the group that already owns that material.
@@ -3123,8 +3737,13 @@ function upsertObject(msg) {
           assignInstance(msg.localId, nextKey, shape, mat);
           mesh.userData._instanceKey = nextKey;
         }
+      } else if (colorChanged) {
+        // Material (map + colour + transform) already rebuilt coherently above.
       } else if (Array.isArray(mesh.material)) {
         mesh.material.forEach((m, i) => {
+          // Animated faces own a dedicated texture clone: pointing them at
+          // the shared texture would animate every user of that texture.
+          if (mesh.userData._animFaces && mesh.userData._animFaces[i]) return;
           const tid = texIds[i] || texIds[0];
           if (tid) {
             const t = loadTexture(tid, null, priority);
@@ -3132,8 +3751,10 @@ function upsertObject(msg) {
           }
         });
       } else if (texIds[0]) {
-        const t = loadTexture(texIds[0], null, priority);
-        if (t) { mesh.material.map = t; mesh.material.transparent = !t.userData.opaque; mesh.material.needsUpdate = true; }
+        if (!(mesh.userData._animFaces && mesh.userData._animFaces[0])) {
+          const t = loadTexture(texIds[0], null, priority);
+          if (t) { mesh.material.map = t; mesh.material.transparent = !t.userData.opaque; mesh.material.needsUpdate = true; }
+        }
       }
     }
   }
@@ -3144,7 +3765,10 @@ function upsertObject(msg) {
     mesh.userData._volume = false;   // the asset owns the geometry from here
     mesh.userData._meshId = msg.sculptId;
     mesh.userData._textureIds = msg.textureIds || (msg.textureId ? [msg.textureId] : []);
-    applyMeshAssetToMesh(mesh, msg.sculptId, msg.scale || [1,1,1], mesh.userData._textureIds);
+    mesh.userData._faceColors = msg.faceColors || [];
+    mesh.userData._faceTexTransforms = msg.faceTexTransforms || [];
+    applyMeshAssetToMesh(mesh, msg.sculptId, msg.scale || [1,1,1], mesh.userData._textureIds,
+                         simToThree(msg.pos), !msg.parentId);
   }
 
   // Sculpted mesh handling (procedural RGB displacement)
@@ -3167,6 +3791,11 @@ function upsertObject(msg) {
   // Parenting for linked sets / seated avatars / attachments
   const parentMeshNow = msg.parentId ? avatarMeshForLocalId(msg.parentId) : null;
   if (parentMeshNow) prepareParentForChildren(msg.parentId, parentMeshNow);
+
+  // A prim built while wireframe is on has to be born wireframed; the
+  // scene-wide traverse in toggleWireframe only ever saw what already existed.
+  if (isWireframe()) setWireframe(mesh.material, true);
+
   // A worn object's parent is technically the avatar, but SL positions it
   // relative to a named attachment point on the skeleton (Chest, Right
   // Hand, ...), not the avatar's root -- see the ATTACHMENT_POINTS table.
@@ -3194,6 +3823,7 @@ function upsertObject(msg) {
   if (msg.rot) {
     mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
   }
+  updateInstancedPlacement(msg.localId, mesh, msg.pos);
 
   // Particles attachment
   if (!isAvatar && msg.particle) {
@@ -3230,6 +3860,7 @@ function upsertObject(msg) {
     pcode: msg.pcode,
     isAvatar,
     isSelf: msg.isSelf,
+    isPhantom: msg.isPhantom !== undefined ? msg.isPhantom : (prev?.isPhantom || false),
     // Both needed by rehomeAttachments to find, after the fact, everything
     // parented to a given avatar that's waiting on its joint pivot.
     parentId: msg.parentId || 0,
@@ -3251,7 +3882,34 @@ function upsertObject(msg) {
     sculptFlags: msg.sculptFlags,
     light: msg.light,
     flexible: msg.flexible
+    ,pos: msg.pos
+    // llTargetOmega angular velocity (rad/s, object-local). Absent key keeps
+    // whatever the object had: terse/partial updates don't carry it.
+    ,omega: msg.omega !== undefined ? msg.omega : prev?.omega
+    // llSetTextureAnim block. Same absent-key-keeps rule: compressed updates
+    // carry no TA block, so only an explicit block (even mode-0 stop) changes
+    // anything. Avatar roots never join (their faces live on attachments).
+    ,textureAnim: msg.textureAnim !== undefined ? msg.textureAnim : prev?.textureAnim
   });
+  // Spin membership follows the key, not truthiness: an explicit zero omega
+  // is the sim's authoritative "stopped" and must leave the set.
+  if (msg.omega !== undefined) {
+    if (isSpinning(msg.omega)) spinSet.add(msg.localId);
+    else spinSet.delete(msg.localId);
+  }
+  if (!isAvatar) {
+    const effAnim = msg.textureAnim !== undefined ? msg.textureAnim : prev?.textureAnim;
+    ensureTexAnimMaterials(mesh, msg, effAnim);
+    if (isTexAnimActive(effAnim)) texAnimSet.add(msg.localId);
+    else texAnimSet.delete(msg.localId);
+  }
+  // Anim lists can arrive before the object does (null lid at the time):
+  // backfill the local id now that the fullId is known.
+  if (animTargets.size && msg.fullId) {
+    for (const t of animTargets.values()) {
+      if (t.lid == null && t.fullId === msg.fullId) t.lid = msg.localId;
+    }
+  }
   // A prim's category never changes across its own updates (pcode is fixed
   // for a given localId), so the running counts only need touching on the
   // very first sighting of an id, not recomputed from the whole map on every
@@ -3264,9 +3922,29 @@ function upsertObject(msg) {
   // Parenting is known only now (objectState just got this update), and the
   // asset may already be cached: decide whether it should be skinned.
   if (!isAvatar && mesh.userData._meshId) refreshRiggedMesh(mesh);
+  registerPickRoot(msg.localId, mesh);
+  pickDirty = true;
   updateHudStats();
+  updateSpatialHash(msg.localId);
   // debug first object
   if (objectState.size <= 3) console.log('[obj] upsert', msg.localId, msg);
+}
+
+// Terse UDP updates arrive as transform-only browser messages. Applying them
+// directly avoids material, geometry, texture, and hierarchy work on every
+// moving avatar/physical-object tick.
+function applyObjectTransform(msg) {
+  const mesh = objectMeshes.get(msg.localId);
+  const st = objectState.get(msg.localId);
+  if (!mesh || !st || !msg.pos) return;
+  const pos = simToThree(msg.pos);
+  if (st.isAvatar) pos.y -= 0.8;
+  mesh.position.copy(pos);
+  if (msg.rot) mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
+  st.pos = msg.pos;
+  updateInstancedPlacement(msg.localId, mesh, msg.pos);
+  updateSpatialHash(msg.localId);
+  pickDirty = true;
 }
 
 function applyAvatarTextures(msg) {
@@ -3303,6 +3981,11 @@ function isDefaultGuestAvatar(msg) {
 
 function killObject(localId) {
   releaseInstance(localId);
+  spinSet.delete(localId);
+  texAnimSet.delete(localId);
+  for (const [key, t] of animTargets) {
+    if (t.lid === localId) animTargets.delete(key);
+  }
   const mesh = objectMeshes.get(localId);
   if (mesh) {
     if (mesh.parent) mesh.parent.remove(mesh);
@@ -3333,6 +4016,9 @@ function killObject(localId) {
   // there. `st` (read above, before the delete two lines up) is this
   // object's own last-known category.
   if (st) { if (st.isAvatar) _avatarCount--; else _objCount--; }
+  unregisterPickRoot(localId);
+  pickDirty = true;
+  removeFromSpatialHash(localId);
   updateHudStats();
 }
 
@@ -3453,37 +4139,366 @@ function ensureGenericParticles(localId, parentMesh) {
 // --------------------------------------------------------------------
 // WebSocket bridge connection
 // --------------------------------------------------------------------
-let ws = null;
 let loggedIn = false;
+const bridge = new BridgeClient({
+  onClose: (ev) => {
+    console.log('[craftstorm] websocket closed', ev.code, ev.reason);
+    loggedIn = false;
+  },
+});
 
 function connectBridge() {
-  return new Promise((resolve, reject) => {
-    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const host = location.host || 'localhost:8088';
-    const url = `${scheme}//${host}/`;
-    console.log('[craftstorm] connecting to bridge at', url);
-    ws = new WebSocket(url);
-    ws.onopen = () => {
-      console.log('[craftstorm] websocket connected');
-      resolve();
-    };
-    ws.onerror = (e) => {
-      console.error('[craftstorm] websocket error', e);
-      reject(e);
-    };
-    ws.onmessage = (ev) => handleBridgeMessage(JSON.parse(ev.data));
-    ws.onclose = (ev) => {
-      console.log('[craftstorm] websocket closed', ev.code, ev.reason);
-      loggedIn = false;
-    };
-  });
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const host = location.host || 'localhost:8088';
+  const url = `${scheme}//${host}/`;
+  console.log('[craftstorm] connecting to bridge at', url);
+  return bridge.connect(url).then(() => console.log('[craftstorm] websocket connected'));
 }
 
 function send(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  bridge.send(obj);
+}
+
+// Incoming bridge traffic is queued and drained with a per-frame time budget:
+// a 60-object release burst used to run 60 full upserts (geometry + materials
+// + spatial hash each) inside one ws event -- a single 100ms+ main-thread
+// block, i.e. a red frame. Bursts now spread over frames; the HUD shows the
+// backlog (Q) instead of the tab freezing.
+const msgQueue = bridge.queue;
+const MSG_BUDGET_MS = 8, MSG_MAX_PER_FRAME = 500;
+function drainMsgQueue() {
+  bridge.drain((msg) => {
+    try {
+      handleBridgeMessage(msg);
+    } catch (err) {
+      console.error('[craftstorm] bridge message failed:', err);
+    }
+  }, { budgetMs: MSG_BUDGET_MS, maxMessages: MSG_MAX_PER_FRAME });
 }
 
 let customStartPos = null;
+
+// --------------------------------------------------------------------
+// Skeletal animation playback (avatars + animesh).
+//
+// The sim streams the FULL playing set per target (AvatarAnimation /
+// ObjectAnimation, anim UUID + sequence id); .anim clips arrive separately
+// over /anim/ and are decoded bridge-side. Per joint, contributors blend with
+// the viewer's takeover chain (highest priority first; at full weights the
+// strongest wins, weaker ones showing across ease transitions), seeded from
+// the live pose so starts never snap. When no clip data is playable the
+// existing procedural posing below runs unchanged, so this is strictly
+// additive.
+// --------------------------------------------------------------------
+const animTargets = new Map(); // fullId -> {kind, fullId, lid, tracks, union}
+const animClipCache = new Map();
+const pendingAnimClips = new Map();
+const failedAnimClips = new Map(); // animId -> last failure timestamp
+
+function loadAnimClip(id) {
+  const hit = animClipCache.get(id);
+  if (hit) return Promise.resolve(hit);
+  const pending = pendingAnimClips.get(id);
+  if (pending) return pending;
+  const p = fetch(`/anim/${id}`).then((resp) => {
+    if (!resp.ok) throw new Error(String(resp.status));
+    return resp.json();
+  }).then((clip) => {
+    if (!clip || !clip.joints || !Object.keys(clip.joints).length) throw new Error('empty clip');
+    animClipCache.set(id, clip);
+    pendingAnimClips.delete(id);
+    failedAnimClips.delete(id);
+    return clip;
+  }).catch((err) => {
+    pendingAnimClips.delete(id);
+    failedAnimClips.set(id, Date.now());
+    throw err;
+  });
+  pendingAnimClips.set(id, p);
+  return p;
+}
+
+function refreshTargetUnion(target) {
+  target.union = targetJoints(target);
+}
+
+function updateAnimTarget(fullId, lid, kind, anims) {
+  if (!fullId) return;
+  let target = animTargets.get(fullId);
+  if (!target) {
+    target = { kind, fullId, lid: null, tracks: new Map(), union: new Set() };
+    animTargets.set(fullId, target);
+  }
+  target.kind = kind;
+  if (lid !== undefined && lid !== null) target.lid = lid;
+  const nowMs = performance.now();
+  const need = reconcileTracks(target, anims, nowMs, failedAnimClips);
+  for (const id of need) {
+    loadAnimClip(id).then((clip) => {
+      const tr = target.tracks.get(id);
+      if (!tr) return;
+      tr.clip = clip;
+      tr.t0 = performance.now();
+      refreshTargetUnion(target);
+    }).catch(() => {});
+  }
+  refreshTargetUnion(target);
+  if (!target.tracks.size) {
+    // Nobody playing: settle a mounted rig back to bind pose instead of
+    // freezing it wherever the last clip left off.
+    if (target.lid != null) {
+      const mesh = objectMeshes.get(target.lid);
+      if (mesh && mesh.userData._animRig) resetAnimRig(mesh.userData._animRig);
+    }
+    animTargets.delete(fullId);
+  }
+}
+
+function findAnimTargetForLid(lid, fullId) {
+  for (const t of animTargets.values()) {
+    if (t.lid === lid && (!fullId || t.fullId === fullId)) return t;
+  }
+  return null;
+}
+
+// Blend one target's contributors onto a bone map. Returns true when any
+// joint moved. `positions` gates which joints may drive translation:
+// 'pelvis' (avatars: limb rests here come from skeleton.json, not the
+// asset's bind pose, so absolute limb positions would snap) or 'all'
+// (animesh: rest is bind-derived, so absolute keys land exactly).
+// Per-contributor lastW is written back for ease-out residuals.
+const _blendQ = new THREE.Quaternion();
+const _blendP = new THREE.Vector3();
+
+function applyTargetToBones(target, bones, nowMs, positions) {
+  let played = false;
+  for (const joint of target.union || []) {
+    const contributors = jointContributors(target, joint, nowMs);
+    if (!contributors.length) continue;
+    const bone = bones.get(joint);
+    if (!bone) continue; // face/tail/wing joints this body lacks
+    const rotS = [], posS = [];
+    for (const c of contributors) {
+      c.track.samples = c.track.samples || {};
+      const s = sampleJoint(c.track.clip, joint, c.t, c.track.samples[joint]);
+      if (s.q) rotS.push({ q: s.q, w: c.weight });
+      if (s.p && (positions === 'all' || joint === 'mPelvis')) posS.push({ p: s.p, w: c.weight });
+      c.track.lastW = c.weight;
+    }
+    if (rotS.length && blendRotations(rotS, bone.quaternion, _blendQ)) {
+      bone.quaternion.copy(_blendQ);
+      played = true;
+    }
+    if (posS.length && blendPositions(posS, bone.position, _blendP)) {
+      bone.position.copy(_blendP);
+      played = true;
+    }
+  }
+  return played;
+}
+
+// Overlay blended joint motion onto procedurally posed avatar bones. Bones
+// without contributors keep whatever poseAvatar wrote this frame.
+function applyAvatarAnims(mesh, lid, nowMs) {
+  const bones = mesh.userData.bones;
+  if (!bones) return;
+  const st = objectState.get(lid);
+  const target = findAnimTargetForLid(lid, st && st.fullId);
+  if (!target || !target.tracks.size) return;
+  applyTargetToBones(target, bones, nowMs, 'pelvis');
+}
+
+// Build an object-local skeleton for an animesh mesh. Rest pose is derived
+// from the asset's own inverse bind matrices (exact by construction:
+// boneWorld * inverse == identity at rest, the same identity the worn-mesh
+// path verifies), with the avatar-skeleton hierarchy supplying parents.
+// Joints the avatar skeleton never heard of hang off the rig root.
+function buildAnimRig(meshData, skelData) {
+  const names = meshData.skin.jointNames;
+  const invs = meshData.skin.inverseBindMatrix;
+  const idx = new Map(names.map((n, i) => [n, i]));
+  const joints = (skelData && skelData.joints) || {};
+  const threeBind = names.map((_, i) => {
+    const a = invs && invs[i];
+    if (!a || a.length !== 16 || !a.every(Number.isFinite)) return null;
+    try {
+      return new THREE.Matrix4().copy(slInverseBindToThree(a)).invert();
+    } catch {
+      return null;
+    }
+  });
+  const byName = new Map();
+  const root = new THREE.Bone();
+  root.name = '_animRoot';
+  const _pm = new THREE.Matrix4(), _lm = new THREE.Matrix4();
+  const _p = new THREE.Vector3(), _q = new THREE.Quaternion(), _s = new THREE.Vector3();
+  names.forEach((name, i) => {
+    let p = joints[name] ? (joints[name].parent || null) : null, pIdx = -1;
+    while (p) {
+      if (idx.has(p)) { pIdx = idx.get(p); break; }
+      const pj = joints[p];
+      p = pj ? (pj.parent || null) : null;
+    }
+    const parentBone = pIdx >= 0 ? byName.get(names[pIdx]) : root;
+    const bone = new THREE.Bone();
+    bone.name = name;
+    if (threeBind[i]) bone.userData.bindWorld = threeBind[i].clone();
+    if (threeBind[i]) {
+      if (pIdx >= 0 && threeBind[pIdx]) _pm.copy(threeBind[pIdx]).invert();
+      else _pm.identity();
+      _lm.multiplyMatrices(_pm, threeBind[i]);
+      _lm.decompose(_p, _q, _s);
+      bone.position.copy(_p);
+      bone.quaternion.copy(_q);
+    } else {
+      const sj = joints[name];
+      if (sj && sj.pos) bone.position.set(sj.pos[0], sj.pos[1], sj.pos[2]);
+      if (sj && sj.rotDeg) {
+        const q = slEulerToQuat(sj.rotDeg[0], sj.rotDeg[1], sj.rotDeg[2]);
+        bone.quaternion.set(q[0], q[2], -q[1], q[3]);
+      }
+    }
+    parentBone.add(bone);
+    byName.set(name, bone);
+  });
+  // Pass 2: joints the avatar skeleton never heard of (custom animesh rigs)
+  // landed on the rig root in pass 1. Reparent each to its nearest placed
+  // joint by bind-pose distance -- an ear tip near the head follows the head
+  // -- recomputing rest relative to the new parent so the bind pose stays
+  // exact. Customs placed here join the candidates, so clustered custom
+  // joints (ear base -> ear tip) chain naturally.
+  const placed = [];
+  for (const b of byName.values()) {
+    if (b.userData.bindWorld) placed.push(b);
+  }
+  for (const [name, bone] of byName) {
+    if (joints[name] || !bone.userData.bindWorld || !placed.length) continue;
+    if (bone.parent !== root) continue; // already sensibly parented
+    const e = bone.userData.bindWorld.elements;
+    let best = null, bestD = Infinity;
+    for (const candidate of placed) {
+      if (candidate === bone) continue;
+      const pe = candidate.userData.bindWorld.elements;
+      const dx = e[12] - pe[12], dy = e[13] - pe[13], dz = e[14] - pe[14];
+      const d = dx * dx + dy * dy + dz * dz;
+      if (d < bestD) { bestD = d; best = candidate; }
+    }
+    if (best && best !== bone.parent) {
+      _pm.copy(best.userData.bindWorld).invert();
+      _lm.multiplyMatrices(_pm, bone.userData.bindWorld);
+      _lm.decompose(_p, _q, _s);
+      best.add(bone);
+      bone.position.copy(_p);
+      bone.quaternion.copy(_q);
+      placed.push(bone);
+    }
+  }
+  root.updateMatrixWorld(true);
+  const boneList = [], inverses = [];
+  names.forEach((n, i) => {
+    boneList.push(byName.get(n) || root);
+    const a = invs && invs[i];
+    inverses.push(a && a.length === 16 ? slInverseBindToThree(a) : new THREE.Matrix4());
+  });
+  const rig = { root, byName, skeleton: new THREE.Skeleton(boneList, inverses), rest: new Map() };
+  for (const [name, bone] of byName) {
+    rig.rest.set(name, { p: bone.position.clone(), q: bone.quaternion.clone() });
+  }
+  return rig;
+}
+
+// Park every rig bone back on its bind-pose rest (see buildAnimRig): without
+// this an object whose animations all stop keeps its last sampled pose
+// forever instead of settling back to static.
+function resetAnimRig(rig) {
+  if (!rig) return;
+  for (const [name, bone] of rig.byName) {
+    const rest = rig.rest.get(name);
+    if (!rest) continue;
+    bone.position.copy(rest.p);
+    bone.quaternion.copy(rest.q);
+  }
+}
+
+// Mount (or re-mount after an asset rebuild) the rig's skinned body,
+// mirroring the worn-attachment path: static placeholder geometry out,
+// skinned child in, same materials so face/texture updates keep working.
+// Unlike the worn path the rig skeleton is REUSED across re-mounts (bone
+// animation state survives asset rebuilds), so only its geometry is freed.
+function remountAnimRig(mesh, meshData) {
+  const rig = mesh.userData._animRig;
+  if (!rig || !meshData || !meshData.skin) return false;
+  const old = mesh.userData._riggedMesh;
+  if (old) {
+    mesh.remove(old);
+    disposeGeometry(old.geometry);
+    mesh.userData._riggedMesh = null;
+  }
+  const scale = mesh.userData._scale || [1, 1, 1];
+  const geo = buildMeshAssetGeometry(meshData, scale, true);
+  if (!geo.attributes.skinIndex) { disposeGeometry(geo); return false; }
+  if (!geo.boundingBox) geo.computeBoundingBox();
+  // Collision culls on mesh.geometry, which becomes empty below: keep the
+  // rest-pose bounds aside for updateSpatialHash (spin loop refreshes them).
+  mesh.userData._animBounds = geo.boundingBox.clone();
+  const sm = new THREE.SkinnedMesh(geo, mesh.material);
+  sm.bind(rig.skeleton, new THREE.Matrix4());
+  sm.frustumCulled = false; // bounds live wherever the bones are, like worn rigs
+  const bs = geo.boundingBox.getBoundingSphere(new THREE.Sphere());
+  sm.boundingSphere = new THREE.Sphere(bs.center.clone(), bs.radius + 1);
+  sm.boundingBox = null;
+  sm.castShadow = true;
+  sm.receiveShadow = true;
+  disposeGeometry(mesh.geometry);
+  mesh.geometry = emptyGeometry();
+  mesh.add(sm);
+  mesh.userData._riggedMesh = sm;
+  return true;
+}
+
+async function ensureAnimRig(mesh) {
+  if (mesh.userData._animRig || mesh.userData._animRigPending) return;
+  const meshId = mesh.userData._meshId;
+  const meshData = meshId ? meshAssetCache.get(meshId) : null;
+  if (!meshData || !meshData.skin || !meshData.skin.jointNames ||
+      !meshData.skin.jointNames.length || mesh.userData._deferredMeshAsset) return;
+  mesh.userData._animRigPending = true;
+  try {
+    const skelData = await loadSkeletonData();
+    if (!mesh.parent || mesh.userData._animRig) return;
+    const rig = buildAnimRig(meshData, skelData);
+    mesh.add(rig.root);
+    if (!remountAnimRig(mesh, meshData)) {
+      mesh.remove(rig.root);
+      return;
+    }
+    mesh.userData._animRig = rig;
+  } catch (err) {
+    console.warn('[anim] rig build failed', err);
+  } finally {
+    mesh.userData._animRigPending = false;
+  }
+}
+
+// Per-frame animesh sampling. Positions apply to every joint here (unlike
+// avatars): rest comes from the asset's own bind matrices, so absolute
+// position keys land exactly where the asset was authored.
+function stepAnimeshTargets(nowMs) {
+  for (const target of animTargets.values()) {
+    if (target.kind !== 'animesh' || target.lid == null) continue;
+    const mesh = objectMeshes.get(target.lid);
+    if (!mesh || mesh.visible === false) continue;
+    const st = objectState.get(target.lid);
+    if (!st || st.fullId !== target.fullId || st.isAvatar) continue;
+    if (!mesh.userData._animRig && !mesh.userData._animRigPending) {
+      ensureAnimRig(mesh);
+      continue;
+    }
+    const rig = mesh.userData._animRig;
+    if (!rig || !target.tracks.size) continue;
+    if (applyTargetToBones(target, rig.byName, nowMs, 'all')) updateSpatialHash(target.lid);
+  }
+}
 
 function handleBridgeMessage(msg) {
   switch (msg.type) {
@@ -3499,6 +4514,9 @@ function handleBridgeMessage(msg) {
       break;
     case 'self_pos': {
       const p = simToThree(msg.pos);
+      serverPlayerPos.copy(p);
+      haveServerPos = true;
+      verticalVel = 0;
       if (customStartPos) {
         playerPos.copy(customStartPos);
         customStartPos = null;
@@ -3527,6 +4545,9 @@ function handleBridgeMessage(msg) {
       if (objectState.size < 5 || objectState.size % 20 === 0) console.log('[bridge object]', msg);
       upsertObject(msg);
       break;
+    case 'object_transform':
+      applyObjectTransform(msg);
+      break;
     case 'avatar_tex':
       console.log('[bridge avatar_tex]', msg);
       applyAvatarTextures(msg);
@@ -3553,6 +4574,12 @@ function handleBridgeMessage(msg) {
     case 'kill':
       console.log('[bridge kill]', msg);
       killObject(msg.localId);
+      break;
+    case 'avatar_anim':
+      updateAnimTarget(msg.fullId, msg.localId, 'avatar', msg.anims);
+      break;
+    case 'object_anim':
+      updateAnimTarget(msg.fullId, msg.localId, 'animesh', msg.anims);
       break;
     case 'terrain_patch':
       applyTerrainPatch(msg);
@@ -3598,7 +4625,55 @@ function handleBridgeMessage(msg) {
       if (dName !== selfChatName && msg.from !== selfChatName) speakLine(dName, msg.message);
       break;
     }
+    case 'im': {
+      addImLine(msg.from || 'Someone', msg.message, false, msg.fromId);
+      break;
+    }
   }
+}
+
+// --------------------------------------------------------------------
+// Instant messages: their own panel and colours, apart from public chat.
+// The panel only shows while an avatar is within 50m -- IM is for people
+// around you; the toast still announces arrivals from anywhere.
+// --------------------------------------------------------------------
+function nearestAvDist() {
+  let best = Infinity;
+  for (const [lid, st] of objectState) {
+    if (!st?.isAvatar) continue;
+    const mesh = objectMeshes.get(lid);
+    if (!mesh) continue;
+    const d = mesh.position.distanceTo(playerPos);
+    if (d < best) best = d;
+  }
+  return best;
+}
+const imPanel = createImPanel({ document, nearestAvatarDistance: nearestAvDist });
+function refreshImPanel() { imPanel.refresh(); }
+function addImLine(from, text, outgoing, targetLabel) { imPanel.addLine(from, text, outgoing, targetLabel); }
+
+// Resolve a person (avatar or NPC) to a UUID from streamed state: display
+// names first, then avatar first/last names. Returns {uuid, label, isNPC}.
+function resolveImTarget(q) {
+  const cands = [];
+  const seen = new Set();
+  const consider = (uuid, label, isNPC) => {
+    if (!uuid || seen.has(uuid)) return;
+    seen.add(uuid);
+    const lq = label.toLowerCase();
+    if (lq === q) cands.push({ score: 0, uuid, label, isNPC });
+    else if (lq.includes(q)) cands.push({ score: 1, uuid, label, isNPC });
+  };
+  for (const [uuid, name] of displayNames) {
+    if (name) consider(uuid, name, false);
+  }
+  for (const [, st] of objectState) {
+    if (!st?.isAvatar || !st.fullId) continue;
+    const full = `${st.firstName || ''} ${st.lastName || ''}`.trim();
+    if (full) consider(st.fullId, full, (st.lastName || '').toLowerCase() === 'npc');
+  }
+  cands.sort((a, b) => a.score - b.score);
+  return cands.length ? cands[0] : null;
 }
 
 // --------------------------------------------------------------------
@@ -3621,10 +4696,7 @@ function setLoginStatus(msg) {
 
 loginForm.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (ws) {
-    try { ws.close(); } catch { /* already closed */ }
-    ws = null;
-  }
+  bridge.close();
   setLoginStatus('Connecting to bridge...');
   try {
     await connectBridge();
@@ -3737,6 +4809,9 @@ function onLoggedIn(msg) {
   selectedSex = getSelectedSex();
   rebuildSelfAvatar(selectedSex, false);
   selfChatName = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
+  if (Array.isArray(msg.regionSize) && msg.regionSize.length >= 2) {
+    regionSize = [Number(msg.regionSize[0]) || 256, Number(msg.regionSize[1]) || 256];
+  }
   addChatLine('System', `Logged in as ${msg.firstName} ${msg.lastName}. Click the 3D view to look around. Double-click or T to touch, G to sit.`);
   if (!window._diagTimer) window._diagTimer = setInterval(sendSceneDiag, 3000);
 }
@@ -3860,23 +4935,113 @@ if (dictateBtn) {
   }
 }
 
+// Named places in this world (sim coordinates, spawn-safe heights). Bare /tp
+// lists them. Matching is case-insensitive: exact name/alias first, then
+// substring; live avatars and NPCs in view resolve the same way by any of
+// their known names, nearest match wins.
+const LANDMARKS = [
+  { name: 'lyra', aka: ['lyra.sanctum of whispers', 'sanctum', 'sanctum of whispers'], pos: [409.9, 283.7, 42.0] },
+  { name: 'boros', aka: ['boros.mountain', 'mountain'], pos: [406.8, 282.7, 41.3] },
+];
+
+function resolveTpName(q) {
+  const cands = [];
+  for (const lm of LANDMARKS) {
+    const names = [lm.name, ...lm.aka];
+    const d = Math.hypot(lm.pos[0] - playerPos.x, lm.pos[1] + playerPos.z);
+    if (names.some(n => n === q)) cands.push({ score: 0, dist: d, label: lm.name, pos: lm.pos });
+    else if (names.some(n => n.includes(q) || q.includes(n))) cands.push({ score: 1, dist: d, label: lm.name, pos: lm.pos });
+  }
+  for (const [lid, st] of objectState) {
+    if (!st?.isAvatar) continue;
+    const mesh = objectMeshes.get(lid);
+    if (!mesh) continue;
+    const shown = [displayNames.get(st.fullId), `${st.firstName || ''} ${st.lastName || ''}`.trim()].filter(Boolean);
+    if (!shown.length) continue;
+    const lower = shown.map(n => n.toLowerCase());
+    const p = mesh.position;
+    const entry = { score: 1, dist: p.distanceTo(playerPos), label: shown[0], pos: [p.x, -p.z, p.y + 0.5] };
+    if (lower.some(n => n === q)) { entry.score = 0; cands.push(entry); }
+    else if (lower.some(n => n.includes(q))) cands.push(entry);
+  }
+  cands.sort((a, b) => (a.score - b.score) || (a.dist - b.dist));
+  return cands.length ? cands[0] : null;
+}
+
 chatInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && chatInput.value.trim()) {
     const text = chatInput.value.trim();
-    if (text.startsWith('/tp ') || text.startsWith('/goto ')) {
-      const parts = text.split(/\s+/).slice(1).map(Number);
-      if (parts.length >= 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
-        const targetSimX = parts[0];
-        const targetSimY = parts[1];
-        const targetSimZ = parts.length >= 3 && !isNaN(parts[2]) ? parts[2] : (terrainHeightAt(targetSimX, targetSimY) + 1.5);
-        playerPos.set(targetSimX, targetSimZ, -targetSimY);
-        addChatLine('system', `Teleported to (${targetSimX.toFixed(1)}, ${targetSimY.toFixed(1)}, ${targetSimZ.toFixed(1)})`);
+    const command = parseChatCommand(text);
+    if (command.type === 'teleport-list') {
+      addChatLine('System', `Places: ${LANDMARKS.map(l => l.name).join(', ')} — /tp <name> or /tp X Y [Z]`);
+      chatInput.value = '';
+      chatInput.blur();
+      return;
+    }
+    if (command.type === 'teleport-coordinates') {
+        const targetSimX = Math.min(regionSize[0] - 0.5, Math.max(0.5, command.x));
+        const targetSimY = Math.min(regionSize[1] - 0.5, Math.max(0.5, command.y));
+        const targetSimZ = command.z ?? (terrainHeightAt(targetSimX, targetSimY) + 1.5);
+        // Via the sim (TeleportLocal), never by setting playerPos directly: a
+        // local jump is just snapped back to wherever the sim still has the
+        // agent -- same rule as double-click teleport below.
+        send({ type: 'teleport', x: targetSimX, y: targetSimY, z: targetSimZ });
+        addChatLine('System', `Teleporting to (${targetSimX.toFixed(1)}, ${targetSimY.toFixed(1)}, ${targetSimZ.toFixed(1)})`);
         chatInput.value = '';
         chatInput.blur();
         return;
       }
     }
-    send({ type: 'chat', message: text, channel: 0 });
+    if (command.type === 'teleport-name') {
+      // Not coordinates: a place, NPC or avatar name.
+      const nameQ = command.query;
+      if (nameQ) {
+        const hit = resolveTpName(nameQ);
+        if (hit) {
+          const hx = Math.min(regionSize[0] - 0.5, Math.max(0.5, hit.pos[0]));
+          const hy = Math.min(regionSize[1] - 0.5, Math.max(0.5, hit.pos[1]));
+          send({ type: 'teleport', x: hx, y: hy, z: hit.pos[2] });
+          addChatLine('System', `Teleporting to ${hit.label} (${hx.toFixed(1)}, ${hy.toFixed(1)}, ${hit.pos[2].toFixed(1)})`);
+        } else {
+          addChatLine('System', `Unknown place or person '${nameQ}'. Bare /tp lists places; avatars resolve when in view.`);
+        }
+        chatInput.value = '';
+        chatInput.blur();
+        return;
+    }
+    if (command.type === 'im') {
+      const rest = command.args;
+      if (rest.length < 2) {
+        addChatLine('System', 'Usage: /im <name> <message>');
+      } else {
+        // Two-token names first ("Guest User7"), then single ("Syra").
+        let target = null, message = '';
+        if (rest.length >= 3) {
+          target = resolveImTarget((rest[0] + ' ' + rest[1]).toLowerCase());
+          if (target) message = rest.slice(2).join(' ');
+        }
+        if (!target) {
+          target = resolveImTarget(rest[0].toLowerCase());
+          if (target) message = rest.slice(1).join(' ');
+        }
+        if (!target) {
+          addChatLine('System', `Nobody called '${rest[0]}' in view.`);
+        } else if (target.label === selfChatName) {
+          addChatLine('System', "That's you -- message not sent.");
+        } else if (target.isNPC) {
+          addChatLine('System', `${target.label} is an NPC and can't receive IMs -- walk close and talk instead.`);
+        } else if (!message.trim()) {
+          addChatLine('System', 'Usage: /im <name> <message>');
+        } else {
+          send({ type: 'im', targetId: target.uuid, message });
+          addImLine(null, message, true, target.label);
+        }
+      }
+      chatInput.value = '';
+      chatInput.blur();
+      return;
+    }
+    send({ type: 'chat', message: command.message, channel: 0 });
     chatInput.value = '';
     chatInput.blur();
   }
@@ -3939,9 +5104,39 @@ renderer.domElement.addEventListener('click', () => {
   }
 });
 // double-click to touch pointed object without needing T
+// Its own raycaster rather than the shared `raycaster`: pickObject() runs every
+// frame and depends on that one's `far` and layer mask, and teleporting has to
+// reach past TOUCH_RANGE.
+const tpRaycaster = new THREE.Raycaster();
+
+// Double-click to teleport, as in SL's "Double-Click on land" preference. An
+// object under the cursor keeps the older meaning (double-click = touch), so
+// this only fires on bare ground.
+function teleportToCursor() {
+  tpRaycaster.setFromCamera(mouseUV, camera);
+  // Real terrain patches only -- deliberately *not* the flat placeholder. That
+  // plane is 512 units wide and unbounded by the region, so clicking the
+  // horizon on it produced coordinates well outside the sim and the teleport
+  // was rejected as an invalid destination. A patch mesh, by construction,
+  // only ever covers ground that actually exists.
+  const hit = tpRaycaster.intersectObjects(terrainGroup.children, false);
+  if (!hit.length) return false;
+  const p = hit[0].point;
+  if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return false;
+  // The sim has to be the one to move us -- see send_teleport_local in
+  // bridge.py. Setting playerPos here would just be snapped back to wherever
+  // the sim still thinks the agent is. threeToSim, plus clearance so we land
+  // standing on the surface rather than inside it.
+  send({ type: 'teleport', x: p.x, y: -p.z, z: p.y + 0.5 });
+  addChatLine('System', `Teleporting to (${p.x.toFixed(1)}, ${(-p.z).toFixed(1)})`);
+  return true;
+}
+
 renderer.domElement.addEventListener('dblclick', (e) => {
   if (selectedLocalId != null) {
     touchObject(selectedLocalId);
+    e.preventDefault();
+  } else if (loggedIn && teleportToCursor()) {
     e.preventDefault();
   }
 });
@@ -3974,7 +5169,7 @@ window.addEventListener('mouseup', (e) => {
   if (rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
     raycaster.setFromCamera(mouseUV, camera);
     raycaster.far = TOUCH_RANGE;
-    const hits = raycaster.intersectObjects([...objectMeshes.values()], true);
+    const hits = raycaster.intersectObjects(pickRoots, true);
     if (hits.length && hits[0].distance < TOUCH_RANGE) {
       touchObject(selectedLocalId);
     }
@@ -3991,6 +5186,7 @@ document.addEventListener('mousemove', (e) => {
   yawEuler -= e.movementX * 0.0025;
   pitchEuler -= e.movementY * 0.0025;
   pitchEuler = Math.max(-1.4, Math.min(1.4, pitchEuler));
+  pickDirty = true;
 });
 
 // True whenever focus is on any editable field -- login form inputs, chat,
@@ -4029,6 +5225,7 @@ window.addEventListener('keydown', (e) => {
     case 'ShiftLeft': case 'ShiftRight': keyState.shift = true; e.preventDefault(); break;
     case 'PageDown': case 'Numpad3': keyState.pgdn = true; e.preventDefault(); break;
     case 'KeyF': setFlying(!flying); break;
+    case 'KeyC': toggleWireframe(scene); e.preventDefault(); break;
     case 'KeyN': showNamePrompt(); e.preventDefault(); break;
     case 'KeyT': if (selectedLocalId != null) touchObject(selectedLocalId); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
@@ -4036,6 +5233,7 @@ window.addEventListener('keydown', (e) => {
     case 'Escape': send({ type: 'stand' }); document.exitPointerLock(); break;
     case 'Home': case 'Numpad7': cameraMode = 'front'; break;
     case 'End': case 'Numpad1': cameraMode = 'rear'; break;
+    case 'F9': toggleBenchmark(); e.preventDefault(); break;
   }
 });
 window.addEventListener('keyup', (e) => {
@@ -4133,6 +5331,9 @@ function updateTargetHint(st, dist) {
 const raycaster = new THREE.Raycaster();
 let selectedLocalId = null, selectedFullId = null;
 const TOUCH_RANGE = 40;
+const PICK_INTERVAL_MS = 66; // 15Hz while aiming; immediate on click/action.
+let pickDirty = true;
+let lastPickAt = -Infinity;
 const targetHint = document.getElementById('target-hint');
 // The hint used to stay up for as long as the object stayed under the cursor,
 // which reads as stuck. Show it, then forget it after a couple of seconds --
@@ -4168,25 +5369,63 @@ renderer.domElement.addEventListener('mousemove', (e) => {
     mouseUV.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     mouseUV.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   }
+  pickDirty = true;
 });
 
-function pickObject() {
+function pickObject(force = false) {
+  const now = performance.now();
+  if (!force && (!pickDirty || now - lastPickAt < PICK_INTERVAL_MS)) return;
+  pickDirty = false;
+  lastPickAt = now;
   raycaster.setFromCamera(mouseUV, camera);
   raycaster.layers.enable(PROXY_LAYER);  // instanced prims pick via their proxy
   raycaster.far = TOUCH_RANGE;
-  const entries = [...objectMeshes.entries()];
-  const hit = raycaster.intersectObjects(entries.map(([, m]) => m), true);
-  const topLevel = new Set(entries.map(([, m]) => m));
+  // Reach pre-filter: raycasting thousands of roots when only a handful are
+  // within touch range wastes the whole picking budget in bounding-sphere
+  // tests. Drop roots whose cached sphere is out of reach first (pure
+  // distance check, no allocation when nothing is out of range).
+  let pickSet = pickRoots;
+  if (pickRoots.length > 32) {
+    const entries = [];
+    for (let i = 0; i < pickRoots.length; i++) {
+      const root = pickRoots[i];
+      const lid = pickLocalId.get(root);
+      const st = (lid !== undefined) ? objectState.get(lid) : null;
+      // Sphere center: root position; radius: cached LOD radius or AABB half
+      // diagonal fallback. Missing data keeps the root (safe side).
+      let r = root.userData._lodRadius;
+      if (!(r > 0)) {
+        const s = st;
+        if (s && s.maxX !== undefined) {
+          const dx = s.maxX - s.minX, dy = s.maxY - s.minY, dz = s.maxZ - s.minZ;
+          r = Math.sqrt(dx * dx + dy * dy + dz * dz) / 2;
+        } else r = 1;
+      }
+      const p = root.position;
+      entries.push({ mesh: root, x: p.x, y: p.y, z: p.z, radius: r });
+    }
+    const cp = camera.position;
+    const narrowed = filterPickRoots(entries, cp, TOUCH_RANGE);
+    if (narrowed !== null) pickSet = narrowed;
+  }
+  // Heavy meshes traverse their BVH; result shape matches three.js.
+  const hit = intersectObjectsAccelerated(raycaster, pickSet, true);
   if (hit.length) {
-    let obj = hit[0].object;
-    while (obj && !topLevel.has(obj)) obj = obj.parent;
+    // Culled roots stay raycastable for collision, but picking must not see
+    // through the cone gate: take the nearest hit whose top-level root is on.
+      let obj = null, pickDist = 0;
+      for (const h of hit) {
+        let o = h.object;
+        while (o && !pickLocalId.has(o)) o = o.parent;
+        if (o && o.visible !== false) { obj = o; pickDist = h.distance; break; }
+      }
     if (obj) {
-      for (const [localId, m] of entries) {
-        if (m === obj) {
+      const localId = pickLocalId.get(obj);
+      if (localId !== undefined) {
           selectedLocalId = localId;
           const st = objectState.get(localId);
           selectedFullId = st ? st.fullId : null;
-          lastPointingDist = hit[0].distance;
+          lastPointingDist = pickDist;
 
           if (st && !st.isAvatar && st.fullId) {
             if (objectPropertiesCache.has(st.fullId)) {
@@ -4199,7 +5438,7 @@ function pickObject() {
             }
           }
 
-          updateTargetHint(st, hit[0].distance);
+          updateTargetHint(st, pickDist);
 
           targetHint.style.top = `${lastMouseClientY + 16}px`;
           targetHint.style.left = `${lastMouseClientX}px`;
@@ -4210,7 +5449,6 @@ function pickObject() {
           if (touchBtn) touchBtn.disabled = false;
           if (sitBtn) sitBtn.disabled = false;
           return;
-        }
       }
     }
   }
@@ -4225,7 +5463,10 @@ function pickObject() {
 // --------------------------------------------------------------------
 // Movement + third-person camera + render loop + animations
 // --------------------------------------------------------------------
-const MOVE_SPEED = 4.0;
+const MOVE_SPEED = 2.4576; // walk: must equal the sim's AgentControlMidVel
+// (ScenePresence.cs: 0.6 * 4.096). The client predicts locally while the sim
+// is authoritative past 5m drift (SERVER_SNAP_DISTANCE), so predicting faster
+// than the sim walks into a rubber-band back on every key release.
 const EYE_HEIGHT = 1.62;
 // Matches the real viewer's default rear-view third-person distance:
 // app_settings/camera/TPP.xml CameraOffsetRearView (-3, -0.4, -0.2) magnitude
@@ -4237,6 +5478,7 @@ document.addEventListener('wheel', (e) => {
   if (cameraMode !== 'rear') return;
   camDistance += e.deltaY * 0.005;
   camDistance = Math.max(2.0, Math.min(30, camDistance));
+  pickDirty = true;
 });
 // Front View preset (indra/newview/app_settings/camera/Front.xml
 // CameraOffsetRearView (2.2, 0, 0) * CameraOffsetScale 1 -- avatar-local +X is
@@ -4248,7 +5490,8 @@ const JUMP_SPEED = 6;
 // Holding a movement key past this long switches to a run pace, matching the
 // "hold to run" convention (distinct from SL's own double-tap Always Run).
 const RUN_HOLD_MS = 300;
-const RUN_MULTIPLIER = 1.8;
+const RUN_MULTIPLIER = 5 / 3; // run lands exactly on the sim's
+// AgentControlNormalVel (4.096, sent with FAST_AT) -- same rubber-band reason.
 const clock = new THREE.Clock();
 let sendTimer = 0;
 let walkPhase = 0;
@@ -4275,6 +5518,7 @@ const DRAW_DISTANCE = 512;
 // swap between.
 const LOD_DISTANCE = 40;
 const LOD_SKIP_FRAMES = 4;
+const SHADOW_DISTANCE = 48;
 const _cullFrustum = new THREE.Frustum();
 const _cullMatrix = new THREE.Matrix4();
 // Avatars are THREE.Group containers (bone rig, not a single Mesh), so
@@ -4285,6 +5529,39 @@ const AVATAR_CULL_RADIUS = 1.2;
 let cullTimer = 0;
 const CULL_INTERVAL = 0.25; // prim visibility doesn't need per-frame precision
 let frameCount = 0;
+// Active-render set accounting for the HUD: roots currently drawn / managed,
+// plus cumulative enter/quit churn since login.
+let renderManaged = 0, renderVisible = 0, renderEntered = 0, renderExited = 0;
+let tinyCulledLastTick = 0;
+let lastTickIn = 0, lastTickOut = 0;
+const prevRenderSet = new Set(), curRenderSet = new Set();
+// Main-thread responsiveness signal for the HUD load light: uncapped rAF gap
+// (clock.getDelta in animate is clamped at 50ms and would hide real hitches).
+let loadAvgMs = 16, loadPeakMs = 0, lastFrameStamp = 0;
+// Rolling hot-path timings and renderer counters. Exposed in the HUD and
+// diagnostic stream so optimization is driven by a real bottleneck rather
+// than an overall FPS guess.
+const perfStats = { message: 0, collision: 0, cull: 0, pick: 0, spin: 0, texanim: 0, anim: 0, render: 0 };
+function recordPerf(name, started) {
+  perfStats[name] += (performance.now() - started - perfStats[name]) * 0.15;
+}
+// Adaptive shed: when frames run hot, deferrable work is skipped to protect
+// input responsiveness (mouse look, keys) -- the load light must stay out of
+// the red. Engages fast, releases only after a sustained cool-down so it
+// doesn't flap at the boundary. Levels: 0 full detail, 1 trim (far posing,
+// hover picking and cull cadence relax), 2 severe (particles, flex and all
+// other-avatar posing pause; self avatar, movement and collision untouched).
+let shedLevel = 0, shedCooldown = 0;
+function updateShedLevel(dt) {
+  if (loadAvgMs > 80 || loadPeakMs > 300) { shedLevel = 2; shedCooldown = 2.0; }
+  else if (loadAvgMs > 40 || loadPeakMs > 150) {
+    if (shedLevel < 1) shedLevel = 1;
+    shedCooldown = 2.0;
+  } else {
+    shedCooldown -= dt;
+    if (shedCooldown <= 0) shedLevel = 0;
+  }
+}
 
 // Non-avatar prims aren't otherwise touched every frame (they just sit where
 // they were last placed), so their distance culling runs as its own
@@ -4295,6 +5572,19 @@ let frameCount = 0;
 // actually gets drawn.
 function updatePrimCulling() {
   syncInstanceMatrices();
+  // Cone gate: only roots inside the camera frustum stay rendered. three.js
+  // would skip them at draw anyway, but that still pays matrix updates,
+  // LOD rebuilds and (for skinned meshes) bone uploads -- hiding them here
+  // removes the whole subtree up front. Culled !== non-solid: the collision
+  // raycasts ignore .visible, so walls still stop you when unseen.
+  camera.updateMatrixWorld();
+  _cullMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  _cullFrustum.setFromProjectionMatrix(_cullMatrix);
+  curRenderSet.clear();
+  // A spatial instance group represents one 64m cell. Reset its caster bit
+  // once per cull pass, then enable only cells near the player below.
+  for (const group of instanceGroups.values()) if (group.mesh) group.mesh.castShadow = false;
+  let managed = 0, tinyCulled = 0;
   for (const [lid, mesh] of objectMeshes) {
     const st = objectState.get(lid);
     if (st?.isAvatar) continue;
@@ -4304,17 +5594,68 @@ function updatePrimCulling() {
       mesh.visible = true;
       continue;
     }
+    managed++;
     const dist = mesh.position.distanceTo(playerPos);
     if (mesh.userData._instanceKey) {
       // The proxy is never drawn (it is off the camera's layer) and the
       // instance is not hidden by it, so .visible must stay true here: turning
       // it off would stop projectObject recursing and take any non-instanced
       // mesh/sculpt child prims down with it. Distance is already gated by the
-      // bridge, and shared unit geometry has no LOD to swap.
+      // bridge, and shared unit geometry has no LOD to swap. The shared
+      // InstancedMesh itself is still frustum-culled per group by three.js.
       mesh.visible = true;
+      const rec = instanceOf.get(lid);
+      if (rec?.group.mesh && dist <= SHADOW_DISTANCE) rec.group.mesh.castShadow = true;
+      curRenderSet.add(lid);
       continue;
     }
-    mesh.visible = dist <= DRAW_DISTANCE;
+    let vis = dist <= DRAW_DISTANCE;
+    // A root's geometry bounds exclude its children. Keep roots with children
+    // traversable and let the renderer frustum-cull each mesh independently;
+    // hiding the root would also hide children that are still in view.
+    if (vis && mesh.isMesh && mesh.children.length === 0) {
+      mesh.updateWorldMatrix(true, false);
+      vis = _cullFrustum.intersectsObject(mesh);
+    }
+    // Screen-size gate: a distant speck that covers <2px costs a full draw
+    // (matrix, bounds, program state) for nothing. Estimate projected diameter
+    // from the cached bounding sphere; hysteresis (show again only above 4px)
+    // stops flicker on the boundary. Lights/text/particles/flex are markers,
+    // not geometry -- they stay. Collision ignores .visible, so gating never
+    // makes anything walk-through.
+    if (vis && mesh.isMesh && mesh.children.length === 0 &&
+        !mesh.userData._light && !mesh.userData._text && !mesh.userData._particle &&
+        !mesh.userData._flexible && selectedLocalId !== lid) {
+      const geo = mesh.geometry;
+      let radius = (mesh.userData._lodRadiusGeo === geo) ? mesh.userData._lodRadius : 0;
+      if (!(radius > 0)) {
+        if (!geo.boundingSphere) { try { geo.computeBoundingSphere(); } catch {} }
+        radius = geo.boundingSphere ? geo.boundingSphere.radius : 0;
+        const sc = mesh.userData._scale;
+        if (radius > 0 && Array.isArray(sc)) {
+          radius *= Math.max(Math.abs(sc[0]) || 0, Math.abs(sc[1]) || 0, Math.abs(sc[2]) || 0, 0.001);
+        }
+        if (radius > 0) { mesh.userData._lodRadius = radius; mesh.userData._lodRadiusGeo = geo; }
+      }
+      if (radius > 0 && dist > 1) {
+        const px = estimateScreenPx(radius, dist, window.innerHeight, camera.fov);
+        const prev = mesh.userData._tinyVisible !== false;
+        const now = tinyVisibility(prev, px);
+        mesh.userData._tinyVisible = now;
+        if (!now) { tinyCulled++; vis = false; }
+      }
+    }
+    mesh.visible = vis;
+    // Shadow-map rendering is a second full scene pass. Small/far prims add
+    // most of its draw calls but barely affect the image.
+    mesh.castShadow = vis && dist <= SHADOW_DISTANCE && !mesh.userData._flexible;
+    if (!vis) continue;   // no LOD rebuilds for what isn't drawn
+    curRenderSet.add(lid);
+    const deferredAsset = mesh.userData._deferredMeshAsset;
+    if (deferredAsset && dist <= MESH_ASSET_LOAD_DISTANCE) {
+      applyMeshAssetToMesh(mesh, deferredAsset.meshId, deferredAsset.scale,
+                           deferredAsset.textureIds, mesh.position, false);
+    }
     if (mesh.userData._isMeshAsset || mesh.userData._meshId) continue;
     if (mesh.userData._volume) continue;   // swept geometry, not a stock shape
     const shape = mesh.userData._shape;
@@ -4335,6 +5676,15 @@ function updatePrimCulling() {
     mesh.userData._detail = wantDetail;
     mesh.userData._scaleKey = `${shape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:${wantDetail}`;
   }
+  // Entering/quitting the active render set, cumulative since login.
+  lastTickIn = 0; lastTickOut = 0;
+  for (const lid of curRenderSet) if (!prevRenderSet.has(lid)) { renderEntered++; lastTickIn++; }
+  for (const lid of prevRenderSet) if (!curRenderSet.has(lid)) { renderExited++; lastTickOut++; }
+  prevRenderSet.clear();
+  for (const lid of curRenderSet) prevRenderSet.add(lid);
+  renderManaged = managed;
+  renderVisible = curRenderSet.size;
+  tinyCulledLastTick = tinyCulled;
 }
 
 // --------------------------------------------------------------------
@@ -4443,15 +5793,73 @@ function sendSceneDiag() {
             kids: selfAvatarMesh.children.length, inScene: selfAvatarMesh.parent === scene },
     cam: round1(camera.position), camDist: +camDistance.toFixed(1), mode: cameraMode,
     objs: objectMeshes.size, avatars, biggest,
+    drift: haveServerPos ? +playerPos.distanceTo(serverPlayerPos).toFixed(2) : null,
+    perf: { ...perfStats, pixelRatio: renderPixelRatio, draws: renderer.info.render.calls,
+            triangles: renderer.info.render.triangles },
   }) });
+}
+
+// --------------------------------------------------------------------
+// Frame benchmark (F9): orbits the camera 360 degrees over ~10s from the
+// current spot and reports averaged frame/stage/draw stats. Protocol for a
+// before/after comparison: same region, same login spot, stand still, press
+// F9, wait for the chat report, repeat on the other build.
+// --------------------------------------------------------------------
+let bench = null, benchBaseYaw = 0, benchMoved = false;
+function toggleBenchmark(seconds = BENCH_DEFAULT_SECONDS) {
+  if (bench && bench.running) {
+    addChatLine('System', 'Benchmark cancelled.');
+    bench = null;
+    return;
+  }
+  bench = new BenchRecorder({ seconds });
+  bench.start();
+  benchBaseYaw = yawEuler;
+  benchMoved = false;
+  addChatLine('System', `Benchmark running: 360° orbit over ${seconds}s, stand still (F9 cancels).`);
+  console.log(`[bench] started ${seconds}s orbit from yaw ${benchBaseYaw.toFixed(2)}`);
+}
+function finishBenchmark() {
+  if (!bench) return;
+  const summary = bench.finish();
+  bench = null;
+  summary.moved = benchMoved;
+  summary.build = APP_BUILD;
+  summary.pixelRatio = +renderPixelRatio.toFixed(2);
+  const line = formatBenchSummary(summary) + (benchMoved ? ' (avatar moved during run)' : ' (stationary)');
+  console.log(line);
+  addChatLine('System', line);
+  send({ type: 'diag', text: JSON.stringify({ bench: summary }) });
 }
 
 function animate() {
   requestAnimationFrame(animate);
+  const frameStamp = performance.now();
+  let frameGap = 16;
+  if (lastFrameStamp) {
+    frameGap = frameStamp - lastFrameStamp;
+    loadAvgMs += (frameGap - loadAvgMs) * 0.05;
+    if (frameGap > loadPeakMs) loadPeakMs = frameGap;
+  }
+  lastFrameStamp = frameStamp;
   const dt = Math.min(clock.getDelta(), 0.05);
+  // Benchmark drive: fixed 360-degree yaw orbit from a stored base so every
+  // run covers the same culling/picking/shadow directions. Translation stays
+  // user-controlled (a run where you walk is still valid -- it just measures
+  // a different workload, noted in the report).
+  if (bench && bench.running) {
+    yawEuler = benchBaseYaw + bench.orbitAngle();
+    pickDirty = true;
+  }
+  updateRenderScale(dt, frameGap);
+  updateShedLevel(dt);
+  let perfStarted = performance.now();
+  drainMsgQueue();
+  recordPerf('message', perfStarted);
 
   if (loggedIn) {
-    // Flexible prims wind animation
+    // Flexible prims wind animation -- purely decorative, first to go.
+    if (shedLevel < 2) {
     const elapsedTime = clock.getElapsedTime();
     for (const [, mesh] of objectMeshes) {
       if (mesh.userData._flexible && mesh.visible) {
@@ -4459,6 +5867,44 @@ function animate() {
         const sway = Math.sin(elapsedTime * (1.8 + (flex.wind || 0.4))) * 0.04 * (flex.tension || 1.0);
         mesh.rotation.z += sway * dt;
       }
+    }
+    }
+    // llTargetOmega spins: integrate each spinning object's sim angular
+    // velocity (object-local frame) into its render quaternion, like
+    // LLViewerObject::applyAngularVelocity. Membership-tracked (spinSet), so
+    // the common no-spinners case costs one size check per frame. Deliberately
+    // NOT shed-gated like flex below: cost scales with spinner count (usually
+    // a handful of quaternion multiplies), not scene size, so pausing it
+    // under load would freeze visible motion for no meaningful saving.
+    if (spinSet.size) {
+      perfStarted = performance.now();
+      for (const lid of spinSet) {
+        const mesh = objectMeshes.get(lid);
+        const st = objectState.get(lid);
+        if (!mesh || !st || st.isAvatar || !isSpinning(st.omega)) { spinSet.delete(lid); continue; }
+        if (!spinStep(mesh.quaternion, st.omega, dt)) continue;
+        // Keep collision, picking roots and instance matrices in step with
+        // the spun orientation. updateSpatialHash refreshes world matrices
+        // and the collision AABB; instanced proxies only dirty their slot.
+        if (mesh.userData._instanceKey) dirtyInstanceIds.add(lid);
+        updateSpatialHash(lid);
+      }
+      recordPerf('spin', perfStarted);
+    }
+    // llSetTextureAnim UV scroll/rotate/scale. Same cost argument as spin:
+    // a few uniform writes per animated face, ungated.
+    if (texAnimSet.size) {
+      perfStarted = performance.now();
+      stepTextureAnims(clock.getElapsedTime());
+      recordPerf('texanim', perfStarted);
+    }
+    // Animesh skeletal sampling (horses, birds, animated builds). Rigs build
+    // on demand; sampling costs joints, not scene size, so this is ungated
+    // like spin (culled objects skip themselves inside).
+    if (animTargets.size) {
+      perfStarted = performance.now();
+      stepAnimeshTargets(frameStamp);
+      recordPerf('anim', perfStarted);
     }
 
     if (keyState.a) yawEuler += TURN_RATE * dt;
@@ -4489,6 +5935,8 @@ function animate() {
     if (keyState.w || mouseForward) move.add(forward);
     if (keyState.s || mouseBackward) move.sub(forward);
     isMoving = move.lengthSq() > 0;
+    if (bench && bench.running && isMoving) benchMoved = true;
+    if (isMoving || keyState.a || keyState.d || camPad.yaw || camPad.pitch) pickDirty = true;
     if (isMoving) {
       if (!moveHoldStart) moveHoldStart = performance.now();
     } else {
@@ -4503,9 +5951,59 @@ function animate() {
       move.normalize().multiplyScalar(MOVE_SPEED * (running ? RUN_MULTIPLIER : 1) * dt);
       walkPhase += dt * (flying ? 4 : (running ? 12 : 8));
     }
-    playerPos.add(move);
 
-    const groundY = terrainHeightAt(playerPos.x, -playerPos.z);
+    // Collision must never be able to take the frame loop down with it.
+    // requestAnimationFrame is the first line of animate(), so a throw here
+    // reschedules and throws again forever: the scene stops rendering and the
+    // avatar stops moving, while timer-driven work (the diag heartbeat) carries
+    // on and makes it look like the client is still alive. Report the fault
+    // once, then keep playing without collision.
+    let coll = null;
+    if (!collisionDisabled) {
+      try {
+        perfStarted = performance.now();
+        coll = checkCollision(playerPos, move, {
+          // Probe static contact at 5Hz; movement/gravity always gets a fresh
+          // floor. A ceiling ray only matters while ascending.
+          probeFloor: isMoving || verticalVel !== 0 || jumpRequested || frameCount % 12 === 0,
+          checkCeiling: verticalVel > 0 || jumpRequested,
+        });
+        recordPerf('collision', perfStarted);
+      } catch (err) {
+        collisionDisabled = true;
+        console.error('[craftstorm] collision disabled after error:', err);
+        send({ type: 'diag', text: JSON.stringify({
+          collisionError: String((err && err.message) || err),
+          stack: String((err && err.stack) || '').slice(0, 600),
+        }) });
+      }
+    }
+    if (!coll) {
+      // Walk unobstructed rather than not at all -- being frozen in place is a
+      // worse failure than passing through a wall.
+      UNCOLLIDED.move = move;
+      coll = UNCOLLIDED;
+    }
+    playerPos.add(coll.move);
+    // Hard walls at the region borders (three frame: x = simX, z = -simY).
+    // Region crossing needs a neighbor circuit this bridge does not
+    // implement, so the sim would clamp there anyway.
+    playerPos.x = Math.min(regionSize[0] - 0.5, Math.max(0.5, playerPos.x));
+    playerPos.z = Math.min(-0.5, Math.max(-(regionSize[1] - 0.5), playerPos.z));
+
+    let groundY = terrainHeightAt(playerPos.x, -playerPos.z);
+    if (coll.floorY !== null && coll.floorY > groundY) {
+      groundY = coll.floorY;
+    }
+    // If the sim is holding us above every floor we know about, believe it --
+    // but only while we're still roughly where it thinks we are, so stepping
+    // off a ledge falls instead of hovering on a stale height.
+    if (haveServerPos && !flying && serverPlayerPos.y > groundY &&
+        serverPlayerPos.y - groundY < SERVER_FLOOR_MAX_LIFT &&
+        Math.hypot(playerPos.x - serverPlayerPos.x, playerPos.z - serverPlayerPos.z) < SERVER_FLOOR_MAX_DRIFT) {
+      groundY = serverPlayerPos.y;
+    }
+
     if (flying && keyState.pgdn) {
       if (playerPos.y <= groundY + NEAR_FLOOR_EPS) {
         setFlying(false);
@@ -4518,9 +6016,9 @@ function animate() {
       if (keyState.space) playerPos.y += MOVE_SPEED * dt;
       if (keyState.shift) playerPos.y -= MOVE_SPEED * dt;
     } else {
-      // Grounded: simple gravity arc so Space can jump instead of just
-      // snapping straight to terrain height every frame. jumpRequested is a
-      // one-shot flag set by the Space keydown handler and consumed here.
+      if (coll.hitCeiling && verticalVel > 0) {
+        verticalVel = 0;
+      }
       if (jumpRequested && playerPos.y <= groundY + NEAR_FLOOR_EPS) {
         verticalVel = JUMP_SPEED;
       }
@@ -4539,6 +6037,13 @@ function animate() {
     if (selfAvatarMesh.userData.ready) {
       const mode = flying ? 'fly' : (isMoving ? 'walk' : 'idle');
       poseAvatar(selfAvatarMesh.userData.bones, walkPhase, mode);
+      // Real sim animations overlay the procedural guess (dances, sits,
+      // custom walks); without clip data this is a no-op.
+      if (animTargets.size) {
+        perfStarted = performance.now();
+        applyAvatarAnims(selfAvatarMesh, selfLocalId, frameStamp);
+        recordPerf('anim', perfStarted);
+      }
     }
 
     // Camera goes first so the frustum test right after it, used below to
@@ -4574,10 +6079,17 @@ function animate() {
       if (!st?.isAvatar || !mesh.userData.ready) continue;
       const ns = avatarNameSprites.get(lid);
       const dist = mesh.position.distanceTo(playerPos);
-      const visible = dist <= DRAW_DISTANCE;
+      _cullSphere.center.copy(mesh.position);
+      _cullSphere.center.y += EYE_HEIGHT * 0.5;
+      _cullSphere.radius = AVATAR_CULL_RADIUS;
+      const visible = dist <= DRAW_DISTANCE && _cullFrustum.intersectsSphere(_cullSphere);
       mesh.visible = visible;
       if (ns) ns.sprite.visible = visible;
       if (!visible) continue;
+      // Shed: far posing pauses at level 1, all other-avatar posing at 2.
+      // Self avatar, movement and collision are never shed.
+      if (shedLevel >= 2) continue;
+      if (shedLevel >= 1 && dist > LOD_DISTANCE) continue;
       const isFar = dist > LOD_DISTANCE;
       if (isFar && frameCount % LOD_SKIP_FRAMES !== 0) continue;
       _cullSphere.center.copy(mesh.position);
@@ -4590,17 +6102,30 @@ function animate() {
       const otherMoving = moved > 0.005;
       ud._walkPhase = (ud._walkPhase || 0) + (otherMoving ? dt * 8 : 0);
       poseAvatar(ud.bones, ud._walkPhase, otherMoving ? 'walk' : 'idle');
+      if (animTargets.size) {
+        perfStarted = performance.now();
+        applyAvatarAnims(mesh, lid, frameStamp);
+        recordPerf('anim', perfStarted);
+      }
       if (ns) ns.sprite.position.set(mesh.position.x, mesh.position.y + EYE_HEIGHT + 0.55, mesh.position.z);
     }
 
     cullTimer += dt;
-    if (cullTimer > CULL_INTERVAL) {
+    if (cullTimer > (shedLevel >= 1 ? CULL_INTERVAL * 2 : CULL_INTERVAL)) {
       cullTimer = 0;
+      perfStarted = performance.now();
       updatePrimCulling();
+      recordPerf('cull', perfStarted);
     }
 
-    pickObject();
-    for (const ps of particleSystems.values()) ps.update(dt);
+    if (shedLevel < 1 || frameCount % 3 === 0) {
+      perfStarted = performance.now();
+      pickObject();
+      recordPerf('pick', perfStarted);
+    }
+    if (shedLevel < 2 || frameCount % 2 === 0) {
+      for (const ps of particleSystems.values()) ps.update(dt);
+    }
 
     sendTimer += dt;
     if (sendTimer > 0.1) {
@@ -4624,7 +6149,17 @@ function animate() {
     for (const ps of particleSystems.values()) ps.update(dt);
   }
 
+  perfStarted = performance.now();
   renderer.render(scene, camera);
+  recordPerf('render', perfStarted);
+  if (bench) {
+    if (bench.running) {
+      bench.sample({ frameGap, perf: perfStats,
+        draws: renderer.info.render.calls, triangles: renderer.info.render.triangles });
+    } else {
+      finishBenchmark();
+    }
+  }
 }
 animate();
 

@@ -24,7 +24,7 @@ import { sculptGridResolution } from './assets/sculpt_grid.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.48 (2026-09-06) - fix avatar hover offset and sculpt cache upgrade';
+const APP_BUILD = 'v100.49 (2026-09-06) - fix flat sculpt distortion by bumping vertex limit';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -2143,7 +2143,7 @@ function buildSculptGeometry(imgData, width, height, sculptType, sculptFlags, sc
 // --------------------------------------------------------------------
 const GEO_DB_NAME = 'craftstorm-geo';
 const GEO_STORE = 'sculpts';
-const GEO_VERSION = 3;          // v3: clear store on upgrade to drop legacy 32x32 cache
+const GEO_VERSION = 4;          // v4: increase max vertices to fix flat/distorted sculpt hulls
 const GEO_MAX_AGE_MS = 7 * 86400 * 1000;
 let geoDbPromise = null;
 

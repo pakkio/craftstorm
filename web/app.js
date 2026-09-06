@@ -24,7 +24,7 @@ import { sculptGridResolution } from './assets/sculpt_grid.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.50 (2026-09-06) - map sculpt grid directly to image resolution';
+const APP_BUILD = 'v100.51 (2026-09-06) - add clear cache UI button';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -5395,6 +5395,20 @@ document.addEventListener('pointerlockchange', () => {
   if (document.pointerLockElement !== renderer.domElement) mouseState.left = mouseState.right = false;
 });
 document.getElementById('stand-btn').addEventListener('click', () => send({ type: 'stand' }));
+document.getElementById('clear-cache-btn').addEventListener('click', async () => {
+  if (confirm('Clear all downloaded geometry and reload the page?')) {
+    try {
+      const dbs = await indexedDB.databases();
+      for (const dbInfo of dbs) {
+        indexedDB.deleteDatabase(dbInfo.name);
+      }
+    } catch (e) {
+      // Fallback for browsers that don't support indexedDB.databases()
+      indexedDB.deleteDatabase('craftstorm-geo');
+    }
+    window.location.reload();
+  }
+});
 // toolbar touch/sit buttons (added dynamically if not exist)
 let touchBtn = document.getElementById('touch-btn');
 if (!touchBtn) {

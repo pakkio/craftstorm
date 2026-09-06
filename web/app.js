@@ -24,7 +24,7 @@ import { sculptGridResolution } from './assets/sculpt_grid.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.53 (2026-09-06) - cachebust sticky 404s';
+const APP_BUILD = 'v100.61 (2026-09-06) - add analog clock to the HUD';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -97,7 +97,8 @@ function updateRenderScale(dt, frameMs) {
 }
 
 // Lights — hemisphere + sun with shadows
-scene.add(new THREE.HemisphereLight(0xdfefff, 0x4a5a3a, 0.9));
+const hemiLight = new THREE.HemisphereLight(0xdfefff, 0x4a5a3a, 0.9);
+scene.add(hemiLight);
 const sun = new THREE.DirectionalLight(0xfff8e8, 1.4);
 sun.position.set(120, 180, 80);
 sun.castShadow = true;
@@ -110,7 +111,15 @@ sun.shadow.camera.top = 300;
 sun.shadow.camera.bottom = -300;
 sun.shadow.bias = -0.0005;
 scene.add(sun);
-scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+const ambientLight = new THREE.AmbientLight(0xffffff, 0.35);
+scene.add(ambientLight);
+// Moon: no real moon-direction data exists on the legacy day/night message
+// (see applySunUpdate) -- OpenSim's own sun module doesn't send one, and the
+// modern viewer's moon comes from the Extended Environment Protocol this
+// bridge doesn't implement. Mirroring the sun's direction is the standard
+// cheap stand-in every simple day/night implementation uses absent that.
+const moon = new THREE.DirectionalLight(0x9fb4ff, 0);
+scene.add(moon);
 
 // Ground / water — flat placeholder but with better materials
 function makeGroundTexture() {
@@ -184,6 +193,172 @@ skyDome.frustumCulled = false;
 skyDome.renderOrder = -100;
 scene.add(skyDome);
 
+// --------------------------------------------------------------------
+// Day/night cycle — synced to the sim's own clock (bridge.py forwards
+// SimulatorViewerTimeMessage as a 'sun' message; see its handler for why
+// that legacy message, not the modern viewer's Extended Environment
+// Protocol, is the right source for an OpenSim grid). Everything here is
+// event-driven off that message, not animated per frame -- a real day
+// cycle moves far too slowly for interpolation to matter, and the sim
+// re-sends its own update on whatever cadence its sun module uses.
+// Until the first one arrives, the fixed colors/lights set up above are
+// left exactly as they were -- there is no "night" default to fall into.
+// --------------------------------------------------------------------
+let sunDirThree = null; // three.js space, unit-ish vector toward the sun
+let lastSunPhase = null; // radians, straight off the wire; see formatSimClock
+const DAY_SKY = new THREE.Color(0x87b9e8), DAY_FOG = new THREE.Color(0x9fc7e8);
+const NIGHT_SKY = new THREE.Color(0x060a1a), NIGHT_FOG = new THREE.Color(0x0a1030);
+const TWILIGHT_TINT = new THREE.Color(0xff9a56);
+const DAY_SUN_COLOR = new THREE.Color(0xfff8e8);
+const DAY_HEMI_SKY = new THREE.Color(0xdfefff), DAY_HEMI_GROUND = new THREE.Color(0x4a5a3a);
+const NIGHT_HEMI_SKY = new THREE.Color(0x141a30), NIGHT_HEMI_GROUND = new THREE.Color(0x0a0d18);
+const _themeColor = new THREE.Color(); // scratch, avoids an allocation per blended color per update
+
+function smoothstep01(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function makeSkyBodyTexture(rgb) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  const grd = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grd.addColorStop(0, `rgba(${rgb},1)`);
+  grd.addColorStop(0.4, `rgba(${rgb},0.9)`);
+  grd.addColorStop(1, `rgba(${rgb},0)`);
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+function makeSkyBodySprite(rgb, size) {
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: makeSkyBodyTexture(rgb), transparent: true, depthWrite: false, depthTest: false, fog: false, toneMapped: false,
+  }));
+  sprite.scale.set(size, size, 1);
+  sprite.renderOrder = -90; // in front of skyDome (-100), behind everything else
+  sprite.visible = false; // hidden until the first real sun direction arrives
+  scene.add(sprite);
+  return sprite;
+}
+const sunSprite = makeSkyBodySprite('255,250,220', 90);
+const moonSprite = makeSkyBodySprite('205,215,255', 55);
+const SKY_BODY_DISTANCE = 2000; // inside skyDome's 2400 radius
+
+// Repositions the visible sun/moon discs to stay centered around wherever
+// the player currently is -- called every frame (animate()), unlike the
+// heavier theme/light update below which only runs when new sun data
+// arrives. Cheap: two scaled vector adds, no allocations after startup.
+function updateSkyBodyPositions() {
+  if (!sunDirThree) return;
+  sunSprite.position.copy(playerPos).addScaledVector(sunDirThree, SKY_BODY_DISTANCE);
+  sunSprite.visible = sunDirThree.y > -0.05;
+  moonSprite.position.copy(playerPos).addScaledVector(sunDirThree, -SKY_BODY_DISTANCE);
+  moonSprite.visible = sunDirThree.y < 0.05;
+}
+
+// The one heavier update: sky/fog color, hemisphere/ambient light color and
+// intensity, and the sun/moon DirectionalLights' color, intensity and
+// direction. All driven by a single scalar -- the sun's elevation (its
+// three.js-space Y component, since sunDirThree is a unit direction) -- so
+// day, night and a twilight band around the horizon are one continuous
+// blend rather than three hardcoded states.
+function updateDayNightTheme() {
+  const elevation = sunDirThree.y;
+  const dayT = smoothstep01(-0.2, 0.15, elevation);              // 0 night .. 1 day
+  const twilight = Math.max(0, 1 - Math.abs(elevation) / 0.25);  // peaks at the horizon
+
+  _themeColor.copy(NIGHT_SKY).lerp(DAY_SKY, dayT).lerp(TWILIGHT_TINT, twilight * 0.35);
+  scene.background.copy(_themeColor);
+  skyDome.material.color.copy(_themeColor);
+  scene.fog.color.copy(NIGHT_FOG).lerp(DAY_FOG, dayT).lerp(TWILIGHT_TINT, twilight * 0.3);
+
+  hemiLight.color.copy(NIGHT_HEMI_SKY).lerp(DAY_HEMI_SKY, dayT);
+  hemiLight.groundColor.copy(NIGHT_HEMI_GROUND).lerp(DAY_HEMI_GROUND, dayT);
+  hemiLight.intensity = 0.25 + dayT * 0.65;
+  ambientLight.intensity = 0.08 + dayT * 0.27;
+
+  sun.position.copy(sunDirThree).multiplyScalar(250);
+  sun.intensity = Math.max(0, elevation) * 1.4;
+  sun.color.copy(DAY_SUN_COLOR).lerp(TWILIGHT_TINT, twilight * 0.6);
+
+  moon.position.copy(sunDirThree).multiplyScalar(-250);
+  moon.intensity = Math.max(0, -elevation) * 0.28;
+
+  updateSkyBodyPositions();
+}
+
+function applySunUpdate(msg) {
+  if (!Array.isArray(msg.direction) || msg.direction.length !== 3) return;
+  sunDirThree = simToThree(msg.direction).normalize();
+  if (typeof msg.phase === 'number') lastSunPhase = msg.phase;
+  updateDayNightTheme();
+  updateHudStats();
+}
+
+// SunPhase -> hour-of-day, the same conversion the real viewer's own debug
+// log uses (llviewermessage.cpp's process_time_synch): a quarter-turn offset
+// puts phase 0 at 6am rather than noon, then wraps to a 0..1 day fraction.
+// Returns a fractional hour (e.g. 14.5) or null before the first sun update.
+function simHourOfDay() {
+  if (lastSunPhase === null) return null;
+  const dayFrac = (((lastSunPhase / (2 * Math.PI)) + 0.25) % 1 + 1) % 1;
+  return dayFrac * 24;
+}
+
+function formatSimClock() {
+  const hour = simHourOfDay();
+  if (hour === null) return null;
+  const totalMinutes = Math.round(hour * 60);
+  const hh = Math.floor(totalMinutes / 60) % 24;
+  const mm = totalMinutes % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+const hudClockCanvas = document.getElementById('hud-clock');
+const hudClockCtx = hudClockCanvas ? hudClockCanvas.getContext('2d') : null;
+
+function drawAnalogClock() {
+  if (!hudClockCtx) return;
+  const hour = simHourOfDay();
+  if (hour === null) {
+    hudClockCanvas.hidden = true;
+    return;
+  }
+  hudClockCanvas.hidden = false;
+  const size = hudClockCanvas.width; // square, set from the width attribute
+  const r = size / 2;
+  const ctx = hudClockCtx;
+  ctx.clearRect(0, 0, size, size);
+  ctx.save();
+  ctx.translate(r, r);
+  // Tick marks every 3 hours (12 total, like a real clock face).
+  ctx.strokeStyle = 'rgba(255,224,138,0.55)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    const inner = r - (i % 3 === 0 ? 5 : 3);
+    ctx.beginPath();
+    ctx.moveTo(Math.sin(a) * inner, -Math.cos(a) * inner);
+    ctx.lineTo(Math.sin(a) * (r - 1), -Math.cos(a) * (r - 1));
+    ctx.stroke();
+  }
+  const hourAngle = ((hour % 12) / 12) * Math.PI * 2;
+  const minAngle = ((hour * 60) % 60 / 60) * Math.PI * 2;
+  const hand = (angle, len, width, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.sin(angle) * len, -Math.cos(angle) * len);
+    ctx.stroke();
+  };
+  hand(hourAngle, r * 0.5, 2, '#ffe08a');
+  hand(minAngle, r * 0.75, 1.3, '#cde');
+  ctx.restore();
+}
+
 let worldFloorY = 18; // fallback terrain guess, used only until real terrain patches arrive
 let waterHeight = 18; // sea level — comes from the region handshake, independent of terrain
 let haveRealWaterHeight = false;
@@ -236,12 +411,105 @@ scene.add(terrainGroup);
 // flat placeholder ground) instead. A/B tested both directly -- the thin
 // FrontSide gaps are markedly less objectionable than DoubleSide's dark
 // creases, so that's the tradeoff taken here.
-const terrainMaterial = new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.FrontSide });
+let terrainMaterial = new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.FrontSide });
 // buildTerrainPatchGeometry's uv attribute already encodes world-scale
 // tiling directly (see TILE_WORLD_SIZE there), so the texture's own
 // repeat -- meant for the flat placeholder ground's simple 0..1 plane UV
 // -- would double-apply here and must be reset to identity.
 terrainMaterial.map.repeat.set(1, 1);
+
+// --------------------------------------------------------------------
+// Real ground textures (RegionHandshake's 4 TerrainDetail assets, blended
+// per-fragment by elevation). Until this arrives -- an older/nonstandard
+// sim, or simply before the handshake's terrain block has been read -- every
+// patch keeps the flat procedural green placeholder above.
+//
+// Ported from LLVLComposition::generateHeights() (indra/newview/
+// llvlcomposition.cpp): each of the 4 corners (SW/SE/NW/NE) carries its own
+// start-height/range, bilinearly interpolated across the region to a local
+// value, which turns world height into a continuous 0..3 texture index.
+// The corner interpolation is intentionally the engine's actual (odd -- SE
+// and NW are transposed from what "bilinear over compass corners" would
+// suggest) formula, not the geometrically tidy version: real regions were
+// authored against this exact math, not the sensible-looking one.
+// Perlin-noised transition boundaries are dropped for a plain smooth blend;
+// a hard height cutoff would look worse than the real viewer, but a noised
+// one is a lot of shader for a seam nobody is trying to reproduce a pixel
+// of. Implemented via onBeforeCompile so MeshStandardMaterial's own PBR
+// lighting/shadow code is untouched -- only #include <map_fragment> (which
+// diffuseColor normally samples .map through) is replaced.
+const ZERO_TEXTURE_ID = '00000000-0000-0000-0000-000000000000';
+
+function buildTerrainBlendMaterial(terrain) {
+  // A region only has to configure some of its 4 detail slots -- leaving the
+  // rest at the zero/unset UUID is normal and common (many regions use just
+  // one ground texture everywhere). loadTexture() correctly refuses to fetch
+  // that UUID and returns null, but null went straight into a sampler2D
+  // uniform below: texture2D() on an unbound sampler reads as black, so any
+  // unset slot silently painted large stretches of the elevation blend black
+  // instead of falling back to a real texture -- read as a "washed out" or
+  // near-monochrome ground rather than an obvious hole. The real engine
+  // falls back to a default ground texture for an unset slot; the closest
+  // equivalent here is the first slot the region actually did configure.
+  const primaryId = terrain.textureIds.find((id) => id && id !== ZERO_TEXTURE_ID) || null;
+  const [tex0, tex1, tex2, tex3] = terrain.textureIds.map((id) => {
+    const useId = (id && id !== ZERO_TEXTURE_ID) ? id : primaryId;
+    return useId ? loadTexture(useId, null, 1) : null;
+  });
+  const mat = new THREE.MeshStandardMaterial({ map: tex0 || makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.FrontSide });
+  const sh = terrain.startHeight, hr = terrain.heightRange; // each [SW, SE, NW, NE]
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.tTerrain0 = { value: tex0 };
+    shader.uniforms.tTerrain1 = { value: tex1 };
+    shader.uniforms.tTerrain2 = { value: tex2 };
+    shader.uniforms.tTerrain3 = { value: tex3 };
+    shader.uniforms.uStartHeight = { value: new THREE.Vector4(sh[0], sh[1], sh[2], sh[3]) };
+    shader.uniforms.uHeightRange = { value: new THREE.Vector4(hr[0], hr[1], hr[2], hr[3]) };
+    shader.uniforms.uRegionSize = { value: new THREE.Vector2(regionSize[0], regionSize[1]) };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWorldPos = transformed;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+varying vec3 vWorldPos;
+uniform sampler2D tTerrain0;
+uniform sampler2D tTerrain1;
+uniform sampler2D tTerrain2;
+uniform sampler2D tTerrain3;
+uniform vec4 uStartHeight; // SW, SE, NW, NE
+uniform vec4 uHeightRange; // SW, SE, NW, NE
+uniform vec2 uRegionSize;
+float terrainBilinear(vec4 c, float x, float y) {
+  // c = (SW, SE, NW, NE); matches the engine's actual corner pairing.
+  return (1.0 - x) * (1.0 - y) * c.x + x * (1.0 - y) * c.z
+       + (1.0 - x) * y * c.y + x * y * c.w;
+}`)
+      .replace('#include <map_fragment>', `{
+  vec2 rUv = clamp(vec2(vWorldPos.x / uRegionSize.x, -vWorldPos.z / uRegionSize.y), 0.0, 1.0);
+  float startH = terrainBilinear(uStartHeight, rUv.x, rUv.y);
+  float heightRange = terrainBilinear(uHeightRange, rUv.x, rUv.y);
+  float scaled = clamp((vWorldPos.y - startH) * 4.0 / max(heightRange, 0.001), 0.0, 3.0);
+  vec4 g0 = texture2D(tTerrain0, vUv);
+  vec4 g1 = texture2D(tTerrain1, vUv);
+  vec4 g2 = texture2D(tTerrain2, vUv);
+  vec4 g3 = texture2D(tTerrain3, vUv);
+  float w0 = clamp(1.0 - scaled, 0.0, 1.0);
+  float w1 = clamp(1.0 - abs(scaled - 1.0), 0.0, 1.0);
+  float w2 = clamp(1.0 - abs(scaled - 2.0), 0.0, 1.0);
+  float w3 = clamp(scaled - 2.0, 0.0, 1.0);
+  float wsum = max(w0 + w1 + w2 + w3, 0.0001);
+  diffuseColor.rgb *= (g0.rgb * w0 + g1.rgb * w1 + g2.rgb * w2 + g3.rgb * w3) / wsum;
+}`);
+  };
+  return mat;
+}
+
+function applyRealTerrainTextures(terrain) {
+  if (!terrain || !Array.isArray(terrain.textureIds) || terrain.textureIds.length !== 4) return;
+  const mat = buildTerrainBlendMaterial(terrain);
+  terrainMaterial = mat;
+  for (const mesh of terrainMeshes.values()) mesh.material = mat;
+}
 
 function getGridHeight(gx, gy, fallbackPatch) {
   const pi = Math.floor(gx / terrainPatchSize);
@@ -393,7 +661,8 @@ const playerPos = new THREE.Vector3(0, 20, 0);
 // Region extent in metres, sim frame: [sizeX, sizeY]. Arrives in login_ok
 // (default 256); the sim clamps avatars at these borders and the prediction
 // must respect the same walls, or it walks off into the void while the
-// server stays clamped behind -- the only correction then is the 5m snap.
+// server stays clamped behind -- the only correction then is the snap
+// (SERVER_SNAP_DISTANCE).
 let regionSize = [256, 256];
 // Last position the sim reported for our own avatar. The sim is authoritative
 // about what the avatar is standing on -- it knows about surfaces this client
@@ -406,7 +675,30 @@ let haveServerPos = false;
 // update fought the gravity integration and produced a ~4Hz vertical sawtooth
 // (fall toward our own lower idea of the ground, cross the threshold, get
 // snapped back up, repeat -- at GRAVITY=20 a 0.5m fall takes only 0.22s).
-const SERVER_SNAP_DISTANCE = 5;
+// Lowered from 5m: near solid geometry the local collision slide and the
+// sim's own physics can disagree well before 5m, e.g. a prim that only just
+// gained real collision (a sculpt whose map used to 404), so the corrected
+// pull-back was arriving too late to feel connected to the sim's truth.
+const SERVER_SNAP_DISTANCE = 2;
+// Enforces SERVER_SNAP_DISTANCE against whichever self-position message just
+// arrived. Terse 'self_pos' updates (~10Hz, the common case while walking)
+// used to only ever borrow the server's Y and left horizontal drift
+// uncorrected forever -- only the much rarer full self ObjectUpdate ran this
+// check, so in practice a client that desynced once (a bad start position, a
+// region crossing) stayed desynced for the rest of the session with no way
+// back short of a reload. Both paths call this now.
+function maybeSnapToServer(serverPos) {
+  const dist = playerPos.distanceTo(serverPos);
+  if (dist <= SERVER_SNAP_DISTANCE) return false;
+  send({ type: 'diag', text: JSON.stringify({
+    serverSnap: { from: playerPos.toArray().map(n => +n.toFixed(1)),
+                  to: serverPos.toArray().map(n => +n.toFixed(1)),
+                  dist: +dist.toFixed(1) },
+  }) });
+  playerPos.copy(serverPos);
+  verticalVel = 0;
+  return true;
+}
 // How far we may drift horizontally from the sim's idea of us before its
 // height stops being evidence about the ground under our feet -- otherwise
 // running off a ledge would hover on the stale height until the sim caught up.
@@ -1876,7 +2168,10 @@ function updateHudStats() {
         ` <span style="color:#8fb;" title="cumulative since login">tot +${renderEntered}/-${renderExited}</span>` +
         ` <span title="${cpu}"> · ${gpu.calls} draws / ${(gpu.triangles / 1000).toFixed(0)}k tris / ${renderPixelRatio.toFixed(2)}×</span>`;
     }
-    el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span> &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount}${fetching} &nbsp;|&nbsp; <b>Cache:</b> ${renderInfo.cachePct}% &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
+    const simClock = formatSimClock();
+    const clockPart = simClock ? ` &nbsp;|&nbsp; <b>Time:</b> <span style="color:#ffe08a;">${simClock}</span>` : '';
+    el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span>${clockPart} &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount}${fetching} &nbsp;|&nbsp; <b>Cache:</b> ${renderInfo.cachePct}% &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
+    drawAnalogClock();
     const compass = document.getElementById('hud-hdg');
     if (compass) compass.textContent = compassHeading();
     drawCompassTape();
@@ -2143,7 +2438,7 @@ function buildSculptGeometry(imgData, width, height, sculptType, sculptFlags, sc
 // --------------------------------------------------------------------
 const GEO_DB_NAME = 'craftstorm-geo';
 const GEO_STORE = 'sculpts';
-const GEO_VERSION = 5;          // v5: map directly to image resolution
+const GEO_VERSION = 6;          // v6: sculpt maps fetched lossless, alpha stripped (v5: image-resolution grid)
 const GEO_MAX_AGE_MS = 7 * 86400 * 1000;
 let geoDbPromise = null;
 
@@ -2300,7 +2595,10 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
         updateSpatialHash(targetMesh.userData._localId);
       }
     };
-    img.src = `/texture/${sculptId}?cb=${Date.now()}`;
+    // format=sculpt: lossless PNG with alpha stripped. Through the default
+    // path an opaque map came back as lossy JPEG and a zero-alpha map (common
+    // in uploaded sculpts) read back as all-black through the canvas below.
+    img.src = `/texture/${sculptId}?format=sculpt&cb=${Date.now()}`;
     img.onerror = () => {
       if (pendingSculptFetches.delete(sculptId)) { meshSettled++; updateHudStats(); }
     };
@@ -3592,6 +3890,16 @@ function stepTextureAnims(t) {
       // map-identity check alone leaves animated clones at their edge image.
       if (sharedMap && sharedMap.image && rec.tex.image !== sharedMap.image) {
         rec.tex.image = sharedMap.image;
+        // The clone's WebGL texture is still allocated at whatever size the
+        // *previous* image was. Without disposing first, three.js uploads
+        // the new (usually larger, post-upgrade) image via texSubImage2D
+        // into that old allocation -- an out-of-bounds GPU write that
+        // Chrome/ANGLE rejects with "glTexSubImage2DRobustANGLE: Offset
+        // overflows texture dimensions" and silently drops, leaving the
+        // face showing whatever was there before (often blank/untextured).
+        // Same fix as finishTextureDecode's own progressive upgrade, needed
+        // again here because this is a second, independent Texture object.
+        rec.tex.dispose();
         rec.tex.needsUpdate = true;
       }
       if (rec.mat.transparent !== rec.sharedMat.transparent) {
@@ -3628,14 +3936,7 @@ function upsertObject(msg) {
     }
     serverPlayerPos.copy(serverPos);
     haveServerPos = true;
-    if (playerPos.distanceTo(serverPos) > SERVER_SNAP_DISTANCE) {
-      send({ type: 'diag', text: JSON.stringify({
-        serverSnap: { from: round1(playerPos), to: round1(serverPos),
-                      dist: +playerPos.distanceTo(serverPos).toFixed(1) },
-      }) });
-      playerPos.copy(serverPos);
-      verticalVel = 0;
-    }
+    maybeSnapToServer(serverPos);
     if (selfLocalId !== msg.localId) {
       selfLocalId = msg.localId;
       // Attachments can land before the avatar they belong to; they were
@@ -4646,13 +4947,19 @@ function handleBridgeMessage(msg) {
         // caused visible rubber-banding and made sustained walking impossible.
         playerPos.copy(p);
         verticalVel = 0;
-      } else if (!flying) {
-        // Keep horizontal prediction independent, but use the simulator's Z:
-        // it includes the avatar capsule and walkable prim surfaces that the
-        // terrain-only local floor cannot know about. Without this, gravity
-        // puts the model origin directly on terrain and buries its lower half.
-        playerPos.y = p.y;
-        verticalVel = 0;
+      } else {
+        if (!flying) {
+          // Keep horizontal prediction independent, but use the simulator's Z:
+          // it includes the avatar capsule and walkable prim surfaces that the
+          // terrain-only local floor cannot know about. Without this, gravity
+          // puts the model origin directly on terrain and buries its lower half.
+          playerPos.y = p.y;
+          verticalVel = 0;
+        }
+        // Horizontal drift check on every terse tick, not just the rare full
+        // self ObjectUpdate -- this is the path that actually runs while
+        // walking, so it's the one that has to enforce SERVER_SNAP_DISTANCE.
+        maybeSnapToServer(p);
       }
       if (!haveRealWaterHeight) {
         // before the region handshake arrives, use the agent's own terrain
@@ -4667,9 +4974,13 @@ function handleBridgeMessage(msg) {
       worldFloorY = msg.waterHeight;
       haveRealWaterHeight = true;
       if (msg.simName) currentRegionName = msg.simName;
+      if (msg.terrain) applyRealTerrainTextures(msg.terrain);
       repositionGroundWater();
       updateHudStats();
       addChatLine('System', `Region "${msg.simName}", water height ${msg.waterHeight.toFixed(1)}m.`);
+      break;
+    case 'sun':
+      applySunUpdate(msg);
       break;
     case 'object':
       // console.log once per 20 objects to avoid spam
@@ -5627,7 +5938,7 @@ function pickObject(force = false) {
 // --------------------------------------------------------------------
 const MOVE_SPEED = 2.4576; // walk: must equal the sim's AgentControlMidVel
 // (ScenePresence.cs: 0.6 * 4.096). The client predicts locally while the sim
-// is authoritative past 5m drift (SERVER_SNAP_DISTANCE), so predicting faster
+// is authoritative past SERVER_SNAP_DISTANCE of drift, so predicting faster
 // than the sim walks into a rubber-band back on every key release.
 const EYE_HEIGHT = 1.62;
 // Matches the real viewer's default rear-view third-person distance:
@@ -6222,6 +6533,7 @@ function animate() {
     camera.updateMatrixWorld();
     _cullMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     _cullFrustum.setFromProjectionMatrix(_cullMatrix);
+    updateSkyBodyPositions();
 
     // Other avatars: no server-side velocity is sent over this bridge, so
     // movement (for picking walk vs. idle pose) is inferred from how far

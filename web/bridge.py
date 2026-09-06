@@ -51,6 +51,10 @@ import xml.sax.saxutils as saxutils
 import zlib
 from collections import OrderedDict
 
+import shutil
+import subprocess
+import tempfile
+
 from PIL import Image
 import imagecodecs
 import time
@@ -388,6 +392,7 @@ MSG = {
     "ImprovedInstantMessage": (FREQ_LOW, 254),
     "AvatarAnimation": (FREQ_HIGH, 20),
     "ObjectAnimation": (FREQ_HIGH, 30),
+    "SimulatorViewerTimeMessage": (FREQ_LOW, 150),
 }
 NUM_TO_NAME = {}
 for _name, (_freq, _num) in MSG.items():
@@ -435,6 +440,24 @@ CHAT_TYPE_NORMAL = 1
 
 ZERO_UUID = b"\x00" * 16
 ZERO_UUID_STR = "00000000-0000-0000-0000-000000000000"
+
+# The four grid-standard terrain textures every viewer already ships with,
+# used to pre-populate LLVLComposition before any RegionHandshake arrives
+# (indra/newview/llvlcomposition.cpp's constructor). Its own
+# setDetailAssetID() then treats a null/zero incoming UUID as "leave this
+# slot alone" (indra/newview/llvlcomposition.cpp: `if (id.isNull()) return;`)
+# -- per slot, not all-or-nothing -- so an unconfigured slot keeps showing
+# one of these defaults, not nothing. A region that only sets slot 0 still
+# renders recognisable ground everywhere else; this bridge used to treat
+# "all four zero" as "no terrain data at all" and hand the client a flat
+# green placeholder instead, which is the wrong condition to check.
+# indra/llcommon/indra_constants.cpp, in ASSET_COUNT / SW,SE,NW,NE order:
+DEFAULT_TERRAIN_TEXTURE_IDS = (
+    "0bc58228-74a0-7e83-89bc-5c23464bcec5",  # TERRAIN_DIRT_DETAIL
+    "63338ede-0037-c4fd-855b-015d77112fc8",  # TERRAIN_GRASS_DETAIL
+    "303cd381-8560-7579-23f1-f0a880799740",  # TERRAIN_MOUNTAIN_DETAIL
+    "53a2f406-4895-1d13-d541-d2e3b86bc19c",  # TERRAIN_ROCK_DETAIL
+)
 
 
 def uuid_to_bytes(s):
@@ -1479,6 +1502,8 @@ class Session:
                 self._handle_object_properties_family(data, pos)
             elif name == "ObjectProperties":
                 self._handle_object_properties(data, pos)
+            elif name == "SimulatorViewerTimeMessage":
+                self._handle_viewer_time(data, pos)
         except Exception as e:
             print(f"[bridge] parse error in {name}: {e}")
 
@@ -1574,18 +1599,26 @@ class Session:
         sim_name, pos = self._read_variable(data, pos, 1)
         pos += 16  # SimOwner
         pos += 1  # IsEstateManager (BOOL, 1 byte)
-        water_height = struct.unpack_from("<f", data, pos)[0]
+        water_height = struct.unpack_from("<f", data, pos)[0]; pos += 4
         sname = sim_name.rstrip(b"\x00").decode("utf-8", "replace")
         _log(f"region handshake sim='{sname}' water={water_height:.1f}")
         # The region name is the first point at which the object cache can be
         # keyed, so load it here rather than at login.
         self.region_key = f"{self.sim_host[0]}_{sname}"
         asyncio.ensure_future(self._load_object_cache())
-        asyncio.ensure_future(self.to_browser({
+
+        terrain, terrain_err = parse_region_handshake_terrain(data, pos)
+        if terrain_err:
+            _log(f"region handshake: no terrain texture block ({terrain_err}), using placeholder ground")
+
+        region_msg = {
             "type": "region",
             "simName": sname,
             "waterHeight": water_height,
-        }))
+        }
+        if terrain:
+            region_msg["terrain"] = terrain
+        asyncio.ensure_future(self.to_browser(region_msg))
         agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
         asyncio.ensure_future(self.send("RegionHandshakeReply", agent + struct.pack("<I", 0), reliable=True))
 
@@ -1596,6 +1629,24 @@ class Session:
         throttles = struct.pack("<fffffff", 150000.0, 150000.0, 20000.0, 20000.0, 400000.0, 400000.0, 200000.0)
         throttle_block = gen + bytes([len(throttles)]) + throttles
         asyncio.ensure_future(self.send("AgentThrottle", agent_bytes + throttle_block, reliable=True))
+
+    def _handle_viewer_time(self, data, pos):
+        """SimulatorViewerTimeMessage: the sim's day/night clock.
+
+        The modern LL viewer now gets sun/moon position from the Extended
+        Environment Protocol instead (llviewermessage.cpp's process_time_synch
+        decodes SunDirection/SunPhase and explicitly discards them -- "the
+        real values are provided elsewhere"). That's a viewer-side capability
+        fetch + day-cycle-track system with no OpenSim equivalent here, so for
+        an OpenSim grid this legacy message is not a fallback, it is the only
+        source: OpenSim's sun module broadcasts exactly this, on exactly this
+        schedule, as its actual day/night clock. SunDirection arrives already
+        computed by the sim (whatever day length/tilt that region is
+        configured with), so it's forwarded as-is rather than re-derived from
+        SunPhase with our own arc formula.
+        """
+        sun = parse_viewer_time(data, pos)
+        asyncio.ensure_future(self.to_browser({"type": "sun", **sun}))
 
     def _handle_avatar_appearance(self, data, pos):
         avatar_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
@@ -3108,11 +3159,54 @@ def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_
             else:
                 im = Image.fromarray(arr[:, :, 0], "L").convert("RGBA")
     except Exception as j2k_err:
-        try:
-            im = Image.open(io.BytesIO(raw)).convert("RGBA")
-        except Exception:
-            raise j2k_err
+        if _is_jpeg2000(raw):
+            # Strict OpenJPEG (imagecodecs) refuses a codestream that stops
+            # mid-tile. The viewer decodes those fine -- llimagej2coj.cpp sets
+            # opj_decoder_set_strict_mode(OPJ_FALSE) -- and the grid does hold
+            # such assets (a 2048-byte sculpt map for the boat near the
+            # landing point). Fall back to the tolerant decoder.
+            try:
+                im = _decode_jpeg2000_partial(raw)
+            except Exception as partial_err:
+                raise RuntimeError(f"{j2k_err}; partial decode: {partial_err}") from j2k_err
+            _log(f"texture {texture_id[:8]} decoded as partial JPEG2000 ({len(raw)} bytes)")
+        else:
+            try:
+                im = Image.open(io.BytesIO(raw)).convert("RGBA")
+            except Exception:
+                raise j2k_err
     return _encode_for_browser(im, max_edge, format)
+
+
+def _is_jpeg2000(raw):
+    return raw[:4] == b"\xff\x4f\xff\x51" or raw[4:8] == b"jP  "
+
+
+def _decode_jpeg2000_partial(raw):
+    """Decode a truncated JPEG2000 asset the way the viewer does.
+
+    imagecodecs exposes no way to turn OpenJPEG's strict mode off, so this
+    shells out to opj_decompress -allow-partial (Debian/Ubuntu package
+    libopenjp2-tools). Missing packets decode as zero coefficients, i.e. a
+    lower-resolution image rather than no image, which is exactly what the
+    official viewer shows for the same bytes.
+    """
+    exe = shutil.which("opj_decompress")
+    if not exe:
+        raise RuntimeError("opj_decompress not installed (apt install libopenjp2-tools)")
+    with tempfile.TemporaryDirectory(prefix="craftstorm-j2k-") as d:
+        src = os.path.join(d, "in.j2c" if raw[:4] == b"\xff\x4f\xff\x51" else "in.jp2")
+        dst = os.path.join(d, "out.png")
+        with open(src, "wb") as f:
+            f.write(raw)
+        proc = subprocess.run([exe, "-allow-partial", "-i", src, "-o", dst],
+                              capture_output=True, text=True, timeout=20)
+        if proc.returncode != 0 or not os.path.exists(dst):
+            tail = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["no output"]
+            raise RuntimeError(f"opj_decompress exit {proc.returncode}: {tail[0]}")
+        im = Image.open(dst)
+        im.load()
+        return im.convert("RGBA")
 
 
 # Sim textures are authored at up to 2048x2048 and re-encoding them 1:1 as PNG
@@ -3142,7 +3236,16 @@ def _encode_for_browser(im, max_edge=MAX_TEXTURE_EDGE, format="auto"):
     # smaller than PNG for the photographic content most prim faces carry.
     alpha = im.getchannel("A") if im.mode == "RGBA" else None
     out = io.BytesIO()
-    if alpha is not None and alpha.getextrema()[0] < 255:
+    if format == "sculpt":
+        # A sculpt map is geometry, not a picture: R/G/B are vertex X/Y/Z.
+        # JPEG's ringing would wobble the surface, and the alpha channel is
+        # meaningless -- the viewer never looks at it, and creators routinely
+        # upload maps with alpha 0 everywhere. The browser reads the pixels
+        # back through a 2D canvas, which premultiplies and so zeroes RGB
+        # wherever alpha is 0, collapsing the whole prim to a point. Strip
+        # it here so what the browser sees is exactly the RGB the map holds.
+        im.convert("RGB").save(out, format="PNG", optimize=True)
+    elif alpha is not None and alpha.getextrema()[0] < 255:
         im.save(out, format="PNG", optimize=True)
     elif format == "webp":
         try:
@@ -3893,8 +3996,11 @@ def parse_texture_edge(path, default=MAX_TEXTURE_EDGE):
 def parse_texture_params(path, default_edge=MAX_TEXTURE_EDGE):
     """Extract (?edge=, ?format=) from a /texture/<uuid> request path.
 
-    format is 'webp' only when explicitly requested; anything else means the
-    legacy auto behavior (PNG for alpha, JPEG otherwise). Kept separate from
+    format is 'webp' or 'sculpt' only when explicitly requested; anything else
+    means the legacy auto behavior (PNG for alpha, JPEG otherwise). 'sculpt'
+    is what the browser asks for when the bytes are a sculpt map rather than
+    a surface texture: lossless, alpha stripped (see _encode_for_browser).
+    Kept separate from
     the cache key normalization in serve_texture so unit tests can cover
     parsing without touching the network.
     """
@@ -3909,8 +4015,8 @@ def parse_texture_params(path, default_edge=MAX_TEXTURE_EDGE):
             except ValueError:
                 edge = default_edge
         elif part.startswith("format="):
-            if part[7:].lower() == "webp":
-                fmt = "webp"
+            if part[7:].lower() in ("webp", "sculpt"):
+                fmt = part[7:].lower()
     return edge, fmt
 
 
@@ -3944,9 +4050,68 @@ def unpack_transform(packed):
     return None
 
 
+def parse_viewer_time(data, pos):
+    """Parse SimulatorViewerTimeMessage's TimeInfo block (wire order per
+    scripts/messages/message_template.msg): UsecSinceStart(U64),
+    SecPerDay(U32), SecPerYear(U32), SunDirection(3xF32), SunPhase(F32),
+    SunAngVelocity(3xF32, unused here so left unparsed).
+    """
+    pos += 8    # UsecSinceStart
+    sec_per_day = struct.unpack_from("<I", data, pos)[0]; pos += 4
+    pos += 4    # SecPerYear
+    sun_dir = struct.unpack_from("<fff", data, pos); pos += 12
+    sun_phase = struct.unpack_from("<f", data, pos)[0]; pos += 4
+    return {"direction": list(sun_dir), "phase": sun_phase, "secPerDay": sec_per_day}
+
+
+def parse_region_handshake_terrain(data, pos):
+    """Parse the ground-texture tail of RegionHandshake's RegionInfo block.
+
+    Picks up exactly where _handle_region_handshake's own parsing (RegionFlags
+    through WaterHeight) leaves off. Field order follows LLViewerRegion::
+    unpackRegionHandshake() (indra/newview/llviewerregion.cpp): BillableFactor,
+    CacheID, then TerrainDetail0-3 (UUID x4), TerrainStartHeight00/01/10/11
+    (F32 x4), TerrainHeightRange00/01/10/11 (F32 x4). LLVLComposition's corner
+    enum maps SOUTHWEST=0 (wire "00"), SOUTHEAST=1 ("01"), NORTHWEST=2 ("10"),
+    NORTHEAST=3 ("11"), so the returned start/range arrays are [SW, SE, NW, NE].
+    A zero/unset slot is substituted with the matching DEFAULT_TERRAIN_TEXTURE_IDS
+    entry, same as the real viewer's own per-slot fallback -- a region that
+    only configures slot 0 is a common, valid case, not "no terrain data".
+
+    Returns (terrain_dict_or_None, error_or_None). None only for a packet too
+    short for this tail (or an old/nonstandard sim that never included it) --
+    reported as an error string for the caller to log, with no exception
+    raised, so the region message still goes out with just water height and
+    the client keeps its placeholder ground.
+    """
+    try:
+        pos += 4    # BillableFactor
+        pos += 16   # CacheID
+        detail_ids = []
+        for _ in range(4):
+            detail_ids.append(bytes_to_uuid(data[pos:pos + 16])); pos += 16
+        start_height = list(struct.unpack_from("<ffff", data, pos)); pos += 16
+        height_range = list(struct.unpack_from("<ffff", data, pos)); pos += 16
+    except (struct.error, IndexError, ValueError) as e:
+        # ValueError: bytes_to_uuid on a short slice past a truncated buffer
+        # (Python slicing itself never raises -- a too-short packet just
+        # yields a too-short bytes object, caught here instead of at the
+        # slice). Whatever the cause, this must never escape: the caller
+        # still has to send the region message (sim name, water height) it
+        # already parsed before calling this.
+        return None, str(e)
+    detail_ids = [d if d != ZERO_UUID_STR else DEFAULT_TERRAIN_TEXTURE_IDS[i]
+                  for i, d in enumerate(detail_ids)]
+    return {
+        "textureIds": detail_ids,
+        "startHeight": start_height,   # [SW, SE, NW, NE]
+        "heightRange": height_range,   # [SW, SE, NW, NE]
+    }, None
+
+
 async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"):
     edge = max(128, min(MAX_TEXTURE_EDGE, edge))
-    if format != "webp":
+    if format not in ("webp", "sculpt"):
         format = "auto"
     cache_key = (texture_id, edge, format)
     png = _mem_cache_get(TEXTURE_PNG_CACHE, cache_key, TEXTURE_CACHE_MAX_ENTRIES)
@@ -4153,13 +4318,14 @@ def _mcp_tool_defs():
         },
         {
             "name": "list_objects",
-            "description": "List objects the bridge has received from the sim (localId, fullId, name, shape, pos).",
+            "description": "List objects the bridge has received from the sim (localId, fullId, name, shape, scale, pos, isMesh, sculptId, parentId).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "max": {"type": "integer", "description": "Max objects to return (default 50, cap 500)."},
                     "avatars_only": {"type": "boolean", "description": "Only return avatar objects."},
-                    "name_filter": {"type": "string", "description": "Case-insensitive substring on the object name."},
+                    "name_filter": {"type": "string", "description": "Case-insensitive substring on the object name. Names are only known once something has been touched/selected in-world -- most objects have none, so this often matches nothing even for a real object; try max_scale instead."},
+                    "max_scale": {"type": "number", "description": "Only objects whose largest scale axis (meters) is at most this. Good for finding small things (animesh critters, decorations) in a large scene by size instead of name."},
                 },
             },
         },
@@ -4312,6 +4478,18 @@ async def _mcp_call_tool(name, args):
             max_n = 50
         avatars_only = bool(args.get("avatars_only", False))
         filt = (args.get("name_filter") or "").lower()
+        # Object names come from ObjectProperties, which the sim only sends
+        # once something is touched/selected -- on a scene nobody has poked
+        # yet, every object's name is None, so name_filter alone cannot find
+        # an unclicked object no matter what word is tried. max_scale exists
+        # for exactly that gap: pick out small objects (an animesh bird, a
+        # decoration) by size instead, since scale always arrives with the
+        # object itself.
+        max_scale = args.get("max_scale")
+        try:
+            max_scale = float(max_scale) if max_scale is not None else None
+        except (TypeError, ValueError):
+            max_scale = None
         avatar_anims = getattr(s, "avatar_anims", None) or {}
         object_anims = getattr(s, "object_anims", None) or {}
         out = []
@@ -4320,6 +4498,9 @@ async def _mcp_call_tool(name, args):
                 continue
             if filt and filt not in str(o.get("name", "")).lower():
                 continue
+            scale = o.get("scale")
+            if max_scale is not None and (not scale or max(scale) > max_scale):
+                continue
             fid = o.get("fullId")
             playing = (avatar_anims.get(fid) or object_anims.get(fid)) if fid else None
             out.append({
@@ -4327,9 +4508,13 @@ async def _mcp_call_tool(name, args):
                 "fullId": o.get("fullId"),
                 "name": o.get("name"),
                 "shape": o.get("shape"),
+                "scale": list(scale) if scale else None,
                 "pos": list(o["pos"]) if o.get("pos") else None,
                 "isAvatar": bool(o.get("isAvatar")),
                 "isSelf": bool(o.get("isSelf")),
+                "isMesh": bool(o.get("isMesh")),
+                "sculptId": o.get("sculptId"),
+                "parentId": o.get("parentId") or None,
                 "spinning": _mcp_is_spinning(o),
                 "texAnim": _mcp_is_tex_animated(o),
                 "playingAnims": len(playing or []),

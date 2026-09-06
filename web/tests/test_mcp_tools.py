@@ -304,6 +304,29 @@ class ListObjectsFlagsTest(unittest.TestCase):
         finally:
             bridge.LAST_LOGGED_IN_SESSION = old
 
+    def test_max_scale_filters_by_largest_axis(self):
+        # A scene search by name only works once something has been
+        # touched/selected (see list_objects's own tool description) -- most
+        # objects never have a name, so finding an unclicked small object
+        # (an animesh critter, a decoration) has to go by size instead.
+        objects = {
+            1: {"localId": 1, "fullId": "a", "shape": "mesh", "pos": [0, 0, 0],
+                "isAvatar": False, "scale": [0.3, 0.2, 0.15]},   # small
+            2: {"localId": 2, "fullId": "b", "shape": "box", "pos": [0, 0, 0],
+                "isAvatar": False, "scale": [5.0, 5.0, 3.0]},    # large
+            3: {"localId": 3, "fullId": "c", "shape": "sculpt", "pos": [0, 0, 0],
+                "isAvatar": False},                              # no scale at all
+        }
+        old = bridge.LAST_LOGGED_IN_SESSION
+        bridge.LAST_LOGGED_IN_SESSION = make_session(objects=objects)
+        try:
+            text, is_error = asyncio.run(bridge._mcp_call_tool("list_objects", {"max_scale": 1.0}))
+            self.assertFalse(is_error, text)
+            ids = {o["localId"] for o in json.loads(text)["objects"]}
+            self.assertEqual(ids, {1})
+        finally:
+            bridge.LAST_LOGGED_IN_SESSION = old
+
 
 class ListAnimationsTest(unittest.TestCase):
     def test_all_targets(self):

@@ -27,6 +27,11 @@
   #hud { position: absolute; top: 10px; left: 10px; font-size: 12px; color: #cde; background: rgba(0,0,0,.35); padding: 8px 10px; border-radius: 6px; pointer-events: none; display: none; min-width: 320px; }
   #hud b { color: #fff; }
   #hud-stats { font-size: 11px; color: #8fb; margin-top: 4px; }
+  /* Hidden until real sun data exists to draw (see applySunUpdate) -- this
+     server may never send any, same as the digital Time: readout beside it
+     in #hud-stats, so both default to absent rather than a fake/frozen face. */
+  #hud-clock { margin-top: 4px; background: rgba(10,15,20,0.55); border: 1px solid rgba(255,224,138,0.35); border-radius: 50%; }
+  #hud-clock[hidden] { display: none; }
   #hud-render { font-size: 13px; color: #cde; margin-top: 3px; font-family: monospace; letter-spacing: 0.5px; }
   #hud-compass { position: relative; width: max-content; margin-top: 2px; font-family: monospace; }
   #compass-tape { display: block; background: rgba(10,15,20,0.55); border: 1px solid rgba(100,160,200,0.25); border-radius: 4px; }
@@ -157,6 +162,11 @@
     <span id="draw-distance-value">128m</span>
   </div>
   <div id="hud-stats">Objs: 0 | Avatars: 0</div>
+  <!-- Own element, not nested in #hud-stats: that div's content is replaced
+       wholesale via innerHTML on every stats refresh (see updateHudStats),
+       which would tear down and recreate this canvas (and its 2D context)
+       every tick for no reason. -->
+  <canvas id="hud-clock" width="34" height="34" hidden></canvas>
   <div id="hud-render">RENDER —</div>
   <div id="hud-compass"><canvas id="compass-tape" width="110" height="20"></canvas><span id="hud-hdg">—</span></div>
 </div>
@@ -241,6 +251,6 @@
 <div id="version-badge" style="position: absolute; top: 10px; right: 10px; font-size: 11px; color: #9bb; background: rgba(10,15,20,0.7); border: 1px solid rgba(100,160,200,0.25); padding: 4px 8px; border-radius: 4px; pointer-events: none; z-index: 100; font-family: monospace;">
 </div>
 
-<script type="module" src="app.js?v=100.53"></script>
+<script type="module" src="app.js?v=100.61"></script>
 </body>
 </html>

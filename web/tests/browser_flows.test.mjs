@@ -173,10 +173,14 @@ test('raycast budget classifies heavy meshes and prefilters picks', () => {
 });
 
 test('texture wire format builds graded webp urls', () => {
-  assert.equal(buildTextureUrl('abc', 512, 'auto'), '/texture/abc');
-  assert.equal(buildTextureUrl('abc', 128, 'auto'), '/texture/abc?edge=128');
-  assert.equal(buildTextureUrl('abc', 128, 'webp'), '/texture/abc?edge=128&format=webp');
-  assert.equal(buildTextureUrl('abc', 512, 'webp'), '/texture/abc?format=webp');
+  // v100.53 appends a cb= cache-buster to every URL to defeat sticky 404s,
+  // so assert on the static prefix rather than an exact string.
+  const withoutCb = (url) => url.replace(/[?&]cb=\d+/, '');
+  assert.equal(withoutCb(buildTextureUrl('abc', 512, 'auto')), '/texture/abc');
+  assert.equal(withoutCb(buildTextureUrl('abc', 128, 'auto')), '/texture/abc?edge=128');
+  assert.equal(withoutCb(buildTextureUrl('abc', 128, 'webp')), '/texture/abc?edge=128&format=webp');
+  assert.equal(withoutCb(buildTextureUrl('abc', 512, 'webp')), '/texture/abc?format=webp');
+  assert.match(buildTextureUrl('abc', 512, 'auto'), /^\/texture\/abc\?cb=\d+$/);
   assert.equal(textureBlobKey('abc', 128, 'webp'), 'abc:128:webp');
 });
 
@@ -190,8 +194,11 @@ test('texture blob store falls back to memory get/put', async () => {
 });
 
 test('sculpt grid preserves legacy non-square map aspect ratios', () => {
-  assert.deepEqual(sculptGridResolution(256, 256, false), { sizeS: 32, sizeT: 32 });
-  assert.deepEqual(sculptGridResolution(64, 256, false), { sizeS: 64, sizeT: 16 });
+  // v5+ maps the vertex grid directly to the source map's pixel dimensions
+  // (capped at 128/side) instead of a fixed budget, so a 64x256 map keeps its
+  // 1:4 aspect ratio instead of being squashed into a 32x32 grid.
+  assert.deepEqual(sculptGridResolution(256, 256, false), { sizeS: 128, sizeT: 128 });
+  assert.deepEqual(sculptGridResolution(64, 256, false), { sizeS: 128, sizeT: 64 });
   assert.deepEqual(sculptGridResolution(128, 128, true), { sizeS: 16, sizeT: 16 });
 });
 

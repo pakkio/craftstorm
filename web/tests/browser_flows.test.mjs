@@ -669,6 +669,10 @@ const runChat = (text, key = 'Enter') => {
     send: (m) => sent.push(m),
     addChatLine: (who, msg) => lines.push(`${who}: ${msg}`),
     addImLine: (_a, msg, _b, label) => lines.push(`IM->${label}: ${msg}`),
+    // The /im branch consults the live session table (module-scope
+    // `imSessions` in app.js) to reply inside an open session; the harness
+    // has no sessions, so it must provide the empty table itself.
+    imSessions: new Map(),
     LANDMARKS: [{ name: 'Plaza' }],
     regionSize: [256, 256],
     terrainHeightAt: () => 20,

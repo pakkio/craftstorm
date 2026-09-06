@@ -781,6 +781,8 @@ class Session:
         self.last_name = None
         self.display_name = None  # current display name, if ever changed via set_display_name
         self.get_display_names_url = None
+        self.provision_voice_url = None    # WebRTC voice (wolfvoice via sim relay)
+        self.voice_signaling_url = None
         self.display_names = {}            # agent uuid -> display name
         self._pending_display_names = set()
         self._display_name_task = None
@@ -937,6 +939,7 @@ class Session:
             "type": "login_ok",
             "firstName": result.get("first_name", first),
             "lastName": result.get("last_name", last),
+            "agentId": self.agent_id,
             "region": result.get("region_x", ""),
             "startPos": result.get("start_location", ""),
             "regionSize": region_size,
@@ -955,7 +958,8 @@ class Session:
         if seed_cap:
             asyncio.ensure_future(self._negotiate_caps(seed_cap))
 
-    CAPS_WANTED = ("GetTexture", "SetDisplayName", "GetDisplayNames", "GetMesh", "GetMesh2", "ViewerAsset")
+    CAPS_WANTED = ("GetTexture", "SetDisplayName", "GetDisplayNames", "GetMesh", "GetMesh2", "ViewerAsset",
+                   "ProvisionVoiceAccountRequest", "VoiceSignalingRequest")
 
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
@@ -995,10 +999,16 @@ class Session:
                 self.set_display_name_url = found.get("SetDisplayName")
                 self.get_display_names_url = found.get("GetDisplayNames")
                 self.get_mesh_url = found.get("GetMesh2") or found.get("GetMesh") or found.get("ViewerAsset")
+                self.provision_voice_url = found.get("ProvisionVoiceAccountRequest")
+                self.voice_signaling_url = found.get("VoiceSignalingRequest")
                 _log(f"capabilities: GetTexture={bool(self.get_texture_url)} GetMesh={bool(self.get_mesh_url)} "
-                     f"SetDisplayName={bool(self.set_display_name_url)} GetDisplayNames={bool(self.get_display_names_url)}")
+                      f"SetDisplayName={bool(self.set_display_name_url)} GetDisplayNames={bool(self.get_display_names_url)} "
+                      f"Voice={bool(self.provision_voice_url and self.voice_signaling_url)}")
                 if self.get_display_names_url and self._pending_display_names:
                     asyncio.ensure_future(self._resolve_display_names())
+                await self.to_browser({"type": "voice_caps",
+                                       "provision": bool(self.provision_voice_url),
+                                       "signaling": bool(self.voice_signaling_url)})
                 return
             if retry_after is None:
                 _log("CAPS negotiation: sim answered 200 but offered none of the requested capabilities")
@@ -1120,7 +1130,55 @@ class Session:
             self.display_names.pop(self.agent_id, None)
             self.queue_display_name(self.agent_id)
         await self.to_browser({"type": "display_name_result", "ok": ok,
-                                "message": "" if ok else f"sim returned HTTP {status}"})
+                                 "message": "" if ok else f"sim returned HTTP {status}"})
+
+    def _cap_post_blocking(self, cap_url, body_xml):
+        # Generic LLSD-XML capability POST (voice provision/signaling).
+        # Returns (http status, raw bytes). Runs in an executor, like the rest.
+        data = body_xml.encode("utf-8") if isinstance(body_xml, str) else (body_xml or b"")
+        parsed = urllib.parse.urlsplit(cap_url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        conn = http.client.HTTPConnection(parsed.hostname, port, timeout=20)
+        conn.request("POST", path, body=data, headers={"Content-Type": "application/llsd+xml"})
+        resp = conn.getresponse()
+        payload = resp.read()
+        status = resp.status
+        conn.close()
+        return status, payload
+
+    async def voice_cap(self, req_id, cap, body):
+        # Browser -> sim voice capability proxy for WebRTC voice. The browser
+        # builds LLSD-XML (the sim parses it with OSDParser.DeserializeLLSDXml)
+        # and parses the LLSD-XML reply itself; this bridge only carries the
+        # bytes, so no voice session state lives here. Media flows browser <->
+        # wolfvoice directly and never touches this process.
+        urls = {"ProvisionVoiceAccountRequest": self.provision_voice_url,
+                "VoiceSignalingRequest": self.voice_signaling_url}
+        cap_url = urls.get(cap)
+        if not cap_url:
+            await self.to_browser({"type": "voice_cap_response", "id": req_id,
+                                   "ok": False, "status": 0,
+                                   "message": f"grid has no {cap} capability"})
+            return
+        loop = asyncio.get_event_loop()
+        try:
+            status, payload = await loop.run_in_executor(
+                None, self._cap_post_blocking, cap_url, body or "")
+        except Exception as e:
+            _log(f"voice_cap {cap} request failed: {e}")
+            await self.to_browser({"type": "voice_cap_response", "id": req_id,
+                                   "ok": False, "status": 0, "message": str(e)})
+            return
+        try:
+            text = payload.decode("utf-8", "replace")
+        except Exception:
+            text = ""
+        _log(f"voice_cap {cap}: HTTP {status} ({len(payload)} bytes)")
+        await self.to_browser({"type": "voice_cap_response", "id": req_id,
+                               "ok": 200 <= status < 300, "status": status, "body": text})
 
     async def _handshake(self):
         _log(f"handshake UseCircuitCode->{self.sim_host} circuit {self.circuit_code}")
@@ -1561,6 +1619,9 @@ class Session:
         _log(f"movement complete pos=({x:.1f},{y:.1f},{z:.1f}) handle={self.region_handle}")
         self.cam_pos = [x, y, z]
         asyncio.ensure_future(self.to_browser({"type": "self_pos", "pos": [x, y, z]}))
+        # Voice positions are global metres (region origin + local), so the
+        # browser needs the handle too, not just the local position.
+        asyncio.ensure_future(self.to_browser({"type": "region_handle", "handle": self.region_handle}))
 
     def _handle_layer_data(self, data, pos):
         layer_type = data[pos]; pos += 1
@@ -4966,6 +5027,10 @@ async def dispatch(session: Session, cmd: dict):
         if name:
             _log(f"dispatch set_display_name '{name}'")
             await session.set_display_name(name)
+    elif t == "voice_cap":
+        # WebRTC voice signaling proxy: {id, cap, body (LLSD-XML)}. Reply comes
+        # back as voice_cap_response with the same id.
+        await session.voice_cap(cmd.get("id"), cmd.get("cap", ""), cmd.get("body", ""))
     elif t == "move":
         session.keys = int(cmd.get("keys", 0))
         session.yaw = float(cmd.get("yaw", 0.0))

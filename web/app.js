@@ -13,6 +13,7 @@ import { texAnimFrame, isTexAnimActive, texAnimFaceIndices } from './assets/text
 import { sampleJoint, blendRotations, blendPositions } from './assets/anim_clip.js';
 import { createAnimTarget, reconcileTracks, jointContributors, targetJoints } from './assets/anim_state.js';
 import { BridgeClient } from './runtime/bridge_client.js';
+import { VoiceClient } from './voice/voice_client.js';
 import { parseChatCommand } from './input/chat_commands.js';
 import { createImPanel } from './ui/im_panel.js';
 import { createObjectRegistry } from './scene/object_registry.js';
@@ -24,7 +25,7 @@ import { sculptGridResolution } from './assets/sculpt_grid.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.76 (2026-09-06) - sea: animated shader water with fresnel, sun glint and shoreline fade';
+const APP_BUILD = 'v100.80 (2026-09-06) - WebRTC voice via wolfvoice: join/mute/roster';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -5020,6 +5021,10 @@ const bridge = new BridgeClient({
     console.log('[craftstorm] websocket closed', ev.code, ev.reason);
     const wasLoggedIn = loggedIn;
     loggedIn = false;
+    // Media cannot survive the signaling path going away; drop the call
+    // silently (reconnect re-provisions on demand, same as Firestorm).
+    if (voiceClient && voiceClient.state !== 'off') voiceClient.stop();
+    refreshVoiceUI();
     if (!wasLoggedIn && !reconnectTimer) setLoginInProgress(false);
     if (wasLoggedIn) scheduleBridgeReconnect();
   },
@@ -5399,6 +5404,23 @@ function handleBridgeMessage(msg) {
       setLoginInProgress(false);
       onLoggedIn(msg);
       break;
+    case 'voice_caps':
+      voiceCaps = { provision: !!msg.provision, signaling: !!msg.signaling };
+      console.log(`[voice] region caps: provision=${voiceCaps.provision} signaling=${voiceCaps.signaling}`);
+      refreshVoiceUI();
+      break;
+    case 'voice_cap_response':
+      voiceClient?.onCapResponse(msg);
+      break;
+    case 'region_handle': {
+      const h = Number(msg.handle);
+      if (Number.isFinite(h) && h > 0 && h !== voiceRegionHandle) {
+        voiceRegionHandle = h;
+        // New region = new room server-side; re-provision a live call.
+        if (voiceClient?.isConnected()) voiceClient.rejoin().catch(() => {});
+      }
+      break;
+    }
     case 'error':
       setLoginInProgress(false);
       setLoginStatus(msg.message || 'login failed');
@@ -5795,6 +5817,12 @@ function onLoggedIn(msg) {
   selectedSex = getSelectedSex();
   rebuildSelfAvatar(selectedSex, false);
   selfChatName = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
+  if (msg.agentId) {
+    selfAgentId = msg.agentId;
+    if (voiceClient) voiceClient.deps.selfId = selfAgentId;
+  }
+  if (!voiceClient) voiceClient = makeVoiceClient();
+  refreshVoiceUI();
   if (Array.isArray(msg.regionSize) && msg.regionSize.length >= 2) {
     regionSize = [Number(msg.regionSize[0]) || 256, Number(msg.regionSize[1]) || 256];
     // Region extent remaps the water depth texture: repaint stored patches
@@ -5924,6 +5952,132 @@ if (dictateBtn) {
     });
   }
 }
+
+// --------------------------------------------------------------------
+// WebRTC voice — OpenSim native voice through wolfvoice, the same room
+// Firestorm users are in. Signaling rides the bridge's voice_cap proxy;
+// media flows browser <-> wolfvoice directly. See voice/voice_client.js.
+// --------------------------------------------------------------------
+let voiceCaps = { provision: false, signaling: false };
+let voiceRegionHandle = 0;
+let selfAgentId = '';
+let voiceClient = null;
+let announcedVoiceFail = '';
+const voiceBtn = document.getElementById('voice-btn');
+const micBtn = document.getElementById('mic-btn');
+const voiceRosterEl = document.getElementById('voice-roster');
+
+function makeVoiceClient() {
+  const vc = new VoiceClient({
+    send,
+    capsAvailable: () => loggedIn && voiceCaps.provision && voiceCaps.signaling,
+    getAvatarSimPos: () => threeToSim(playerPos),
+    getYaw: () => yawEuler,
+    getCameraSimPos: () => (typeof camera !== 'undefined' ? threeToSim(camera.position) : null),
+    getRegionHandle: () => voiceRegionHandle,
+    getDisplayName: (uuid) => displayNames.get(uuid) || null,
+    selfId: selfAgentId,
+    onState: () => refreshVoiceUI(),
+  });
+  return vc;
+}
+
+function refreshVoiceUI() {
+  if (!voiceBtn) return;
+  const vc = voiceClient;
+  const st = vc ? vc.state : 'off';
+  const canVoice = loggedIn && voiceCaps.provision && voiceCaps.signaling;
+  if (st === 'joining') {
+    voiceBtn.disabled = true;
+    voiceBtn.textContent = '🎤 Voice…';
+    voiceBtn.title = 'Joining voice…';
+  } else if (st === 'on') {
+    voiceBtn.disabled = false;
+    voiceBtn.textContent = '🎤 Voice: on';
+    voiceBtn.title = 'Leave voice';
+  } else if (st === 'failed') {
+    voiceBtn.disabled = false;
+    voiceBtn.textContent = '🎤 Voice: retry';
+    voiceBtn.title = vc.failMessage || 'Voice failed';
+    if (vc.failMessage && announcedVoiceFail !== vc.failMessage) {
+      announcedVoiceFail = vc.failMessage;
+      addChatLine('System', `Voice: ${vc.failMessage}`);
+    }
+  } else {
+    voiceBtn.disabled = !canVoice;
+    voiceBtn.textContent = '🎤 Voice';
+    voiceBtn.title = canVoice
+      ? 'Join spatial voice (same room as Firestorm users)'
+      : (loggedIn ? 'This region did not grant voice capabilities' : 'Log in to use voice');
+  }
+  if (micBtn) {
+    const show = st === 'on';
+    micBtn.style.display = show ? '' : 'none';
+    if (show) {
+      micBtn.textContent = vc.micMuted ? '🔇 Mic off' : '🎙 Mic on';
+      micBtn.title = vc.micMuted ? 'Unmute microphone' : 'Mute microphone';
+    }
+  }
+  renderVoiceRoster();
+}
+
+function renderVoiceRoster() {
+  if (!voiceRosterEl) return;
+  const vc = voiceClient;
+  const peers = (vc && vc.state === 'on') ? vc.getPeers() : [];
+  voiceRosterEl.style.display = peers.length ? 'block' : 'none';
+  voiceRosterEl.textContent = '';
+  if (!peers.length) return;
+  const title = document.createElement('div');
+  title.className = 'voice-roster-title';
+  title.textContent = `Voice (${peers.length}) — click a name to mute/unmute`;
+  voiceRosterEl.appendChild(title);
+  for (const p of peers) {
+    const row = document.createElement('div');
+    row.className = 'voice-peer' + (p.speaking ? ' speaking' : '') + (p.muted ? ' muted' : '');
+    const dot = document.createElement('span');
+    dot.className = 'voice-dot';
+    dot.textContent = '●';
+    const nm = document.createElement('span');
+    nm.className = 'voice-name';
+    nm.textContent = p.isSelf ? `${p.name} (you)` : p.name;
+    const lvl = document.createElement('span');
+    lvl.className = 'voice-level';
+    lvl.textContent = p.muted ? 'muted' : '▮'.repeat(Math.max(1, Math.min(5, Math.round(p.level * 5))));
+    row.append(dot, nm, lvl);
+    row.title = p.muted ? 'Unmute' : 'Mute';
+    row.addEventListener('click', () => voiceClient?.setPeerMuted(p.agentId, !p.muted));
+    voiceRosterEl.appendChild(row);
+  }
+}
+
+if (voiceBtn) {
+  voiceBtn.addEventListener('click', async () => {
+    if (!voiceClient) voiceClient = makeVoiceClient();
+    if (voiceClient.state === 'on') {
+      await voiceClient.stop();
+    } else if (voiceClient.state !== 'joining') {
+      if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+        addChatLine('System', 'Voice needs microphone access: open the viewer over HTTPS (or localhost).');
+        return;
+      }
+      await voiceClient.start();
+    }
+    refreshVoiceUI();
+  });
+}
+
+if (micBtn) {
+  micBtn.addEventListener('click', () => voiceClient?.toggleMic());
+}
+
+// Mic activity dot on the mic button, twice a second. Cheap: one RMS read.
+setInterval(() => {
+  if (voiceClient?.state === 'on' && micBtn && !voiceClient.micMuted) {
+    const lvl = voiceClient.getMicLevel();
+    micBtn.style.opacity = (lvl !== null && lvl > 0.25) ? '1' : '0.75';
+  }
+}, 500);
 
 // Named places in this world (sim coordinates, spawn-safe heights). Bare /tp
 // lists them. Matching is case-insensitive: exact name/alias first, then

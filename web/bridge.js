@@ -596,7 +596,8 @@ function readCstring(b, p) {
 // --------------------------------------------------------------------------
 // The bridge's per-browser session: XML-RPC login + one UDP circuit
 // --------------------------------------------------------------------------
-const CAPS_WANTED = ['GetTexture', 'SetDisplayName', 'GetMesh', 'GetMesh2', 'ViewerAsset'];
+const CAPS_WANTED = ['GetTexture', 'SetDisplayName', 'GetMesh', 'GetMesh2', 'ViewerAsset',
+  'ProvisionVoiceAccountRequest', 'VoiceSignalingRequest'];
 
 class Session {
   constructor(ws) {
@@ -615,6 +616,9 @@ class Session {
     this.getTextureUrl = null;
     this.getMeshUrl = null;
     this.setDisplayNameUrl = null;
+    this.provisionVoiceUrl = null; // WebRTC voice (wolfvoice via sim relay)
+    this.voiceSignalingUrl = null;
+    this.regionHandle = 0; // from AgentMovementComplete; voice needs it for global coords
     this.firstName = null;
     this.lastName = null;
     this.displayName = null; // current display name, if ever changed via set_display_name
@@ -733,6 +737,7 @@ class Session {
       type: 'login_ok',
       firstName: result.first_name || first,
       lastName: result.last_name || last,
+      agentId: this.agentId,
       region: result.region_x || '',
       startPos: result.start_location || '',
     });
@@ -784,7 +789,10 @@ class Session {
         this.getTextureUrl = found.GetTexture;
         this.setDisplayNameUrl = found.SetDisplayName;
         this.getMeshUrl = found.GetMesh2 || found.GetMesh || found.ViewerAsset;
-        _log(`capabilities: GetTexture=${!!this.getTextureUrl} GetMesh=${!!this.getMeshUrl} SetDisplayName=${!!this.setDisplayNameUrl}`);
+        this.provisionVoiceUrl = found.ProvisionVoiceAccountRequest;
+        this.voiceSignalingUrl = found.VoiceSignalingRequest;
+        _log(`capabilities: GetTexture=${!!this.getTextureUrl} GetMesh=${!!this.getMeshUrl} SetDisplayName=${!!this.setDisplayNameUrl} Voice=${!!(this.provisionVoiceUrl && this.voiceSignalingUrl)}`);
+        await this.toBrowser({ type: 'voice_caps', provision: !!this.provisionVoiceUrl, signaling: !!this.voiceSignalingUrl });
         return;
       }
       if (retryAfter === null) {
@@ -836,6 +844,35 @@ class Session {
     _log(`set_display_name '${oldName}' -> '${newName}': HTTP ${status}`);
     if (ok) this.displayName = newName;
     await this.toBrowser({ type: 'display_name_result', ok, message: ok ? '' : `sim returned HTTP ${status}` });
+  }
+
+  // Browser -> sim voice capability proxy for WebRTC voice (see bridge.py
+  // Session.voice_cap). The browser builds/parses the LLSD-XML; this only
+  // carries the bytes. Media flows browser <-> wolfvoice directly.
+  async voiceCap(id, cap, body) {
+    const urls = {
+      ProvisionVoiceAccountRequest: this.provisionVoiceUrl,
+      VoiceSignalingRequest: this.voiceSignalingUrl,
+    };
+    const capUrl = urls[cap];
+    if (!capUrl) {
+      await this.toBrowser({ type: 'voice_cap_response', id, ok: false, status: 0, message: `grid has no ${cap} capability` });
+      return;
+    }
+    try {
+      const { hostname, port, path: reqPath } = resolveRequestTarget(capUrl);
+      const resp = await httpRequest({
+        hostname, port, path: reqPath, method: 'POST', body: body || '',
+        headers: { 'Content-Type': 'application/llsd+xml' }, timeoutMs: 20000,
+      });
+      const text = (resp.data || Buffer.alloc(0)).toString('utf8');
+      const ok = resp.status >= 200 && resp.status < 300;
+      _log(`voice_cap ${cap}: HTTP ${resp.status} (${(resp.data || []).length} bytes)`);
+      await this.toBrowser({ type: 'voice_cap_response', id, ok, status: resp.status, body: text });
+    } catch (e) {
+      _log(`voice_cap ${cap} request failed: ${e}`);
+      await this.toBrowser({ type: 'voice_cap_response', id, ok: false, status: 0, message: String(e) });
+    }
   }
 
   async _handshake() {
@@ -1029,9 +1066,13 @@ class Session {
   _handleMovementComplete(data, pos) {
     pos += 16 + 16; // AgentID, SessionID
     const x = data.readFloatLE(pos), y = data.readFloatLE(pos + 4), z = data.readFloatLE(pos + 8);
-    _log(`movement complete pos=(${x.toFixed(1)},${y.toFixed(1)},${z.toFixed(1)})`);
+    // Position(12) + LookAt(12) then RegionHandle -- voice positions are global
+    // metres (region origin + local), so the browser needs the handle too.
+    this.regionHandle = Number(data.readBigUInt64LE(pos + 24));
+    _log(`movement complete pos=(${x.toFixed(1)},${y.toFixed(1)},${z.toFixed(1)}) handle=${this.regionHandle}`);
     this.camPos = [x, y, z];
     this.toBrowser({ type: 'self_pos', pos: [x, y, z] });
+    this.toBrowser({ type: 'region_handle', handle: this.regionHandle });
   }
 
   _handleLayerData(data, pos) {
@@ -2116,6 +2157,8 @@ async function dispatch(session, cmd) {
       _log(`dispatch set_display_name '${name}'`);
       await session.setDisplayName(name);
     }
+  } else if (t === 'voice_cap') {
+    await session.voiceCap(cmd.id, cmd.cap || '', cmd.body || '');
   } else if (t === 'move') {
     session.keys = parseInt(cmd.keys || 0, 10);
     session.yaw = Number(cmd.yaw || 0.0);

@@ -4610,6 +4610,15 @@ function stepAnimeshTargets(nowMs) {
 
 function handleBridgeMessage(msg) {
   switch (msg.type) {
+    case 'clear_cache':
+      if (confirm('The server requested a cache wipe. Clear all downloaded geometry and reload the page?')) {
+        Promise.resolve().then(() => indexedDB.databases ? indexedDB.databases() : []).then(dbs => {
+          for (const dbInfo of dbs) indexedDB.deleteDatabase(dbInfo.name);
+        }).catch(() => { 
+          indexedDB.deleteDatabase('craftstorm-geo');
+        }).finally(() => window.location.reload());
+      }
+      break;
     case 'login_ok':
       loggedIn = true;
       setLoginInProgress(false);

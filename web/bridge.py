@@ -4128,6 +4128,11 @@ def _mcp_is_tex_animated(obj):
 def _mcp_tool_defs():
     return [
         {
+            "name": "clear_cache",
+            "description": "Wipe all downloaded geometry, textures, animations, and mesh caches on the bridge and instruct the browser to clear its cache and reload.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
             "name": "bridge_status",
             "description": "Bridge process health: uptime, listener port, cache sizes and the live session summary (null when logged out).",
             "inputSchema": {"type": "object", "properties": {}},
@@ -4328,6 +4333,21 @@ async def _mcp_call_tool(name, args):
             if len(out) >= max_n:
                 break
         return json.dumps({"count": len(out), "objects": out}), False
+    if name == "clear_cache":
+        try:
+            import shutil
+            import os
+            for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR):
+                if os.path.exists(root):
+                    shutil.rmtree(root)
+            TEXTURE_PNG_CACHE.clear()
+            MESH_DATA_CACHE.clear()
+            ANIM_CLIP_CACHE.clear()
+        except Exception as e:
+            return f"error clearing bridge cache: {e}", True
+        if s is not None and s.alive:
+            await s.to_browser({"type": "clear_cache"})
+        return json.dumps({"cleared": True}), False
     if name == "send_chat":
         if s is None or not s.alive or not s.agent_id:
             return "not logged in: cannot send chat", True

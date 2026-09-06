@@ -3094,20 +3094,24 @@ def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_
     conn.close()
     if resp.status != 200:
         raise RuntimeError(f"GetTexture returned {resp.status}")
-    # See the module docstring: this grid's J2K textures can carry more
-    # components than Pillow's own reader supports, so decode via
-    # imagecodecs/OpenJPEG directly and keep only the leading RGB(A) planes.
-    arr = imagecodecs.jpeg2k_decode(raw)
-    if arr.ndim == 2:
-        im = Image.fromarray(arr, "L").convert("RGBA")
-    else:
-        n = arr.shape[2]
-        if n >= 4:
-            im = Image.fromarray(arr[:, :, :4], "RGBA")
-        elif n == 3:
-            im = Image.fromarray(arr[:, :, :3], "RGB").convert("RGBA")
+    import io
+    try:
+        arr = imagecodecs.jpeg2k_decode(raw)
+        if arr.ndim == 2:
+            im = Image.fromarray(arr, "L").convert("RGBA")
         else:
-            im = Image.fromarray(arr[:, :, 0], "L").convert("RGBA")
+            n = arr.shape[2]
+            if n >= 4:
+                im = Image.fromarray(arr[:, :, :4], "RGBA")
+            elif n == 3:
+                im = Image.fromarray(arr[:, :, :3], "RGB").convert("RGBA")
+            else:
+                im = Image.fromarray(arr[:, :, 0], "L").convert("RGBA")
+    except Exception as j2k_err:
+        try:
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+        except Exception:
+            raise j2k_err
     return _encode_for_browser(im, max_edge, format)
 
 

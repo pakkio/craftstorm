@@ -12,6 +12,7 @@ export function buildTextureUrl(textureId, edge, format) {
   const q = [];
   if (edge < 512) q.push(`edge=${edge}`);
   if (format === 'webp') q.push('format=webp');
+  q.push(`cb=${Date.now()}`); // bypass sticky 404s
   if (q.length) url += `?${q.join('&')}`;
   return url;
 }

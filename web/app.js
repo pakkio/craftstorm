@@ -16,6 +16,7 @@ import { BridgeClient } from './runtime/bridge_client.js';
 import { parseChatCommand } from './input/chat_commands.js';
 import { createImPanel } from './ui/im_panel.js';
 import { createObjectRegistry } from './scene/object_registry.js';
+import { sculptGridResolution } from './assets/sculpt_grid.js';
 
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
@@ -23,7 +24,7 @@ import { createObjectRegistry } from './scene/object_registry.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.40 (2026-09-06) - viewer-faithful anim blend+ease, smart rig parenting';
+const APP_BUILD = 'v100.47 (2026-09-06) - correct legacy sculpt aspect and floor bounds';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -165,10 +166,23 @@ const water = new THREE.Mesh(
 water.rotation.x = -Math.PI / 2;
 scene.add(water);
 
-// add distant sky dome rim to make sea horizon visible
-const skyRim = new THREE.Mesh(new THREE.CylinderGeometry(3000, 3000, 400, 32, 1, true),
-  new THREE.MeshBasicMaterial({ color: 0x87b9e8, side: THREE.DoubleSide, transparent: true, opacity: 0.35 }));
-skyRim.position.y = -50; scene.add(skyRim);
+// Smooth distant sky around the sea horizon. The old transparent 32-sided
+// cylinder was affected by distance fog, exposing each broad face as a pale
+// vertical band that looked like enormous rectangular clouds.
+const skyDome = new THREE.Mesh(
+  new THREE.SphereGeometry(2400, 64, 32),
+  new THREE.MeshBasicMaterial({
+    color: 0x87b9e8,
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    toneMapped: false,
+  })
+);
+skyDome.position.y = -50;
+skyDome.frustumCulled = false;
+skyDome.renderOrder = -100;
+scene.add(skyDome);
 
 let worldFloorY = 18; // fallback terrain guess, used only until real terrain patches arrive
 let waterHeight = 18; // sea level — comes from the region handshake, independent of terrain
@@ -184,7 +198,7 @@ function repositionGroundWater() {
   // hasn't streamed in yet, giving a plausible ground plane instead of a
   // hole showing bare sky/water.
   ground.position.y = minTerrainHeight === null ? worldFloorY + 0.8 : minTerrainHeight - 2;
-  skyRim.position.y = waterHeight - 60;
+  skyDome.position.y = waterHeight - 60;
 }
 repositionGroundWater();
 
@@ -2028,35 +2042,39 @@ const sculptGeoCache = new Map();
 const pendingSculptFetches = new Map();
 
 function buildSculptGeometry(imgData, width, height, sculptType, sculptFlags, scale, lod) {
-  const sizeS = lod ? 16 : 32;
-  const sizeT = lod ? 16 : 32;
+  // Preserve the source map's aspect ratio. A fixed 32x32 grid badly
+  // undersamples one axis of legacy 64x256 sculpt maps (the nearby boat is
+  // one), turning the intended hull into an oval.
+  const { sizeS, sizeT } = sculptGridResolution(width, height, lod);
   const sculptStitching = (sculptType || 1) & 0x07;
   const sculptInvert = !!(sculptFlags & 0x80);
   const sculptMirror = !!(sculptFlags & 0x40);
   const reverseHorizontal = sculptInvert ? !sculptMirror : sculptMirror;
 
-  const vertexCount = (sizeS + 1) * (sizeT + 1);
+  const vertexCount = sizeS * sizeT;
   const posArr = new Float32Array(vertexCount * 3);
   const uvArr = new Float32Array(vertexCount * 2);
-  const indexCount = sizeS * sizeT * 6;
+  const indexCount = (sizeS - 1) * (sizeT - 1) * 6;
   const indexArr = vertexCount > 65535 ? new Uint32Array(indexCount) : new Uint16Array(indexCount);
 
   let vIdx = 0;
-  for (let s = 0; s <= sizeS; s++) {
-    for (let t = 0; t <= sizeT; t++) {
+  for (let s = 0; s < sizeS; s++) {
+    for (let t = 0; t < sizeT; t++) {
       let revT = t;
-      if (reverseHorizontal) revT = sizeT - t;
+      if (reverseHorizontal) revT = sizeT - t - 1;
 
-      let x = Math.floor((revT / sizeT) * (width - 1));
-      let y = Math.floor((s / sizeS) * (height - 1));
+      // The official viewer intentionally maps the last sample to width or
+      // height and then applies the stitching rule below.
+      let x = Math.floor((revT / (sizeT - 1)) * width);
+      let y = Math.floor((s / (sizeS - 1)) * height);
 
       if (s === 0 && sculptStitching === 1) x = Math.floor(width / 2);
-      if (s === sizeS) {
+      if (y === height) {
         if (sculptStitching === 2) y = 0;
         else if (sculptStitching === 1) x = Math.floor(width / 2);
         else y = height - 1;
       }
-      if (t === sizeT) {
+      if (x === width) {
         if (sculptStitching === 1 || sculptStitching === 2 || sculptStitching === 4) x = 0;
         else x = width - 1;
       }
@@ -2076,27 +2094,28 @@ function buildSculptGeometry(imgData, width, height, sculptType, sculptFlags, sc
       posArr[vIdx * 3 + 1] = vy;
       posArr[vIdx * 3 + 2] = vz;
 
-      uvArr[vIdx * 2] = t / sizeT;
-      uvArr[vIdx * 2 + 1] = s / sizeS;
+      uvArr[vIdx * 2] = t / (sizeT - 1);
+      uvArr[vIdx * 2 + 1] = s / (sizeS - 1);
       vIdx++;
     }
   }
 
   let iIdx = 0;
-  for (let s = 0; s < sizeS; s++) {
-    for (let t = 0; t < sizeT; t++) {
-      const a = s * (sizeT + 1) + t;
+  const reverseTriangles = sculptMirror !== sculptInvert;
+  for (let s = 0; s < sizeS - 1; s++) {
+    for (let t = 0; t < sizeT - 1; t++) {
+      const a = s * sizeT + t;
       const b = a + 1;
-      const c = (s + 1) * (sizeT + 1) + t;
+      const c = (s + 1) * sizeT + t;
       const d = c + 1;
 
-      indexArr[iIdx++] = a;
-      indexArr[iIdx++] = c;
-      indexArr[iIdx++] = b;
-
-      indexArr[iIdx++] = b;
-      indexArr[iIdx++] = c;
-      indexArr[iIdx++] = d;
+      if (reverseTriangles) {
+        indexArr[iIdx++] = a; indexArr[iIdx++] = b; indexArr[iIdx++] = c;
+        indexArr[iIdx++] = b; indexArr[iIdx++] = d; indexArr[iIdx++] = c;
+      } else {
+        indexArr[iIdx++] = a; indexArr[iIdx++] = c; indexArr[iIdx++] = b;
+        indexArr[iIdx++] = b; indexArr[iIdx++] = c; indexArr[iIdx++] = d;
+      }
     }
   }
 
@@ -2123,7 +2142,7 @@ function buildSculptGeometry(imgData, width, height, sculptType, sculptFlags, sc
 // --------------------------------------------------------------------
 const GEO_DB_NAME = 'craftstorm-geo';
 const GEO_STORE = 'sculpts';
-const GEO_VERSION = 1;          // bump when buildSculptGeometry's output changes
+const GEO_VERSION = 2;          // v2 preserves non-square sculpt-map aspect ratios
 const GEO_MAX_AGE_MS = 7 * 86400 * 1000;
 let geoDbPromise = null;
 
@@ -2131,7 +2150,7 @@ function geoDb() {
   if (geoDbPromise) return geoDbPromise;
   geoDbPromise = new Promise((resolve) => {
     let req;
-    try { req = indexedDB.open(GEO_DB_NAME, 1); } catch { return resolve(null); }
+    try { req = indexedDB.open(GEO_DB_NAME, GEO_VERSION); } catch { return resolve(null); }
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(GEO_STORE)) db.createObjectStore(GEO_STORE);
@@ -2223,6 +2242,7 @@ function applySculptToMesh(mesh, sculptId, sculptType, sculptFlags, scale, lod =
     const cached = sculptGeoCache.get(cacheKey);
     disposeGeometry(mesh.geometry);
     mesh.geometry = cached.clone();
+    updateSpatialHash(mesh.userData._localId);
     return;
   }
 
@@ -2237,6 +2257,7 @@ function applySculptToMesh(mesh, sculptId, sculptType, sculptFlags, scale, lod =
       if (mesh.parent) {
         disposeGeometry(mesh.geometry);
         mesh.geometry = geo;
+        updateSpatialHash(mesh.userData._localId);
       }
       return;
     }
@@ -2270,6 +2291,9 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
         geoDbPut(k, geometryToRecord(geo));  // survives the next reload
         disposeGeometry(targetMesh.geometry);
         targetMesh.geometry = geo;
+        // The initial placeholder's AABB was cached during upsert. Refresh it
+        // now so a newly arrived sculpt path can actually become a floor.
+        updateSpatialHash(targetMesh.userData._localId);
       }
     };
     img.src = `/texture/${sculptId}`;
@@ -2573,6 +2597,7 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
       }
       disposeGeometry(targetMesh.geometry);
       targetMesh.geometry = geometry;
+      updateSpatialHash(targetMesh.userData._localId);
     });
   }
   targetMesh.userData._riggedHost = host;
@@ -3558,10 +3583,12 @@ function stepTextureAnims(t) {
         rec.base = { repeat: [sharedMap.repeat.x, sharedMap.repeat.y],
                      offset: [sharedMap.offset.x, sharedMap.offset.y],
                      rotation: sharedMap.rotation };
-        if (sharedMap.image && rec.tex.image !== sharedMap.image) {
-          rec.tex.image = sharedMap.image;
-          rec.tex.needsUpdate = true;
-        }
+      }
+      // Progressive texture loading replaces Texture.image in place, so a
+      // map-identity check alone leaves animated clones at their edge image.
+      if (sharedMap && sharedMap.image && rec.tex.image !== sharedMap.image) {
+        rec.tex.image = sharedMap.image;
+        rec.tex.needsUpdate = true;
       }
       if (rec.mat.transparent !== rec.sharedMat.transparent) {
         rec.mat.transparent = rec.sharedMat.transparent;
@@ -4025,6 +4052,34 @@ function killObject(localId) {
 // --------------------------------------------------------------------
 // Particles — Points based, driven by decoded PSBlock
 // --------------------------------------------------------------------
+let particleFallbackTexture = null;
+
+// Second Life's implicit particle texture is a soft circular sprite. Three's
+// untextured PointsMaterial is a hard square, so generate the equivalent
+// radial alpha map once for scripts that omit PSYS_SRC_TEXTURE.
+function getParticleFallbackTexture() {
+  if (particleFallbackTexture) return particleFallbackTexture;
+  const edge = 64, data = new Uint8Array(edge * edge * 4);
+  for (let y = 0; y < edge; y++) {
+    for (let x = 0; x < edge; x++) {
+      const dx = (x + 0.5) / edge * 2 - 1;
+      const dy = (y + 0.5) / edge * 2 - 1;
+      const radius = Math.sqrt(dx * dx + dy * dy);
+      // Bright centre, then a broad halo that disappears smoothly at its rim.
+      const halo = Math.max(0, Math.min(1, (1 - radius) / 0.72));
+      const alpha = Math.round(255 * halo * halo);
+      const i = (y * edge + x) * 4;
+      data[i] = data[i + 1] = data[i + 2] = 255;
+      data[i + 3] = alpha;
+    }
+  }
+  particleFallbackTexture = new THREE.DataTexture(data, edge, edge, THREE.RGBAFormat);
+  particleFallbackTexture.needsUpdate = true;
+  particleFallbackTexture.magFilter = THREE.LinearFilter;
+  particleFallbackTexture.minFilter = THREE.LinearFilter;
+  return particleFallbackTexture;
+}
+
 class SimpleParticles {
   constructor(parent, params) {
     this.parent = parent;
@@ -4051,18 +4106,18 @@ class SimpleParticles {
     this.vel = vel;
     this.age = age;
     this.pos = pos;
-    const tex = params.textureId ? loadTexture(params.textureId) : null;
+    const tex = params.textureId ? loadTexture(params.textureId) : getParticleFallbackTexture();
     const mat = new THREE.PointsMaterial({
       size: 0.25,
       transparent: true,
       opacity: 0.85,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
-      map: tex || null,
+      map: tex,
       vertexColors: false,
       sizeAttenuation: true,
     });
-    if (tex) mat.needsUpdate = true;
+    mat.needsUpdate = true;
     // color via material color; animate via opacity
     const sc = params.startColor || [1,1,1];
     mat.color.setRGB(sc[0], sc[1], sc[2]);
@@ -4140,10 +4195,54 @@ function ensureGenericParticles(localId, parentMesh) {
 // WebSocket bridge connection
 // --------------------------------------------------------------------
 let loggedIn = false;
+// A proxy or sleeping network can occasionally close an otherwise healthy
+// WebSocket.  The UDP session is then logged out by the bridge, so reconnect
+// using the normal login path and ask the grid for the avatar's last location
+// instead of dropping them back at the custom spawn coordinates.
+let lastLoginRequest = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let loginInProgress = false;
+const MAX_RECONNECT_ATTEMPTS = 3;
+
+function setLoginInProgress(inProgress) {
+  loginInProgress = inProgress;
+  if (typeof loginSubmitButton === 'undefined' || !loginSubmitButton) return;
+  loginSubmitButton.disabled = inProgress;
+  loginSubmitButton.textContent = inProgress ? 'Logging in…' : 'Log In';
+}
+
+function scheduleBridgeReconnect() {
+  if (!lastLoginRequest || reconnectTimer) return;
+  if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    setLoginInProgress(false);
+    setLoginStatus('Connection lost. Please try logging in again.');
+    return;
+  }
+  const attempt = ++reconnectAttempts;
+  const delayMs = attempt * 1000;
+  setLoginInProgress(true);
+  console.warn(`[craftstorm] bridge connection lost; reconnecting at Last Location (attempt ${attempt})`);
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    try {
+      await connectBridge();
+      send({ ...lastLoginRequest, startType: 'last' });
+      sendDrawDistance();
+    } catch (err) {
+      console.warn('[craftstorm] bridge reconnect failed', err);
+      scheduleBridgeReconnect();
+    }
+  }, delayMs);
+}
+
 const bridge = new BridgeClient({
   onClose: (ev) => {
     console.log('[craftstorm] websocket closed', ev.code, ev.reason);
+    const wasLoggedIn = loggedIn;
     loggedIn = false;
+    if (!wasLoggedIn && !reconnectTimer) setLoginInProgress(false);
+    if (wasLoggedIn) scheduleBridgeReconnect();
   },
 });
 
@@ -4332,6 +4431,13 @@ function buildAnimRig(meshData, skelData) {
   root.name = '_animRoot';
   const _pm = new THREE.Matrix4(), _lm = new THREE.Matrix4();
   const _p = new THREE.Vector3(), _q = new THREE.Quaternion(), _s = new THREE.Vector3();
+  // Create every bone first.  Asset joint order is not guaranteed to be
+  // parent-first, while bind-pose transforms refer to arbitrary parents.
+  names.forEach((name) => {
+    const bone = new THREE.Bone();
+    bone.name = name;
+    byName.set(name, bone);
+  });
   names.forEach((name, i) => {
     let p = joints[name] ? (joints[name].parent || null) : null, pIdx = -1;
     while (p) {
@@ -4340,8 +4446,7 @@ function buildAnimRig(meshData, skelData) {
       p = pj ? (pj.parent || null) : null;
     }
     const parentBone = pIdx >= 0 ? byName.get(names[pIdx]) : root;
-    const bone = new THREE.Bone();
-    bone.name = name;
+    const bone = byName.get(name);
     if (threeBind[i]) bone.userData.bindWorld = threeBind[i].clone();
     if (threeBind[i]) {
       if (pIdx >= 0 && threeBind[pIdx]) _pm.copy(threeBind[pIdx]).invert();
@@ -4359,7 +4464,6 @@ function buildAnimRig(meshData, skelData) {
       }
     }
     parentBone.add(bone);
-    byName.set(name, bone);
   });
   // Pass 2: joints the avatar skeleton never heard of (custom animesh rigs)
   // landed on the rig root in pass 1. Reparent each to its nearest placed
@@ -4504,9 +4608,11 @@ function handleBridgeMessage(msg) {
   switch (msg.type) {
     case 'login_ok':
       loggedIn = true;
+      setLoginInProgress(false);
       onLoggedIn(msg);
       break;
     case 'error':
+      setLoginInProgress(false);
       setLoginStatus(msg.message || 'login failed');
       break;
     case 'display_name_result':
@@ -4514,14 +4620,26 @@ function handleBridgeMessage(msg) {
       break;
     case 'self_pos': {
       const p = simToThree(msg.pos);
+      const firstServerPosition = !haveServerPos;
       serverPlayerPos.copy(p);
       haveServerPos = true;
-      verticalVel = 0;
       if (customStartPos) {
         playerPos.copy(customStartPos);
         customStartPos = null;
-      } else {
+        verticalVel = 0;
+      } else if (firstServerPosition) {
+        // Initialise from the simulator once. Terse self-position updates
+        // arrive around 10Hz; copying every one into the predicted position
+        // caused visible rubber-banding and made sustained walking impossible.
         playerPos.copy(p);
+        verticalVel = 0;
+      } else if (!flying) {
+        // Keep horizontal prediction independent, but use the simulator's Z:
+        // it includes the avatar capsule and walkable prim surfaces that the
+        // terrain-only local floor cannot know about. Without this, gravity
+        // puts the model origin directly on terrain and buries its lower half.
+        playerPos.y = p.y;
+        verticalVel = 0;
       }
       if (!haveRealWaterHeight) {
         // before the region handshake arrives, use the agent's own terrain
@@ -4682,6 +4800,7 @@ function resolveImTarget(q) {
 const loginDiv = document.getElementById('login');
 const loginForm = document.getElementById('login-form');
 const loginStatus = document.getElementById('login-status');
+const loginSubmitButton = document.getElementById('login-submit');
 const startTypeSelect = document.getElementById('start-type');
 const startCoordsRow = document.getElementById('start-coords-row');
 if (startTypeSelect && startCoordsRow) {
@@ -4696,11 +4815,21 @@ function setLoginStatus(msg) {
 
 loginForm.addEventListener('submit', async (e) => {
   e.preventDefault();
+  // The login form is hidden after a successful login, but its focused submit
+  // control can still receive Enter in some browsers.  A second submission
+  // closes the live socket, and the bridge correctly treats that close as a
+  // logout -- which looked like an unexpected teleport back to the spawn.
+  if (loggedIn || loginInProgress) {
+    console.warn('[craftstorm] ignoring duplicate login submit while login is active');
+    return;
+  }
+  setLoginInProgress(true);
   bridge.close();
   setLoginStatus('Connecting to bridge...');
   try {
     await connectBridge();
   } catch (err) {
+    setLoginInProgress(false);
     setLoginStatus('Could not reach the bridge at ' + location.host + '. Is bridge.py running?');
     return;
   }
@@ -4721,7 +4850,7 @@ loginForm.addEventListener('submit', async (e) => {
   }
   updateHudStats();
 
-  send({
+  lastLoginRequest = {
     type: 'login',
     loginUri: document.getElementById('login-uri').value.trim(),
     first: document.getElementById('first').value.trim(),
@@ -4732,7 +4861,8 @@ loginForm.addEventListener('submit', async (e) => {
     startX,
     startY,
     startZ,
-  });
+  };
+  send(lastLoginRequest);
   // The bridge gates which objects it streams by distance, so tell it what the
   // slider is set to before the region starts arriving.
   sendDrawDistance();
@@ -4798,6 +4928,11 @@ drawDistanceInput.addEventListener('change', sendDrawDistance);
 })();
 
 function onLoggedIn(msg) {
+  reconnectAttempts = 0;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   setLoginStatus('');
   loginDiv.style.display = 'none';
   document.getElementById('hud').style.display = 'block';
@@ -5985,15 +6120,10 @@ function animate() {
       coll = UNCOLLIDED;
     }
     playerPos.add(coll.move);
-    // Hard walls at the region borders (three frame: x = simX, z = -simY).
-    // Region crossing needs a neighbor circuit this bridge does not
-    // implement, so the sim would clamp there anyway.
-    playerPos.x = Math.min(regionSize[0] - 0.5, Math.max(0.5, playerPos.x));
-    playerPos.z = Math.min(-0.5, Math.max(-(regionSize[1] - 0.5), playerPos.z));
-
-    let groundY = terrainHeightAt(playerPos.x, -playerPos.z);
-    if (coll.floorY !== null && coll.floorY > groundY) {
-      groundY = coll.floorY;
+    const AVATAR_HALF_HEIGHT = 0.8;
+    let groundY = terrainHeightAt(playerPos.x, -playerPos.z) + AVATAR_HALF_HEIGHT;
+    if (coll.floorY !== null && coll.floorY + AVATAR_HALF_HEIGHT > groundY) {
+      groundY = coll.floorY + AVATAR_HALF_HEIGHT;
     }
     // If the sim is holding us above every floor we know about, believe it --
     // but only while we're still roughly where it thinks we are, so stepping

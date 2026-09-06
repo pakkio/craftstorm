@@ -24,7 +24,7 @@ import { sculptGridResolution } from './assets/sculpt_grid.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.74 (2026-09-06) - fix chat keydown braces that threw on every keystroke';
+const APP_BUILD = 'v100.76 (2026-09-06) - sea: animated shader water with fresnel, sun glint and shoreline fade';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -156,6 +156,77 @@ ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
 scene.add(ground);
 
+// --------------------------------------------------------------------
+// Water — animated shader plane fed by a CPU heightmap for shoreline fade.
+//
+// The old flat MeshStandardMaterial never moved: view-independent color and
+// opacity, no waves, no reflection, hard shoreline. The real viewer animates
+// scrolling multi-scale normals, mixes sky reflection by fresnel, adds sun
+// specular, and fades by water depth over the terrain
+// (indra/newview/lldrawpoolwater.cpp, shaders/class3/environment/waterF.glsl).
+// This follows the same recipe at a fraction of the cost:
+//   * fragment-animated procedural wave normals (3 directional swells +
+//     1 chop, in the spirit of the viewer's bigWave/littleWave scrolling),
+//   * Schlick fresnel mixing deep/shallow body color with the live sky color,
+//   * Blinn sun glint driven by the same DirectionalLight updateDayNightTheme
+//     already maintains, so day/night/twilight just work,
+//   * depth-based shore fade + shallow tint from a 1 texel/m R8 heightmap the
+//     CPU repaints as terrain patches stream in (a depth texture like the
+//     viewer's would need an extra render target per frame; this bakes the
+//     same answer once per patch instead).
+// --------------------------------------------------------------------
+const WATER_TEX_RES = 256;   // heightmap texels per region edge (uv-mapped, so any region size fits)
+const WATER_DEPTH_RANGE = 8; // metres of water depth encoded by one byte each way of the surface
+const waterDepthData = new Uint8Array(WATER_TEX_RES * WATER_TEX_RES).fill(255); // unknown = deep
+const waterDepthTex = new THREE.DataTexture(waterDepthData, WATER_TEX_RES, WATER_TEX_RES, THREE.RedFormat, THREE.UnsignedByteType);
+waterDepthTex.magFilter = THREE.LinearFilter;
+waterDepthTex.minFilter = THREE.LinearFilter;
+waterDepthTex.wrapS = waterDepthTex.wrapT = THREE.ClampToEdgeWrapping;
+waterDepthTex.needsUpdate = true;
+// Armed once the terrain maps below exist (repositionGroundWater runs once at
+// module scope before they do -- see the note there). All paint/refresh entry
+// points below are runtime-only after that.
+let waterHeightmapArmed = false;
+let waterMapWaterY = NaN;
+function waterDepthByte(h) {
+  const d = (waterHeight - h) / WATER_DEPTH_RANGE; // +1 deep .. -1 dry
+  return Math.max(0, Math.min(255, Math.round((d * 0.5 + 0.5) * 255)));
+}
+function paintWaterDepthTex(gx, gy, h) {
+  const tx = Math.max(0, Math.min(WATER_TEX_RES - 1, Math.floor(gx / regionSize[0] * WATER_TEX_RES)));
+  const ty = Math.max(0, Math.min(WATER_TEX_RES - 1, Math.floor(gy / regionSize[1] * WATER_TEX_RES)));
+  waterDepthData[ty * WATER_TEX_RES + tx] = waterDepthByte(h);
+}
+function refreshWaterHeightmap() {
+  waterDepthData.fill(255);
+  for (const patch of terrainPatches.values()) {
+    for (let iy = 0; iy < patch.size; iy++) {
+      for (let ix = 0; ix < patch.size; ix++) {
+        paintWaterDepthTex(patch.pi * patch.size + ix, patch.pj * patch.size + iy,
+          patch.heights[iy * patch.size + ix]);
+      }
+    }
+  }
+  waterDepthTex.needsUpdate = true;
+  waterMapWaterY = waterHeight;
+}
+// NOTE: Object.assign, not UniformsUtils.merge/clone -- cloning would detach
+// the uHeightTex value from waterDepthTex (three tracks GPU uploads per
+// texture instance), silently freezing the shore fade at its first frame.
+const waterUniforms = Object.assign({}, THREE.UniformsUtils.clone(THREE.UniformsLib.fog), {
+  uTime: { value: 0 },
+  uSunDir: { value: new THREE.Vector3(120, 180, 80).normalize() },
+  uSunLight: { value: new THREE.Color(0xfff8e8).multiplyScalar(1.4) },
+  uSkyColor: { value: new THREE.Color(0x87b9e8) },
+  uDeepColor: { value: new THREE.Color(0x14587f) },
+  uShallowColor: { value: new THREE.Color(0x3f9db5) },
+  uOpacity: { value: 0.82 },
+  uHeightTex: { value: waterDepthTex },
+  uRegionSize: { value: new THREE.Vector2(256, 256) },
+  uWaterY: { value: 18 },
+  uDepthRange: { value: WATER_DEPTH_RANGE },
+});
+let waterTime = 0;
 const water = new THREE.Mesh(
   new THREE.PlaneGeometry(6000, 6000),
   // depthWrite:false keeps this large, roughly-terrain-height plane from
@@ -165,11 +236,77 @@ const water = new THREE.Mesh(
   // between them (classic z-fighting, seen as transparent/opaque stripes
   // along the shoreline). polygonOffset biases water's tested depth just
   // far enough that ties resolve to the terrain every time, killing the
-  // flicker with no visible shoreline change.
-  new THREE.MeshStandardMaterial({
-    color: 0x2a7bb3, transparent: true, depthWrite: false, opacity: 0.78,
-    roughness: 0.22, metalness: 0.08, side: THREE.DoubleSide,
+  // flicker with no visible shoreline change -- kept under the new shader,
+  // which additionally fades alpha out across the tie zone.
+  new THREE.ShaderMaterial({
+    uniforms: waterUniforms,
+    fog: true,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
     polygonOffset: true, polygonOffsetFactor: 4, polygonOffsetUnits: 4,
+    vertexShader: `
+      #include <common>
+      #include <fog_pars_vertex>
+      varying vec3 vWorldPos;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        vec4 mvPosition = viewMatrix * wp;
+        gl_Position = projectionMatrix * mvPosition;
+        #include <fog_vertex>
+      }`,
+    fragmentShader: `
+      #include <common>
+      #include <fog_pars_fragment>
+      varying vec3 vWorldPos;
+      uniform float uTime, uOpacity, uWaterY, uDepthRange;
+      uniform vec3 uSunDir, uSunLight, uSkyColor, uDeepColor, uShallowColor;
+      uniform sampler2D uHeightTex;
+      uniform vec2 uRegionSize;
+      vec3 waveNormal(vec2 p, float t) {
+        vec2 d1 = normalize(vec2(1.0, 0.3));
+        vec2 d2 = normalize(vec2(-0.7, 1.0));
+        vec2 d3 = normalize(vec2(0.4, -1.0));
+        float a1 = dot(p, d1) * 0.35 + t * 1.1;
+        float a2 = dot(p, d2) * 0.9 + t * 1.7;
+        float a3 = dot(p, d3) * 2.3 - t * 2.6;
+        float a4 = p.x * 3.1 + p.y * 2.7 + t * 3.4;
+        float gx = 0.35 * d1.x * cos(a1) * 0.45
+                 + 0.9 * d2.x * cos(a2) * 0.22
+                 + 2.3 * d3.x * cos(a3) * 0.10
+                 + 3.1 * cos(a4) * 0.05;
+        float gz = 0.35 * d1.y * cos(a1) * 0.45
+                 + 0.9 * d2.y * cos(a2) * 0.22
+                 + 2.3 * d3.y * cos(a3) * 0.10
+                 + 2.7 * cos(a4) * 0.05;
+        return normalize(vec3(-gx * 0.35, 1.0, -gz * 0.35));
+      }
+      void main() {
+        vec3 V = normalize(cameraPosition - vWorldPos);
+        vec3 N = waveNormal(vWorldPos.xz, uTime);
+        if (!gl_FrontFacing) N = -N;
+        // Shore depth from the CPU heightmap (world -> sim -> region uv).
+        vec2 rUv = vec2(vWorldPos.x / uRegionSize.x, -vWorldPos.z / uRegionSize.y);
+        float depth = uDepthRange; // deep default outside the region
+        if (rUv.x >= 0.0 && rUv.x <= 1.0 && rUv.y >= 0.0 && rUv.y <= 1.0) {
+          depth = (texture2D(uHeightTex, rUv).r * 2.0 - 1.0) * uDepthRange;
+        }
+        float shoreFade = smoothstep(-0.5, 1.5, depth);
+        float shallowF = 1.0 - smoothstep(0.0, 3.0, depth);
+        vec3 base = mix(uDeepColor, uShallowColor, shallowF * 0.7);
+        float cosT = max(dot(N, V), 0.0);
+        float F = 0.02 + 0.98 * pow(1.0 - cosT, 5.0);
+        vec3 col = mix(base, uSkyColor, F);
+        vec3 H = normalize(V + normalize(uSunDir));
+        col += uSunLight * pow(max(dot(N, H), 0.0), 240.0);
+        if (!gl_FrontFacing) col *= 0.6; // seen from below: dark body, no sky
+        float alpha = clamp(uOpacity * shoreFade + F * 0.35, 0.0, 1.0);
+        gl_FragColor = vec4(col, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+        #include <fog_fragment>
+      }`,
   })
 );
 water.rotation.x = -Math.PI / 2;
@@ -296,6 +433,12 @@ function updateDayNightTheme() {
   moon.position.copy(sunDirThree).multiplyScalar(-250);
   moon.intensity = Math.max(0, -elevation) * 0.28;
 
+  // Water follows the same sky/sun: reflection color, glint direction and
+  // strength. uSunLight carries intensity (>= 0: no glint at night for free).
+  waterUniforms.uSkyColor.value.copy(scene.background);
+  waterUniforms.uSunDir.value.copy(sunDirThree).normalize();
+  waterUniforms.uSunLight.value.copy(sun.color).multiplyScalar(sun.intensity);
+
   updateSkyBodyPositions();
 }
 
@@ -387,6 +530,11 @@ let haveRealWaterHeight = false;
 let minTerrainHeight = null; // lowest height seen across all loaded real patches
 function repositionGroundWater() {
   water.position.y = waterHeight;
+  waterUniforms.uWaterY.value = waterHeight;
+  // Sea level moved (region handshake): stored depths are relative to the
+  // old level, so repaint the whole heightmap. Guarded by the armed flag --
+  // this runs once at module scope before the terrain maps below exist.
+  if (waterHeightmapArmed && waterHeight !== waterMapWaterY) refreshWaterHeightmap();
   // Before any real terrain arrives, `ground` acts as the visible flat
   // placeholder island. Once real patches start streaming in it stays in
   // the scene (see applyTerrainPatch) but drops below the lowest real
@@ -415,6 +563,8 @@ const terrainPatches = new Map();   // "pi,pj" -> {pi,pj,size,heights}
 const terrainMeshes = new Map();    // "pi,pj" -> THREE.Mesh
 const terrainGroup = new THREE.Group();
 scene.add(terrainGroup);
+// From here on the terrain maps exist, so the water heightmap may paint.
+waterHeightmapArmed = true;
 // FrontSide, not DoubleSide: at only 1 height sample/meter, real multi-
 // meter grade changes between adjacent samples put some triangles' actual
 // screen-space winding on the far side of 90 degrees from the camera at
@@ -681,6 +831,18 @@ function applyTerrainPatch(msg) {
   const key = `${msg.pi},${msg.pj}`;
   terrainPatchSize = msg.size;
   terrainPatches.set(key, { pi: msg.pi, pj: msg.pj, size: msg.size, heights: msg.heights });
+  // Repaint this patch's texels in the water depth map (coalesces to one GPU
+  // upload per frame via needsUpdate). The full repaint on sea-level change
+  // lives in repositionGroundWater below.
+  if (waterHeightmapArmed) {
+    for (let iy = 0; iy < msg.size; iy++) {
+      for (let ix = 0; ix < msg.size; ix++) {
+        paintWaterDepthTex(msg.pi * msg.size + ix, msg.pj * msg.size + iy,
+          msg.heights[iy * msg.size + ix]);
+      }
+    }
+    waterDepthTex.needsUpdate = true;
+  }
 
   const patchMinY = Math.min(...msg.heights);
   minTerrainHeight = minTerrainHeight === null ? patchMinY : Math.min(minTerrainHeight, patchMinY);
@@ -4471,7 +4633,7 @@ function killObject(localId) {
   pendingChildren.delete(localId);
   for (const kids of pendingChildren.values()) kids.delete(localId);
   const ps = particleSystems.get(localId);
-  if (ps) { scene.remove(ps.points); particleSystems.delete(localId); }
+  if (ps) { ps.dispose(); particleSystems.delete(localId); }
   // Mirrors the incremental counting in upsertObject -- see the comment
   // there. `st` (read above, before the delete two lines up) is this
   // object's own last-known category.
@@ -4483,9 +4645,34 @@ function killObject(localId) {
 }
 
 // --------------------------------------------------------------------
-// Particles — Points based, driven by decoded PSBlock
+// Particles — per-particle points driven by the decoded PSBlock.
+// Ported from the viewer's own emission/interpolation model
+// (indra/newview/llviewerpartsource.cpp, llviewerpartsim.cpp:276-413):
+// pattern-aware spawn (DROP/EXPLODE/ANGLE/ANGLE_CONE/ANGLE_CONE_EMPTY with
+// inner/outer cone angles), per-age color/scale/alpha/glow interpolation,
+// and a two-radius sprite: textured core + outer glow halo (the viewer's
+// emissive second pass + bloom, llviewerpartsim.cpp:396,
+// lldrawpoolalpha.cpp:823-849, pipeline.cpp:7979-8076).
 // --------------------------------------------------------------------
 let particleFallbackTexture = null;
+
+// Emission pattern bits (indra/llmessage/llpartdata.h:212-217).
+const PART_PATTERN_DROP = 0x01;
+const PART_PATTERN_EXPLODE = 0x02;
+const PART_PATTERN_ANGLE = 0x04;
+const PART_PATTERN_CONE = 0x08;
+const PART_PATTERN_CONE_EMPTY = 0x10;
+// Per-particle interp/emissive bits (llpartdata.h:107-115).
+const PART_INTERP_COLOR = 0x01;
+const PART_INTERP_SCALE = 0x02;
+const PART_EMISSIVE = 0x100;
+
+// gl_PointSize is in device pixels: worldSize * uPixelScale / viewDepth,
+// with uPixelScale = drawingBufferHeight / (2*tan(fov/2)).
+function particlePixelScale() {
+  const h = renderer.domElement.height || window.innerHeight;
+  return h / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+}
 
 // Second Life's implicit particle texture is a soft circular sprite. Three's
 // untextured PointsMaterial is a hard square, so generate the equivalent
@@ -4513,105 +4700,264 @@ function getParticleFallbackTexture() {
   return particleFallbackTexture;
 }
 
+// Emission direction in SIM frame (z-up, matching llviewerpartsource.cpp:
+// base (0,0,1), tilt around X by the cone angle, optional spin around Z).
+// Returns [x,y,z] unit-ish vector, or [0,0,0] for DROP/unknown.
+function particleEmissionDir(pattern, innerAngle, outerAngle) {
+  if (pattern & PART_PATTERN_EXPLODE) {
+    // Rejection-sampled unit vector (llviewerpartsource.cpp:356-366).
+    for (let tries = 0; tries < 8; tries++) {
+      const x = Math.random() * 2 - 1, y = Math.random() * 2 - 1, z = Math.random() * 2 - 1;
+      const mvs = x * x + y * y + z * z;
+      if (mvs <= 1 && mvs >= 0.01) {
+        const inv = 1 / Math.sqrt(mvs);
+        return [x * inv, y * inv, z * inv];
+      }
+    }
+    return [0, 0, 1];
+  }
+  if (pattern & (PART_PATTERN_ANGLE | PART_PATTERN_CONE | PART_PATTERN_CONE_EMPTY)) {
+    let angle;
+    if (pattern & PART_PATTERN_CONE_EMPTY) {
+      // Hollow cone surface: emit at the outer angle only. The viewer never
+      // implemented EMPTY separately (it falls through to DROP), but LSL
+      // documents it as outer-surface-only, which is the "2nd radius" ring.
+      angle = outerAngle || 0;
+    } else {
+      angle = (innerAngle || 0) + Math.random() * Math.max(0, (outerAngle || 0) - (innerAngle || 0));
+      if (!(pattern & PART_PATTERN_CONE) && Math.random() < 0.5) angle = -angle;
+    }
+    const s = Math.sin(angle), c = Math.cos(angle);
+    if (pattern & (PART_PATTERN_CONE | PART_PATTERN_CONE_EMPTY)) {
+      const phi = Math.random() * Math.PI * 2;
+      return [s * Math.sin(phi), -s * Math.cos(phi), c];
+    }
+    return [0, -s, c];
+  }
+  return [0, 0, 0]; // DROP and unknown patterns: no velocity
+}
+
+// Sim-frame (x,y,z z-up) to this parent's three-local frame. Meshes are
+// placed via simToThree, so local +Y is sim +Z: [x, z, -y].
+function simDirToLocal(d) { return [d[0], d[2], -d[1]]; }
+
 class SimpleParticles {
   constructor(parent, params) {
     this.parent = parent;
     this.params = params || {};
     this.textureId = params.textureId;
-    const count = Math.min(params.maxParticles || 32, 120);
+    this.pattern = params.pattern || PART_PATTERN_EXPLODE;
+    this.innerAngle = params.innerAngle || 0;
+    this.outerAngle = params.outerAngle || 0;
+    this.burstRadius = params.burstRadius || 0;
+    this.speedMin = params.burstSpeedMin ?? params.burstSpeedMax ?? 1.0;
+    this.speedMax = params.burstSpeedMax ?? params.burstSpeedMin ?? 1.0;
+    if (this.speedMax < this.speedMin) [this.speedMin, this.speedMax] = [this.speedMax, this.speedMin];
+    // Per-particle lifetime: PartData maxAge (bridge partMaxAge), falling
+    // back to the system maxAge. Viewer clamps to 30s (setMaxAge).
+    this.life = Math.max(0.1, Math.min(30, params.partMaxAge || params.maxAge || 2));
+    this.partFlags = params.partFlags || 0;
+    this.startColor = params.startColor || [1, 1, 1, 1];
+    this.endColor = params.endColor || this.startColor;
+    while (this.startColor.length < 4) this.startColor.push(1);
+    while (this.endColor.length < 4) this.endColor.push(1);
+    this.startScale = params.startScale || [0.15, 0.15];
+    this.endScale = params.endScale || this.startScale;
+    this.startGlow = params.startGlow || 0;
+    this.endGlow = params.endGlow || 0;
+    // Pool size from the emission rate (burstCount per burstRate seconds over
+    // one lifetime), capped: login bursts must not allocate unbounded pools.
+    const rate = Math.max(0.02, params.burstRate || 0.07);
+    const perBurst = Math.max(1, params.burstPartCount || 1);
+    const count = params.maxParticles
+      ? Math.min(params.maxParticles, 120)
+      : Math.max(4, Math.min(120, Math.ceil(perBurst * this.life / rate)));
     this.count = count;
     const geo = new THREE.BufferGeometry();
     const pos = new Float32Array(count * 3);
-    const vel = new Float32Array(count * 3);
-    const age = new Float32Array(count);
+    const col = new Float32Array(count * 4);
     const size = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      pos[i*3]=0; pos[i*3+1]=0; pos[i*3+2]=0;
-      vel[i*3] = (Math.random()-0.5)* (params.burstSpeedMax || 1.5);
-      vel[i*3+1] = Math.random()* (params.burstSpeedMax || 1.5) + 0.5;
-      vel[i*3+2] = (Math.random()-0.5)* (params.burstSpeedMax || 1.5);
-      age[i] = Math.random()* (params.maxAge || 2);
-      size[i] = (params.startScale && params.startScale[0]) || 0.12;
-    }
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('size', new THREE.BufferAttribute(size, 1));
+    const glow = new Float32Array(count);
     this.geo = geo;
-    this.vel = vel;
-    this.age = age;
+    this.vel = new Float32Array(count * 3);
+    this.age = new Float32Array(count);
     this.pos = pos;
+    this.colAttr = col;
+    this.sizeAttr = size;
+    this.glowAttr = glow;
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('aColor', new THREE.BufferAttribute(col, 4));
+    geo.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+    geo.setAttribute('aGlow', new THREE.BufferAttribute(glow, 1));
     const tex = params.textureId ? loadTexture(params.textureId) : getParticleFallbackTexture();
-    const mat = new THREE.PointsMaterial({
-      size: 0.25,
+    // Additive exactly when the viewer would add light: glow present,
+    // emissive bit, or an explicit BF_ONE source blend. Default
+    // (SOURCE_ALPHA, ONE_MINUS_SOURCE_ALPHA) stays normal alpha blending.
+    const glowMax = Math.max(this.startGlow, this.endGlow);
+    const useAdditive = glowMax > 0.01 || (this.partFlags & PART_EMISSIVE) || params.blendSrc === 0;
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        map: { value: tex || getParticleFallbackTexture() },
+        uPixelScale: { value: particlePixelScale() },
+      },
+      vertexShader: `
+        attribute vec4 aColor;
+        attribute float aSize;
+        attribute float aGlow;
+        varying vec4 vColor;
+        varying float vGlow;
+        uniform float uPixelScale;
+        void main() {
+          vColor = aColor;
+          vGlow = aGlow;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          float ps = aSize * uPixelScale / max(0.1, -mv.z);
+          gl_PointSize = clamp(ps, 1.0, 256.0);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform sampler2D map;
+        varying vec4 vColor;
+        varying float vGlow;
+        void main() {
+          // Match PointsMaterial's orientation (it samples
+          // (x, 1-y) off gl_PointCoord).
+          vec4 tex = texture2D(map, vec2(gl_PointCoord.x, 1.0 - gl_PointCoord.y));
+          vec2 pc = gl_PointCoord * 2.0 - 1.0;
+          float r = length(pc);
+          // Core radius: the texture's own alpha, faded per-particle.
+          float coreA = tex.a * vColor.a;
+          vec3 coreRGB = tex.rgb * vColor.rgb;
+          // 2nd radius: outer glow halo past the core, driven by the
+          // interpolated start/end glow (viewer's emissive second pass).
+          float halo = pow(clamp(1.0 - r, 0.0, 1.0), 2.0) * vGlow;
+          vec3 col = coreRGB * coreA + vColor.rgb * halo;
+          float a = clamp(coreA + halo, 0.0, 1.0);
+          if (a < 0.003) discard;
+          gl_FragColor = vec4(col, a);
+        }`,
       transparent: true,
-      opacity: 0.85,
       depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      map: tex,
-      vertexColors: false,
-      sizeAttenuation: true,
+      blending: useAdditive ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
-    mat.needsUpdate = true;
-    // color via material color; animate via opacity
-    const sc = params.startColor || [1,1,1];
-    mat.color.setRGB(sc[0], sc[1], sc[2]);
     this.mat = mat;
     this.points = new THREE.Points(geo, mat);
     this.points.frustumCulled = false;
-    this.time = 0;
+    // Sim-frame accel (z-up) from the wire; converted per-frame below.
+    const a = params.accel || [0, 0, 0.35];
+    this.accelSim = Array.isArray(a) && a.length === 3 ? a : [0, 0, 0.35];
+    for (let i = 0; i < count; i++) {
+      this.spawn(i, true);
+      this.writeAttrs(i);
+    }
+    geo.attributes.position.needsUpdate = true;
+    geo.attributes.aColor.needsUpdate = true;
+    geo.attributes.aSize.needsUpdate = true;
+    geo.attributes.aGlow.needsUpdate = true;
     parent.add(this.points);
-    this.accel = params.accel || [0,0,0.15];
-    this.burstRate = params.burstRate || 0.06;
-    this._accum = 0;
+  }
+  spawnSpeed() {
+    return this.speedMin + Math.random() * Math.max(0, this.speedMax - this.speedMin);
+  }
+  spawn(i, initial) {
+    const pos = this.pos, vel = this.vel;
+    const dirSim = particleEmissionDir(this.pattern, this.innerAngle, this.outerAngle);
+    const dir = simDirToLocal(dirSim);
+    const speed = this.spawnSpeed();
+    const br = this.burstRadius;
+    pos[i * 3] = dir[0] * br;
+    pos[i * 3 + 1] = dir[1] * br;
+    pos[i * 3 + 2] = dir[2] * br;
+    vel[i * 3] = dir[0] * speed;
+    vel[i * 3 + 1] = dir[1] * speed;
+    vel[i * 3 + 2] = dir[2] * speed;
+    // Stagger initial ages so a new system does not pulse in lockstep.
+    this.age[i] = initial ? Math.random() * this.life : 0;
+  }
+  writeAttrs(i) {
+    const frac = Math.max(0, Math.min(1, this.age[i] / this.life));
+    const lerp = (s, e) => s + (e - s) * frac;
+    const sc = this.startColor, ec = this.endColor;
+    const interpC = (this.partFlags & PART_INTERP_COLOR) !== 0;
+    this.colAttr[i * 4] = interpC ? lerp(sc[0], ec[0]) : sc[0];
+    this.colAttr[i * 4 + 1] = interpC ? lerp(sc[1], ec[1]) : sc[1];
+    this.colAttr[i * 4 + 2] = interpC ? lerp(sc[2], ec[2]) : sc[2];
+    this.colAttr[i * 4 + 3] = interpC ? lerp(sc[3], ec[3]) : sc[3];
+    const ss = this.startScale, es = this.endScale;
+    const interpS = (this.partFlags & PART_INTERP_SCALE) !== 0;
+    this.sizeAttr[i] = Math.max(0.02, interpS ? lerp(ss[0], es[0]) : ss[0]);
+    // Glow always interpolates (llviewerpartsim.cpp:396, unconditional).
+    this.glowAttr[i] = lerp(this.startGlow, this.endGlow);
   }
   update(dt) {
-    this.time += dt;
-    this._accum += dt;
+    if (this.mat.uniforms.uPixelScale) this.mat.uniforms.uPixelScale.value = particlePixelScale();
+    // Wire accel is sim-frame z-up; convert once per frame.
+    const acc = simDirToLocal(this.accelSim);
     const pos = this.pos, vel = this.vel, age = this.age;
-    const accel = this.accel;
-    const maxAge = this.params.maxAge || 2.5;
-    for (let i=0;i<this.count;i++) {
+    for (let i = 0; i < this.count; i++) {
       age[i] += dt;
-      if (age[i] > maxAge) {
-        age[i]=0;
-        pos[i*3]= (Math.random()-0.5)*(this.params.burstRadius||0.25);
-        pos[i*3+1]= (Math.random()-0.5)*0.2;
-        pos[i*3+2]= (Math.random()-0.5)*(this.params.burstRadius||0.25);
-        vel[i*3] = (Math.random()-0.5)*(this.params.burstSpeedMax||1.2);
-        vel[i*3+1] = Math.random()*(this.params.burstSpeedMax||1.2)+0.2;
-        vel[i*3+2] = (Math.random()-0.5)*(this.params.burstSpeedMax||1.2);
+      if (age[i] >= this.life) {
+        this.spawn(i, false);
       } else {
-        vel[i*3+1] += accel[1]*dt*0.5;
-        vel[i*3] += (Math.random()-0.5)*0.02;
-        pos[i*3] += vel[i*3]*dt;
-        pos[i*3+1] += vel[i*3+1]*dt;
-        pos[i*3+2] += vel[i*3+2]*dt;
-        vel[i*3]   += accel[0]*dt;
-        vel[i*3+2] += accel[2]*dt;
+        vel[i * 3] += acc[0] * dt;
+        vel[i * 3 + 1] += acc[1] * dt;
+        vel[i * 3 + 2] += acc[2] * dt;
+        pos[i * 3] += vel[i * 3] * dt;
+        pos[i * 3 + 1] += vel[i * 3 + 1] * dt;
+        pos[i * 3 + 2] += vel[i * 3 + 2] * dt;
       }
+      this.writeAttrs(i);
     }
     this.geo.attributes.position.needsUpdate = true;
-    // fade with age
-    const t = (Math.sin(this.time*2)+1)/2;
-    this.mat.opacity = 0.55 + t*0.25;
+    this.geo.attributes.aColor.needsUpdate = true;
+    this.geo.attributes.aSize.needsUpdate = true;
+    this.geo.attributes.aGlow.needsUpdate = true;
+  }
+  dispose() {
+    if (this.points.parent) this.points.parent.remove(this.points);
+    this.geo.dispose();
+    this.mat.dispose();
   }
 }
 
 function ensureParticleSystem(localId, parentMesh, params) {
   let ps = particleSystems.get(localId);
   if (ps) {
-    // update params if changed
+    // Late-arriving texture: swap the shader's map if the system started
+    // on the fallback (or a different id).
+    const tid = params.textureId || params.partImageId || null;
+    if (tid && tid !== ps.textureId) {
+      const tex = loadTexture(tid);
+      if (tex) {
+        ps.mat.uniforms.map.value = tex;
+        ps.textureId = tid;
+      }
+    }
     return ps;
   }
   // params from bridge: already decoded to friendly JSON
   const p = {
     textureId: params.textureId || params.partImageId,
     maxAge: params.maxAge || params.partMaxAge || 2,
+    partMaxAge: params.partMaxAge || params.maxAge || 2,
+    pattern: params.pattern,
+    innerAngle: params.innerAngle || 0,
+    outerAngle: params.outerAngle || 0,
     burstRate: params.burstRate || 0.07,
+    burstPartCount: params.burstPartCount || 1,
+    burstSpeedMin: params.burstSpeedMin ?? params.burstSpeedMax ?? 1.4,
     burstSpeedMax: params.burstSpeedMax || 1.4,
-    burstRadius: params.burstRadius || 0.2,
-    startScale: params.startScale || [0.15,0.15],
-    accel: params.accel || [0, 0.35, 0],
-    startColor: params.startColor || [1,0.6,0.2],
+    burstRadius: params.burstRadius || 0,
+    startScale: params.startScale || [0.15, 0.15],
+    endScale: params.endScale || params.startScale || [0.15, 0.15],
+    accel: params.accel || [0, 0, 0.35],
+    startColor: params.startColor || [1, 0.6, 0.2, 1],
+    endColor: params.endColor || params.startColor || [1, 0.6, 0.2, 1],
+    partFlags: params.partFlags || 0,
+    startGlow: params.startGlow || 0,
+    endGlow: params.endGlow || 0,
+    blendSrc: params.blendSrc,
+    blendDst: params.blendDst,
   };
   ps = new SimpleParticles(parentMesh, p);
   particleSystems.set(localId, ps);
@@ -4621,7 +4967,7 @@ function ensureParticleSystem(localId, parentMesh, params) {
 // legacy: if bridge sends generic particle flag without details, make a simple fountain
 function ensureGenericParticles(localId, parentMesh) {
   if (particleSystems.has(localId)) return;
-  particleSystems.set(localId, new SimpleParticles(parentMesh, { maxAge: 2, burstSpeedMax: 1.5, startScale:[0.2,0.2], startColor:[0.9,0.7,0.3]}));
+  particleSystems.set(localId, new SimpleParticles(parentMesh, { maxAge: 2, partMaxAge: 2, pattern: PART_PATTERN_EXPLODE, burstSpeedMax: 1.5, startScale: [0.2, 0.2], startColor: [0.9, 0.7, 0.3, 1] }));
 }
 
 // --------------------------------------------------------------------
@@ -5451,6 +5797,10 @@ function onLoggedIn(msg) {
   selfChatName = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
   if (Array.isArray(msg.regionSize) && msg.regionSize.length >= 2) {
     regionSize = [Number(msg.regionSize[0]) || 256, Number(msg.regionSize[1]) || 256];
+    // Region extent remaps the water depth texture: repaint stored patches
+    // under the new size.
+    waterUniforms.uRegionSize.value.set(regionSize[0], regionSize[1]);
+    if (waterHeightmapArmed) refreshWaterHeightmap();
   }
   addChatLine('System', `Logged in as ${msg.firstName} ${msg.lastName}. Click the 3D view to look around. Double-click or T to touch, G to sit.`);
   if (!window._diagTimer) window._diagTimer = setInterval(sendSceneDiag, 3000);
@@ -6681,6 +7031,9 @@ function animate() {
   }
   lastFrameStamp = frameStamp;
   const dt = Math.min(clock.getDelta(), 0.05);
+  // Sea state: the shader animates its normals off this clock.
+  waterTime += dt;
+  waterUniforms.uTime.value = waterTime;
   // Benchmark drive: fixed 360-degree yaw orbit from a stored base so every
   // run covers the same culling/picking/shadow directions. Translation stays
   // user-controlled (a run where you walk is still valid -- it just measures

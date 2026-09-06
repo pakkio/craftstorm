@@ -1886,55 +1886,84 @@ class Session:
     @staticmethod
     def _parse_legacy_ps_block(block):
         """Parse legacy 86-byte particle system block (System 68 + Part 18).
-        Returns dict with friendly fields or None if CRC==0 / parse fails."""
+
+        Also unwraps the modern variable block
+        ([syssize, 68-byte system, partsize, 18-byte part + optional
+        glow(2)/blend(2)]) and returns the trailing glow/blend fields when
+        present (LL_PART_DATA_GLOW=0x10000 / LL_PART_DATA_BLEND=0x20000 in
+        partFlags, see indra/llmessage/llpartdata.cpp). Returns dict with
+        friendly fields or None if CRC==0 / parse fails."""
         if len(block) != 86:
             # also try new format with leading syssize headers; unwrap if possible
             if len(block) > 86 and len(block) >= 4:
-                # new format: S32 syssize + system + S32 partsize + part; try legacy fallback
+                # new format: S32 syssize + system + S32 partsize + part; parse fully
+                # so trailing glow/blend bytes are preserved, not dropped.
                 try:
                     syssize = struct.unpack_from("<i", block, 0)[0]
                     if syssize == 68 and len(block) >= 4 + 68 + 4:
-                        # reconstruct legacy block from system+part sections
+                        partsize = struct.unpack_from("<i", block, 4 + 68)[0]
+                        part_off = 4 + 68 + 4
+                        if 0 <= partsize <= 64 and len(block) >= part_off + partsize:
+                            return Session._parse_ps_block_parts(
+                                block[4:4 + 68], block[part_off:part_off + partsize])
+                        # unknown part size: fall back to legacy reconstruction
                         sys_part = block[4:4+68] + block[4+68+4:4+68+4+18]
                         if len(sys_part) == 86:
                             return Session._parse_legacy_ps_block(sys_part)
                 except Exception:
                     pass
             return None
+        return Session._parse_ps_block_parts(block[:68], block[68:86])
+
+    @staticmethod
+    def _parse_ps_block_parts(sys_bytes, part_bytes):
+        """Shared core: 68-byte system section + 18..22-byte part section."""
         try:
             p = 0
-            crc = struct.unpack_from("<I", block, p)[0]; p += 4
+            crc = struct.unpack_from("<I", sys_bytes, p)[0]; p += 4
             if crc == 0:
                 return None
-            flags = struct.unpack_from("<I", block, p)[0]; p += 4
-            pattern = block[p]; p += 1
-            max_age, p = Session._read_fixed(block, p, 8, 8, False)
-            start_age, p = Session._read_fixed(block, p, 8, 8, False)
-            inner_angle, p = Session._read_fixed(block, p, 3, 5, False)
-            outer_angle, p = Session._read_fixed(block, p, 3, 5, False)
-            burst_rate, p = Session._read_fixed(block, p, 8, 8, False)
-            burst_radius, p = Session._read_fixed(block, p, 8, 8, False)
-            burst_speed_min, p = Session._read_fixed(block, p, 8, 8, False)
-            burst_speed_max, p = Session._read_fixed(block, p, 8, 8, False)
-            burst_count = block[p]; p += 1
+            flags = struct.unpack_from("<I", sys_bytes, p)[0]; p += 4
+            pattern = sys_bytes[p]; p += 1
+            max_age, p = Session._read_fixed(sys_bytes, p, 8, 8, False)
+            start_age, p = Session._read_fixed(sys_bytes, p, 8, 8, False)
+            inner_angle, p = Session._read_fixed(sys_bytes, p, 3, 5, False)
+            outer_angle, p = Session._read_fixed(sys_bytes, p, 3, 5, False)
+            burst_rate, p = Session._read_fixed(sys_bytes, p, 8, 8, False)
+            burst_radius, p = Session._read_fixed(sys_bytes, p, 8, 8, False)
+            burst_speed_min, p = Session._read_fixed(sys_bytes, p, 8, 8, False)
+            burst_speed_max, p = Session._read_fixed(sys_bytes, p, 8, 8, False)
+            burst_count = sys_bytes[p]; p += 1
             ang_vel = []
             for _ in range(3):
-                v, p = Session._read_fixed(block, p, 8, 7, True)
+                v, p = Session._read_fixed(sys_bytes, p, 8, 7, True)
                 ang_vel.append(v)
             accel = []
             for _ in range(3):
-                v, p = Session._read_fixed(block, p, 8, 7, True)
+                v, p = Session._read_fixed(sys_bytes, p, 8, 7, True)
                 accel.append(v)
-            part_image_id = bytes_to_uuid(block[p:p+16]); p += 16
-            target_id = bytes_to_uuid(block[p:p+16]); p += 16
-            part_flags = struct.unpack_from("<I", block, p)[0]; p += 4
-            part_max_age, p = Session._read_fixed(block, p, 8, 8, False)
-            start_color = [block[p]/255.0, block[p+1]/255.0, block[p+2]/255.0, block[p+3]/255.0]; p += 4
-            end_color = [block[p]/255.0, block[p+1]/255.0, block[p+2]/255.0, block[p+3]/255.0]; p += 4
-            start_scale_x, p = Session._read_fixed(block, p, 3, 5, False)
-            start_scale_y, p = Session._read_fixed(block, p, 3, 5, False)
-            end_scale_x, p = Session._read_fixed(block, p, 3, 5, False)
-            end_scale_y, p = Session._read_fixed(block, p, 3, 5, False)
+            part_image_id = bytes_to_uuid(sys_bytes[p:p+16]); p += 16
+            target_id = bytes_to_uuid(sys_bytes[p:p+16]); p += 16
+            q = 0
+            part_flags = struct.unpack_from("<I", part_bytes, q)[0]; q += 4
+            part_max_age, q = Session._read_fixed(part_bytes, q, 8, 8, False)
+            start_color = [part_bytes[q]/255.0, part_bytes[q+1]/255.0, part_bytes[q+2]/255.0, part_bytes[q+3]/255.0]; q += 4
+            end_color = [part_bytes[q]/255.0, part_bytes[q+1]/255.0, part_bytes[q+2]/255.0, part_bytes[q+3]/255.0]; q += 4
+            start_scale_x, q = Session._read_fixed(part_bytes, q, 3, 5, False)
+            start_scale_y, q = Session._read_fixed(part_bytes, q, 3, 5, False)
+            end_scale_x, q = Session._read_fixed(part_bytes, q, 3, 5, False)
+            end_scale_y, q = Session._read_fixed(part_bytes, q, 3, 5, False)
+            # Trailing extended part data (new format only): glow then blend.
+            start_glow, end_glow = 0.0, 0.0
+            blend_src, blend_dst = 7, 9  # SOURCE_ALPHA / ONE_MINUS_SOURCE_ALPHA
+            if (part_flags & 0x10000) and len(part_bytes) >= q + 2:
+                start_glow = part_bytes[q] / 255.0
+                end_glow = part_bytes[q + 1] / 255.0
+                q += 2
+            if (part_flags & 0x20000) and len(part_bytes) >= q + 2:
+                blend_src = part_bytes[q]
+                blend_dst = part_bytes[q + 1]
+                q += 2
             # Map to friendly web params
             return {
                 "crc": crc,
@@ -1960,6 +1989,10 @@ class Session:
                 "endColor": end_color,
                 "startScale": [start_scale_x, start_scale_y],
                 "endScale": [end_scale_x, end_scale_y],
+                "startGlow": start_glow,
+                "endGlow": end_glow,
+                "blendSrc": blend_src,
+                "blendDst": blend_dst,
             }
         except Exception:
             return None

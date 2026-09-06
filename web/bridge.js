@@ -431,6 +431,10 @@ function readFixed(buf, p, intBits, fracBits, signed) {
 }
 
 // Parse legacy 86-byte particle system block (System 68 + Part 18).
+// Also unwraps the modern variable block ([syssize, 68-byte system,
+// partsize, 18-byte part + optional glow(2)/blend(2)]) and returns the
+// trailing glow/blend fields when present (LL_PART_DATA_GLOW=0x10000 /
+// LL_PART_DATA_BLEND=0x20000 in partFlags, see indra/llmessage/llpartdata.cpp).
 // Returns an object with friendly fields, or null if CRC==0 / parse fails.
 function parseLegacyPsBlock(block) {
   if (block.length !== 86) {
@@ -438,6 +442,11 @@ function parseLegacyPsBlock(block) {
       try {
         const syssize = block.readInt32LE(0);
         if (syssize === 68 && block.length >= 4 + 68 + 4) {
+          const partsize = block.readInt32LE(4 + 68);
+          const partOff = 4 + 68 + 4;
+          if (partsize >= 0 && partsize <= 64 && block.length >= partOff + partsize) {
+            return parsePsBlockParts(block.subarray(4, 4 + 68), block.subarray(partOff, partOff + partsize));
+          }
           const sysPart = Buffer.concat([block.subarray(4, 4 + 68), block.subarray(4 + 68 + 4, 4 + 68 + 4 + 18)]);
           if (sysPart.length === 86) return parseLegacyPsBlock(sysPart);
         }
@@ -445,7 +454,12 @@ function parseLegacyPsBlock(block) {
     }
     return null;
   }
+  return parsePsBlockParts(block.subarray(0, 68), block.subarray(68, 86));
+}
+
+function parsePsBlockParts(sysBytes, partBytes) {
   try {
+    const block = sysBytes;
     let p = 0;
     const crc = block.readUInt32LE(p); p += 4;
     if (crc === 0) return null;
@@ -467,15 +481,29 @@ function parseLegacyPsBlock(block) {
     for (let i = 0; i < 3; i++) { let v; [v, p] = readFixed(block, p, 8, 7, true); accel.push(v); }
     const partImageId = bytesToUuid(block.subarray(p, p + 16)); p += 16;
     const targetId = bytesToUuid(block.subarray(p, p + 16)); p += 16;
-    const partFlags = block.readUInt32LE(p); p += 4;
-    let partMaxAge; [partMaxAge, p] = readFixed(block, p, 8, 8, false);
-    const startColor = [block[p] / 255.0, block[p + 1] / 255.0, block[p + 2] / 255.0, block[p + 3] / 255.0]; p += 4;
-    const endColor = [block[p] / 255.0, block[p + 1] / 255.0, block[p + 2] / 255.0, block[p + 3] / 255.0]; p += 4;
+    // Part section lives in its own buffer: continue with a part-local cursor.
+    const pb = partBytes;
+    let q = 0;
+    const partFlags = pb.readUInt32LE(q); q += 4;
+    let partMaxAge; [partMaxAge, q] = readFixed(pb, q, 8, 8, false);
+    const startColor = [pb[q] / 255.0, pb[q + 1] / 255.0, pb[q + 2] / 255.0, pb[q + 3] / 255.0]; q += 4;
+    const endColor = [pb[q] / 255.0, pb[q + 1] / 255.0, pb[q + 2] / 255.0, pb[q + 3] / 255.0]; q += 4;
     let startScaleX, startScaleY, endScaleX, endScaleY;
-    [startScaleX, p] = readFixed(block, p, 3, 5, false);
-    [startScaleY, p] = readFixed(block, p, 3, 5, false);
-    [endScaleX, p] = readFixed(block, p, 3, 5, false);
-    [endScaleY, p] = readFixed(block, p, 3, 5, false);
+    [startScaleX, q] = readFixed(pb, q, 3, 5, false);
+    [startScaleY, q] = readFixed(pb, q, 3, 5, false);
+    [endScaleX, q] = readFixed(pb, q, 3, 5, false);
+    [endScaleY, q] = readFixed(pb, q, 3, 5, false);
+    let startGlow = 0, endGlow = 0, blendSrc = 7, blendDst = 9;
+    if ((partFlags & 0x10000) && pb.length >= q + 2) {
+      startGlow = pb[q] / 255.0;
+      endGlow = pb[q + 1] / 255.0;
+      q += 2;
+    }
+    if ((partFlags & 0x20000) && pb.length >= q + 2) {
+      blendSrc = pb[q];
+      blendDst = pb[q + 1];
+      q += 2;
+    }
     return {
       crc, flags, pattern,
       maxAge, startAge, innerAngle, outerAngle,
@@ -488,6 +516,7 @@ function parseLegacyPsBlock(block) {
       partFlags, partMaxAge, startColor, endColor,
       startScale: [startScaleX, startScaleY],
       endScale: [endScaleX, endScaleY],
+      startGlow, endGlow, blendSrc, blendDst,
     };
   } catch (e) {
     return null;
@@ -1453,7 +1482,7 @@ class Session {
       }
       let particle = null;
       if (ps.length >= 86) {
-        try { particle = parseLegacyPsBlock(ps.subarray(0, 86)); } catch (e) { /* ignore */ }
+        try { particle = parseLegacyPsBlock(ps); } catch (e) { /* ignore */ }
       }
       let textureIds = te && te.length ? extractTextureIds(te, 32) : [];
       let textureId = te.length >= 16 ? bytesToUuid(te.subarray(0, 16)) : null;
@@ -1496,9 +1525,10 @@ class Session {
         obj.textureId = bytesToUuid(te.subarray(0, 16));
         obj.textureIds = extractTextureIds(te, 32);
       }
-      // particle system in PSBlock variable
+      // particle system in PSBlock variable (full buffer: the parser unwraps
+      // modern size headers and keeps trailing glow/blend bytes)
       if (ps.length > 0) {
-        let particle2 = ps.length === 86 ? parseLegacyPsBlock(ps) : null;
+        let particle2 = parseLegacyPsBlock(ps);
         if (particle2 === null && ps.length >= 86) particle2 = parseLegacyPsBlock(ps.subarray(0, 86));
         if (particle2 === null && ps.length > 0) particle2 = { hasParticles: true, rawLen: ps.length };
         if (particle2) obj.particle = particle2;

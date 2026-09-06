@@ -24,7 +24,7 @@ import { sculptGridResolution } from './assets/sculpt_grid.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.73 (2026-09-06) - fix circular userData that broke every shared-texture clone';
+const APP_BUILD = 'v100.74 (2026-09-06) - fix chat keydown braces that threw on every keystroke';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -5619,18 +5619,17 @@ chatInput.addEventListener('keydown', (e) => {
       return;
     }
     if (command.type === 'teleport-coordinates') {
-        const targetSimX = Math.min(regionSize[0] - 0.5, Math.max(0.5, command.x));
-        const targetSimY = Math.min(regionSize[1] - 0.5, Math.max(0.5, command.y));
-        const targetSimZ = command.z ?? (terrainHeightAt(targetSimX, targetSimY) + 1.5);
-        // Via the sim (TeleportLocal), never by setting playerPos directly: a
-        // local jump is just snapped back to wherever the sim still has the
-        // agent -- same rule as double-click teleport below.
-        send({ type: 'teleport', x: targetSimX, y: targetSimY, z: targetSimZ });
-        addChatLine('System', `Teleporting to (${targetSimX.toFixed(1)}, ${targetSimY.toFixed(1)}, ${targetSimZ.toFixed(1)})`);
-        chatInput.value = '';
-        chatInput.blur();
-        return;
-      }
+      const targetSimX = Math.min(regionSize[0] - 0.5, Math.max(0.5, command.x));
+      const targetSimY = Math.min(regionSize[1] - 0.5, Math.max(0.5, command.y));
+      const targetSimZ = command.z ?? (terrainHeightAt(targetSimX, targetSimY) + 1.5);
+      // Via the sim (TeleportLocal), never by setting playerPos directly: a
+      // local jump is just snapped back to wherever the sim still has the
+      // agent -- same rule as double-click teleport below.
+      send({ type: 'teleport', x: targetSimX, y: targetSimY, z: targetSimZ });
+      addChatLine('System', `Teleporting to (${targetSimX.toFixed(1)}, ${targetSimY.toFixed(1)}, ${targetSimZ.toFixed(1)})`);
+      chatInput.value = '';
+      chatInput.blur();
+      return;
     }
     if (command.type === 'teleport-name') {
       // Not coordinates: a place, NPC or avatar name.
@@ -5648,6 +5647,7 @@ chatInput.addEventListener('keydown', (e) => {
         chatInput.value = '';
         chatInput.blur();
         return;
+      }
     }
     if (command.type === 'im') {
       const rest = command.args;

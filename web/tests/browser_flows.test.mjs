@@ -632,3 +632,84 @@ test('the clone walk terminates even if the registry is given a cycle', () => {
   disposeRegisteredClones(a);
   assert.equal(count, 1, 'each texture is visited at most once');
 });
+
+// The chat keydown handler, lifted from app.js and run against stubs. A brace
+// slip here parses fine and only shows up at runtime, so it needs exercising
+// rather than eyeballing.
+const chatKeydownHandler = (() => {
+  const src = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  const start = src.indexOf("chatInput.addEventListener('keydown'");
+  assert.ok(start > 0, 'chat keydown handler not found in app.js');
+  let depth = 0, end = -1;
+  for (let i = start; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) { end = src.indexOf(';', i) + 1; break; }
+  }
+  assert.ok(end > start, 'chat keydown handler is unbalanced');
+  const body = src.slice(start, end);
+  return (deps) => {
+    let captured = null;
+    // Attach onto the caller's object rather than a copy, so writes the
+    // handler makes (clearing .value, blurring) are visible to the test.
+    deps.chatInput.addEventListener = (_evt, fn) => { captured = fn; };
+    const scope = { ...deps };
+    const names = Object.keys(scope);
+    new Function(...names, body)(...names.map((n) => scope[n]));
+    return captured;
+  };
+})();
+
+const runChat = (text, key = 'Enter') => {
+  const sent = [];
+  const lines = [];
+  const input = { value: text, blur() { this.blurred = true; }, blurred: false };
+  const handler = chatKeydownHandler({
+    chatInput: input,
+    parseChatCommand,
+    send: (m) => sent.push(m),
+    addChatLine: (who, msg) => lines.push(`${who}: ${msg}`),
+    addImLine: (_a, msg, _b, label) => lines.push(`IM->${label}: ${msg}`),
+    LANDMARKS: [{ name: 'Plaza' }],
+    regionSize: [256, 256],
+    terrainHeightAt: () => 20,
+    // parseChatCommand lower-cases the query before handing it over.
+    resolveTpName: (q) => (q === 'plaza'
+      ? { label: 'Plaza', pos: [100, 120, 21] } : null),
+    resolveImTarget: (n) => (n === 'syra'
+      ? { uuid: 'u-1', label: 'Syra', isNPC: false } : null),
+    selfChatName: 'Guest User7',
+  });
+  handler({ key });
+  return { sent, lines, input };
+};
+
+test('a non-Enter keystroke in the chat box is a no-op, not a crash', () => {
+  // The Enter guard once closed 40 lines early, leaving the rest of the body
+  // running on every keydown while referring to `command`, which is scoped
+  // inside that guard -- so every keystroke threw ReferenceError and chat was
+  // unusable. Braces balanced overall, so it parsed and shipped.
+  const { sent, lines } = runChat('hello', 'h');
+  assert.deepEqual(sent, [], 'a plain keystroke must not send anything');
+  assert.deepEqual(lines, [], 'a plain keystroke must not write chat lines');
+});
+
+test('plain chat, /im and /tp each reach their own branch', () => {
+  const plain = runChat('hello there');
+  assert.deepEqual(plain.sent, [{ type: 'chat', message: 'hello there', channel: 0 }]);
+  assert.equal(plain.input.value, '', 'the box is cleared after sending');
+
+  // /im and the plain-chat send were nested inside the teleport-name branch by
+  // the missing brace, so neither was reachable for a non-teleport command.
+  const im = runChat('/im Syra hi there');
+  assert.deepEqual(im.sent, [{ type: 'im', targetId: 'u-1', message: 'hi there' }]);
+  assert.ok(im.lines.some((l) => l.startsWith('IM->Syra:')));
+
+  const tp = runChat('/tp Plaza');
+  assert.equal(tp.sent.length, 1);
+  assert.equal(tp.sent[0].type, 'teleport');
+  assert.deepEqual([tp.sent[0].x, tp.sent[0].y], [100, 120]);
+
+  const coords = runChat('/tp 10 20');
+  assert.equal(coords.sent[0].type, 'teleport');
+  assert.deepEqual([coords.sent[0].x, coords.sent[0].y, coords.sent[0].z], [10, 20, 21.5]);
+});

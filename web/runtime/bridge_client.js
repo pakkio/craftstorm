@@ -16,6 +16,9 @@ export class BridgeClient {
 
   connect(url) {
     this.close();
+    // Buffered scene messages belong to the old simulator session.  Letting
+    // them cross a reconnect can resurrect objects after a fresh login.
+    this.queue.clear();
     return new Promise((resolve, reject) => {
       const socket = new this.WebSocketImpl(url);
       this.socket = socket;

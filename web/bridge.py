@@ -1244,12 +1244,18 @@ class Session:
     async def send_agent_update(self):
         import math
         yaw = self.yaw
-        # body-rotation quaternion around Z axis, packed as (x,y,z) like the wire format
-        qz = math.sin(yaw / 2.0)
-        qw = math.cos(yaw / 2.0)
+        # Three.js uses local -Z as forward; OpenSim avatars use local +X.
+        # After the scene's (x, y, z) -> (x, z, -y) frame conversion, Three
+        # yaw maps to OpenSim yaw + PI/2. Sending the raw Three yaw made visual
+        # east become simulator south, stranding the real avatar at Y=0 while
+        # the browser prediction walked along the rock path.
+        sim_yaw = (yaw + math.pi * 1.5) % (math.pi * 2.0) - math.pi
+        # Body-rotation quaternion around Z, packed as xyz with positive w
+        # implied by the wire decoder. Wrapping above keeps cos(angle/2) >= 0.
+        qz = math.sin(sim_yaw / 2.0)
         body_rot = struct.pack("<fff", 0.0, 0.0, qz)  # w implied by unpackFromVector3 on sim side
         head_rot = body_rot
-        cam_at_x, cam_at_y = math.sin(yaw), math.cos(yaw)
+        cam_at_x, cam_at_y = -math.sin(yaw), math.cos(yaw)
         body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
         body += body_rot
         body += head_rot
@@ -1264,7 +1270,7 @@ class Session:
         cx, cy, cz = self.cam_pos if self.cam_pos else self._ref_pos()
         body += struct.pack("<fff", cx, cy, cz)      # CameraCenter
         body += struct.pack("<fff", cam_at_x, cam_at_y, 0.0)  # CameraAtAxis
-        body += struct.pack("<fff", cam_at_y, -cam_at_x, 0.0)  # CameraLeftAxis
+        body += struct.pack("<fff", -cam_at_y, cam_at_x, 0.0)  # CameraLeftAxis
         body += struct.pack("<fff", 0.0, 0.0, 1.0)      # CameraUpAxis
         # Feeds ScenePresence.DrawDistance, which gates ObjectsCullingByDistance.
         # Matching it to our own draw distance lets the sim cull upstream instead
@@ -2849,7 +2855,10 @@ class Session:
             particle = None
             if len(_ps) >= 86:
                 try:
-                    particle = self._parse_legacy_ps_block(_ps[:86])
+                    # Keep the complete variable block: modern OpenSim uses
+                    # [system-size, 68-byte system, part-size, 18-byte part].
+                    # Slicing the first 86 bytes misaligns every field.
+                    particle = self._parse_legacy_ps_block(_ps)
                 except Exception:
                     pass
             texture_ids = self._extract_texture_ids(_te, 32) if _te else []
@@ -2923,9 +2932,10 @@ class Session:
             # particle system in PSBlock variable
             if len(_ps) > 0:
                 particle = self._parse_legacy_ps_block(_ps) if len(_ps) == 86 else None
-                # for variable new-format PSBlock, try generic parse by extracting first 86 if larger
+                # Modern PSBlocks are length-prefixed; the parser unwraps them
+                # when it receives the complete payload.
                 if particle is None and len(_ps) >= 86:
-                    particle = self._parse_legacy_ps_block(_ps[:86])
+                    particle = self._parse_legacy_ps_block(_ps)
                 if particle is None and len(_ps) > 0:
                     # fallback: generic flag so frontend still shows something
                     particle = {"hasParticles": True, "rawLen": len(_ps)}
@@ -3689,6 +3699,9 @@ def _fetch_anim_asset(session, anim_id):
     if not combos:
         raise RuntimeError("no asset caps yet")
     last_err = "no candidate worked"
+    # A response means the cap is reachable.  A missing/bad individual asset
+    # must not disable animation loading for the rest of the session.
+    had_response = False
     for base_url, param in combos:
         try:
             parsed = urllib.parse.urlsplit(base_url)
@@ -3698,6 +3711,7 @@ def _fetch_anim_asset(session, anim_id):
             resp = conn.getresponse()
             raw = resp.read()
             conn.close()
+            had_response = True
             if resp.status != 200 or not raw:
                 last_err = f"{param} -> HTTP {resp.status}"
                 continue
@@ -3710,7 +3724,10 @@ def _fetch_anim_asset(session, anim_id):
         except Exception as e:
             last_err = str(e)
             continue
-    session._anim_cap = None
+    # Only memoize a permanently bad cap after every candidate failed before
+    # producing an HTTP response.  404s are ordinary for stale AO entries.
+    if not had_response:
+        session._anim_cap = None
     raise RuntimeError(f"animation fetch failed across endpoints: {last_err}")
 
 
@@ -4017,6 +4034,16 @@ async def ws_recv(reader):
     if mask:
         payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
     if opcode == 0x8:  # close
+        # Record the peer's WebSocket close details.  This makes it possible to
+        # distinguish a normal browser close (1000) from a proxy/network close
+        # while investigating an avatar logout; previously every case looked
+        # identical in the bridge log.
+        if len(payload) >= 2:
+            code = struct.unpack(">H", payload[:2])[0]
+            reason = payload[2:].decode("utf-8", "replace")
+            _log(f"browser ws close frame code={code} reason={reason!r}")
+        else:
+            _log("browser ws close frame without status")
         return None
     if opcode == 0x1:  # text
         return payload.decode("utf-8", "replace")

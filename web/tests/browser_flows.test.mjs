@@ -16,6 +16,7 @@ import { spinStep, isSpinning, OMEGA_MIN_MAG_SQ } from '../assets/object_spin.js
 import { texAnimFrame, isTexAnimActive, texAnimFaceIndices } from '../assets/texture_anim.js';
 import { sampleClip, sampleJoint, slQuatToThree, slPosToThree, clipTime, blendRotations, blendPositions } from '../assets/anim_clip.js';
 import { createAnimTarget, reconcileTracks, jointContributors, trackStatus, targetJoints, cubicStep } from '../assets/anim_state.js';
+import { sculptGridResolution } from '../assets/sculpt_grid.js';
 
 const asDataModule = (source) => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 const threeModule = asDataModule(fs.readFileSync(new URL('../vendor/three.module.js', import.meta.url), 'utf8'));
@@ -69,6 +70,20 @@ test('browser transport expands bridge object and transform batches into budgete
     { type: 'object', localId: 1 }, { type: 'object', localId: 2 },
     { type: 'object_transform', localId: 1, pos: [1, 2, 3] },
   ]);
+});
+
+test('browser transport drops buffered messages when reconnecting', async () => {
+  const client = new BridgeClient({ WebSocketImpl: FakeWebSocket });
+  let connected = client.connect('ws://bridge.example/one');
+  FakeWebSocket.last.open();
+  await connected;
+  FakeWebSocket.last.receive({ type: 'object', localId: 1 });
+  connected = client.connect('ws://bridge.example/two');
+  FakeWebSocket.last.open();
+  await connected;
+  const events = [];
+  client.drain((event) => events.push(event), { budgetMs: 100, maxMessages: 10 });
+  assert.deepEqual(events, []);
 });
 
 test('browser transport sends login, teleport, chat, and IM commands as JSON', async () => {
@@ -172,6 +187,12 @@ test('texture blob store falls back to memory get/put', async () => {
   await store.put('id1', 128, 'auto', val);
   assert.deepEqual(await store.get('id1', 128, 'auto'), val);
   assert.equal(await store.get('id1', 512, 'auto'), null);
+});
+
+test('sculpt grid preserves legacy non-square map aspect ratios', () => {
+  assert.deepEqual(sculptGridResolution(256, 256, false), { sizeS: 32, sizeT: 32 });
+  assert.deepEqual(sculptGridResolution(64, 256, false), { sizeS: 64, sizeT: 16 });
+  assert.deepEqual(sculptGridResolution(128, 128, true), { sizeS: 16, sizeT: 16 });
 });
 
 test('collision blocks visible, culled, and instanced-proxy walls but not phantom prims', () => {
@@ -291,6 +312,21 @@ test('accelerated intersect matches three.js on dense geometry', () => {
   // Miss rays agree too.
   const missRay = new THREE.Raycaster(new THREE.Vector3(0, 50, 0), new THREE.Vector3(0, 1, 0), 0, 60);
   assert.deepEqual(intersectObjectsAccelerated(missRay, [mesh], false), []);
+});
+
+test('accelerated intersect recursively visits mesh descendants', () => {
+  const root = new THREE.Group();
+  const meshParent = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
+  const child = new THREE.Mesh(
+    new THREE.BoxGeometry(4, 3, 4, 22, 22, 22),
+    new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+  child.position.set(0, 0, -5);
+  meshParent.add(child);
+  root.add(meshParent);
+  root.updateMatrixWorld(true);
+  const ray = new THREE.Raycaster(new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1), 0, 60);
+  const hits = intersectObjectsAccelerated(ray, [root], true);
+  assert.ok(hits.some((hit) => hit.object === child));
 });
 
 test('heavy bvh wall still blocks and single-sided falls back', () => {  globalThis.window = { location: { search: '' } };

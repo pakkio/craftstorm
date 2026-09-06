@@ -10,6 +10,9 @@
 
 import * as THREE from '../vendor/three.module.js';
 
+const _delta = new THREE.Quaternion();
+const _axis = new THREE.Vector3();
+
 // Squared-magnitude cutoff mirroring the viewer's MAG_CUTOFF check
 // (omega > 0.00001 on magVecSquared): slower than this is visually static.
 export const OMEGA_MIN_MAG_SQ = 0.00001;
@@ -31,12 +34,9 @@ export function spinStep(quaternion, omega, dt) {
   const mag = Math.sqrt(x * x + y * y + z * z);
   const angle = mag * dt;
   if (!(angle > 0)) return 0;
-  const dq = new THREE.Quaternion();
-  dq.setFromAxisAngle(
-    new THREE.Vector3(x / mag, y / mag, z / mag),
-    angle
-  );
-  quaternion.multiply(dq);
+  _axis.set(x / mag, y / mag, z / mag);
+  _delta.setFromAxisAngle(_axis, angle);
+  quaternion.multiply(_delta);
   // Post-multiplied unit quaternions stay unit up to float error; renormalize
   // defensively so a days-long spin cannot drift into a skew.
   quaternion.normalize();

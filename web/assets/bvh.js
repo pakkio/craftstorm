@@ -396,23 +396,16 @@ export function intersectObjectsAccelerated(raycaster, objects, recursive, opts 
   const meshes = [];
   const others = [];
   const visit = (node) => {
-    if (!node || !raycaster.layers.test(node.layers)) return;
-    if (node.isMesh) meshes.push(node);
-    else others.push(node);
-    if (recursive && node.children) {
-      for (const child of node.children) {
-        if (child && raycaster.layers.test(child.layers)) {
-          if (child.isMesh) meshes.push(child);
-          else { others.push(child); if (child.children) visitChildren(child); }
-        } else if (child && child.children) {
-          // three.js still recurses into children of layer-rejected nodes.
-          visitChildren(child);
-        }
-      }
+    if (!node) return;
+    if (raycaster.layers.test(node.layers)) {
+      if (node.isMesh) meshes.push(node);
+      else others.push(node);
     }
-  };
-  const visitChildren = (node) => {
-    for (const child of node.children || []) visit(child);
+    if (recursive && node.children) {
+      // Match Raycaster recursion even when a parent itself is a mesh: a
+      // skinned/render child can be nested beneath a proxy mesh.
+      for (const child of node.children) visit(child);
+    }
   };
   for (const o of objects) visit(o);
 

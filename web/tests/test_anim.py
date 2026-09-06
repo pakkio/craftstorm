@@ -11,6 +11,7 @@ import sys
 import os
 import unittest
 import uuid
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -58,6 +59,22 @@ def anim_list_packet(sender_id, entries, *, trailing=True):
 
 
 class DecodeTest(unittest.TestCase):
+    def test_modern_particle_block_is_unwrapped_before_decode(self):
+        """OpenSim's variable PSBlock has 68/18 size headers, not 86 flat bytes."""
+        legacy = bytearray(86)
+        struct.pack_into("<I", legacy, 0, 1234)       # CRC: enabled/nonzero
+        legacy[8] = 2                                  # angle pattern
+        struct.pack_into("<H", legacy, 15, 128)       # burst rate: 0.5
+        legacy[23] = 3                                 # burst count
+        legacy[36:52] = uuid.UUID("11111111-2222-3333-4444-555555555555").bytes
+        modern = (struct.pack("<i", 68) + legacy[:68]
+                  + struct.pack("<i", 18) + legacy[68:])
+        parsed = bridge.Session._parse_legacy_ps_block(modern)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["crc"], 1234)
+        self.assertEqual(parsed["burstPartCount"], 3)
+        self.assertEqual(parsed["textureId"], "11111111-2222-3333-4444-555555555555")
+
     def test_full_clip(self):
         raw = anim_asset(joints=[
             ("mHipLeft", [(0.0, 0, 0, 0), (1.0, 0.5, 0, 0)], []),
@@ -99,6 +116,23 @@ class DecodeTest(unittest.TestCase):
         self.assertEqual((x, y, z, w), (0.0, 0.0, 0.0, 1.0))
         q = bridge._anim_maya_q(0, 0, 90)
         self.assertAlmostEqual(q[3], 0.7071, places=3)
+
+    def test_missing_asset_does_not_disable_known_animation_cap(self):
+        class Response:
+            status = 404
+            def read(self): return b""
+        class Connection:
+            def __init__(self, *args, **kwargs): pass
+            def request(self, *args, **kwargs): pass
+            def getresponse(self): return Response()
+            def close(self): pass
+        session = type("Session", (), {
+            "_anim_cap": ("http://assets.example/cap", "asset_id")
+        })()
+        with patch.object(bridge.http.client, "HTTPConnection", Connection):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+                bridge._fetch_anim_asset(session, "missing-anim")
+        self.assertEqual(session._anim_cap, ("http://assets.example/cap", "asset_id"))
 
 
 class AnimMessageTest(unittest.IsolatedAsyncioTestCase):
@@ -158,6 +192,37 @@ class AnimMessageTest(unittest.IsolatedAsyncioTestCase):
         s._handle_kill_object(bytes([1]) + struct.pack("<I", 12), 0)
         self.assertNotIn(obj_id, s.object_anims)
         self.assertNotIn(12, s.objects)
+
+    async def test_agent_update_maps_three_forward_to_sim_cardinals(self):
+        class Loop:
+            async def sock_sendto(self, sock, pkt, host):
+                packets.append(pkt)
+
+        packets = []
+        s = bridge.Session(None, Loop())
+        s.sock = object()
+        s.sim_host = ("127.0.0.1", 9000)
+        s.agent_id = "11111111-2222-3333-4444-555555555555"
+        s.session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        s.cam_pos = [10.0, 20.0, 30.0]
+
+        # Three yaw 0 faces -Z, which maps to sim north (+Y).
+        s.yaw = 0.0
+        await s.send_agent_update()
+        body = packets[-1][7:]  # packet header + high-frequency message id
+        qz = struct.unpack_from("<f", body, 32 + 8)[0]
+        at = struct.unpack_from("<fff", body, 32 + 24 + 1 + 12)
+        self.assertAlmostEqual(qz, 2 ** -0.5, places=5)
+        self.assertEqual(tuple(round(v, 5) for v in at), (0.0, 1.0, 0.0))
+
+        # Three yaw -PI/2 faces +X, identical to sim east (+X).
+        s.yaw = -3.141592653589793 / 2
+        await s.send_agent_update()
+        body = packets[-1][7:]
+        qz = struct.unpack_from("<f", body, 32 + 8)[0]
+        at = struct.unpack_from("<fff", body, 32 + 24 + 1 + 12)
+        self.assertAlmostEqual(qz, 0.0, places=5)
+        self.assertEqual(tuple(round(v, 5) for v in at), (1.0, 0.0, 0.0))
 
     async def test_serve_anim_cache_hit(self):
         anim_id = "cccccccc-dddd-eeee-ffff-000000000003"

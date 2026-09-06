@@ -617,6 +617,7 @@ function finishTextureDecode(tex, bitmap, edge) {
   activeTextureFetches--;
   const oldImage = tex.image;
   tex.image = bitmap;
+  tex.dispose(); // force reallocation of WebGL buffers if dimensions changed
   tex.needsUpdate = true;
   tex.userData.ready = true;
   tex.userData.edge = edge;

@@ -3062,7 +3062,7 @@ async def serve_static(path, writer):
             or not os.path.isfile(full)
             or full.endswith(".py")):
         body = b"404 Not Found"
-        writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+        writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
         await writer.drain()
         return
     with open(full, "rb") as f:
@@ -3801,12 +3801,12 @@ async def serve_anim(anim_id, writer):
     if clip is None:
         session = LAST_LOGGED_IN_SESSION
         if not session or not session.alive:
-            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
         clip = await _ensure_anim_clip(session, anim_id)
         if clip is None:
-            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
     else:
@@ -3834,7 +3834,7 @@ async def serve_mesh(mesh_id, writer):
         session = LAST_LOGGED_IN_SESSION
         if not session or (not getattr(session, "get_mesh_url", None) and not getattr(session, "get_texture_url", None)):
             _log(f"mesh miss {mesh_id[:8]} no GetMesh/GetTexture CAP yet -> 503")
-            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
 
@@ -3866,12 +3866,12 @@ async def serve_mesh(mesh_id, writer):
             json_bytes = await future
         except asyncio.TimeoutError:
             _log(f"mesh fetch timed out for {mesh_id}")
-            writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
         except Exception as e:
             _log(f"mesh fetch failed for {mesh_id}: {e}")
-            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
     else:
@@ -3964,7 +3964,7 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
         session = LAST_LOGGED_IN_SESSION
         if not session or not session.get_texture_url:
             _log(f"texture miss {texture_id[:8]} no CAPS yet -> 503")
-            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
 
@@ -3997,12 +3997,12 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
             png = await future
         except asyncio.TimeoutError:
             _log(f"texture fetch timed out for {texture_id} (leaked worker thread, not retried)")
-            writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
         except Exception as e:
             _log(f"texture fetch failed for {texture_id}: {e}")
-            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
     else:
@@ -4607,7 +4607,7 @@ async def handle_conn(reader, writer):
                     try:
                         texture_id = str(uuidlib.UUID(texture_id))
                     except ValueError:
-                        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         await writer.drain()
                     else:
                         # Distance-graded textures (?edge=) + format negotiation
@@ -4619,7 +4619,7 @@ async def handle_conn(reader, writer):
                     try:
                         anim_id = str(uuidlib.UUID(anim_id))
                     except ValueError:
-                        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         await writer.drain()
                     else:
                         await serve_anim(anim_id, writer)
@@ -4628,7 +4628,7 @@ async def handle_conn(reader, writer):
                     try:
                         mesh_id = str(uuidlib.UUID(mesh_id))
                     except ValueError:
-                        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         await writer.drain()
                     else:
                         await serve_mesh(mesh_id, writer)

@@ -556,3 +556,79 @@ test('anim track reconcile, contributors, ease, and blend', () => {
   assert.equal(cubicStep(1), 1);
   assert.equal(cubicStep(0.5), 0.5);
 });
+
+// The texture-clone registry, lifted out of app.js so it can be exercised
+// against the real vendored three.js rather than a stand-in.
+const textureCloneRegistry = await (async () => {
+  const src = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  const start = src.indexOf('const textureClones = new WeakMap();');
+  const end = src.indexOf('function finishTextureDecode');
+  assert.ok(start > 0 && end > start, 'texture clone registry not found in app.js');
+  return import(asDataModule(src.slice(start, end)
+    + '\nexport { registerTextureClone, disposeRegisteredClones };'));
+})();
+
+test('cloning a shared texture survives a registered clone that shares its userData', () => {
+  const { registerTextureClone } = textureCloneRegistry;
+  // makePrimMaterial gives every transformed face its own clone of the one
+  // shared Texture, and cloneWithTexXform points that clone's .userData at
+  // the *shared* texture's object so readiness/opacity flags stay common.
+  // Recording the clone inside that shared userData therefore made it
+  // reference itself, and Texture.copy() deep-copies userData through
+  // JSON.stringify -- so the second face to want any shared texture threw
+  // "Converting circular structure to JSON", killing the whole bridge
+  // message batch and leaving the scene untextured.
+  const shared = new THREE.Texture();
+  shared.userData = { ready: true, opaque: true, waiters: [] };
+
+  const first = shared.clone();
+  first.userData = shared.userData;
+  registerTextureClone(shared, first);
+
+  assert.doesNotThrow(() => shared.clone(),
+    'a second clone of a shared texture must not trip Texture.copy on a userData cycle');
+  assert.ok(!('_clones' in shared.userData),
+    'clone bookkeeping must stay out of userData, which three.js JSON-copies');
+});
+
+test('a texture upgrade disposes chained clones, not just the first generation', () => {
+  const { registerTextureClone, disposeRegisteredClones } = textureCloneRegistry;
+  // A static face can already be showing a transformed clone, which
+  // ensureTexAnimMaterials then clones again for its animated copy. Every
+  // generation holds its own GPU allocation sized to the low-res image, so
+  // all of them need disposing when the full-res one lands -- a missed one
+  // renders as an opaque white patch that no exposure change can fix.
+  const disposed = [];
+  const track = (tex, name) => {
+    const orig = tex.dispose.bind(tex);
+    tex.dispose = () => { disposed.push(name); orig(); };
+    return tex;
+  };
+  const shared = track(new THREE.Texture(), 'shared');
+  const xform = track(shared.clone(), 'xform');
+  registerTextureClone(shared, xform);
+  const animated = track(xform.clone(), 'animated');
+  registerTextureClone(xform, animated);
+  // Texture.needsUpdate is a write-only accessor in three.js; the readable
+  // effect of setting it is the per-instance version counter ticking up.
+  const before = [xform.version, animated.version];
+
+  disposeRegisteredClones(shared);
+  assert.deepEqual(disposed.sort(), ['animated', 'xform'],
+    'both clone generations dispose; the source is disposed by its own caller');
+  assert.deepEqual([xform.version, animated.version],
+    [before[0] + 1, before[1] + 1],
+    'disposed clones must be flagged for re-upload');
+});
+
+test('the clone walk terminates even if the registry is given a cycle', () => {
+  const { registerTextureClone, disposeRegisteredClones } = textureCloneRegistry;
+  const a = new THREE.Texture();
+  const b = new THREE.Texture();
+  registerTextureClone(a, b);
+  registerTextureClone(b, a);   // never built this way; the walk must not hang
+  let count = 0;
+  for (const t of [a, b]) { const d = t.dispose.bind(t); t.dispose = () => { count++; d(); }; }
+  disposeRegisteredClones(a);
+  assert.equal(count, 1, 'each texture is visited at most once');
+});

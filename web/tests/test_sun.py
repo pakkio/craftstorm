@@ -52,3 +52,24 @@ class ParseViewerTime(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ZeroSunDirection(unittest.TestCase):
+    """A sim with no sun module still sends this packet, with SunDirection
+    left at zeros. That zero vector, forwarded to the client, normalises to
+    (0,0,0), which reads as 'sun exactly on the horizon': both sky sprites
+    pass their visibility test at once and land on the player's own position,
+    covering the view in white. parse_viewer_time still reports it faithfully
+    -- the drop decision belongs to the caller (_handle_viewer_time) -- so
+    what this pins is that a zero direction stays recognisable as one."""
+
+    def test_zero_direction_is_reported_as_zero_not_normalised_away(self):
+        data = viewer_time_body(direction=(0.0, 0.0, 0.0), phase=0.0)
+        sun = bridge.parse_viewer_time(data, 0)
+        self.assertEqual(sun["direction"], [0.0, 0.0, 0.0])
+        self.assertLess(max(abs(c) for c in sun["direction"]), 1e-6)
+
+    def test_real_direction_is_not_mistaken_for_the_zero_case(self):
+        data = viewer_time_body(direction=(-0.707, 0.0, 0.707), phase=2.356)
+        sun = bridge.parse_viewer_time(data, 0)
+        self.assertGreater(max(abs(c) for c in sun["direction"]), 1e-6)

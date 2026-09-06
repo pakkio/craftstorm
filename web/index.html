@@ -30,7 +30,11 @@
   /* Hidden until real sun data exists to draw (see applySunUpdate) -- this
      server may never send any, same as the digital Time: readout beside it
      in #hud-stats, so both default to absent rather than a fake/frozen face. */
-  #hud-clock { margin-top: 4px; background: rgba(10,15,20,0.55); border: 1px solid rgba(255,224,138,0.35); border-radius: 50%; }
+  /* Global canvas{width:100%;height:100%} (above) targets the main WebGL
+     canvas filling its container -- it also stretched this one's 34x34
+     pixel buffer to fill the whole HUD panel width. Pin its display size
+     back to its actual resolution. */
+  #hud-clock { width: 34px; height: 34px; margin-top: 4px; background: rgba(10,15,20,0.55); border: 1px solid rgba(255,224,138,0.35); border-radius: 50%; }
   #hud-clock[hidden] { display: none; }
   #hud-render { font-size: 13px; color: #cde; margin-top: 3px; font-family: monospace; letter-spacing: 0.5px; }
   #hud-compass { position: relative; width: max-content; margin-top: 2px; font-family: monospace; }
@@ -38,9 +42,11 @@
   #hud-hdg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); font-size: 10px; color: #ffd166; letter-spacing: 1px; background: rgba(10,15,20,.65); padding: 0 4px; border-radius: 3px; white-space: nowrap; }
   /* #hud is pointer-events:none so it never eats clicks meant for the world;
      the slider has to opt back in or it cannot be dragged. */
-  #hud-draw { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
-  #hud-draw label { font-size: 11px; color: #cde; }
-  #hud-draw input[type=range] { flex: 1; max-width: 160px; accent-color: #6cf; cursor: pointer; }
+  #hud-draw, #hud-brightness, #hud-time { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
+  #hud-draw label, #hud-brightness label, #hud-time label { font-size: 11px; color: #cde; }
+  #hud-time .tbtn { padding: 3px 8px; font-size: 11px; }
+  #hud-draw input[type=range], #hud-brightness input[type=range] { flex: 1; max-width: 160px; accent-color: #6cf; cursor: pointer; }
+  #brightness-value { font-size: 11px; color: #8fb; min-width: 32px; font-family: monospace; }
   #draw-distance-value { font-size: 11px; color: #8fb; min-width: 38px; font-family: monospace; }
 
   #chatlog {
@@ -161,6 +167,21 @@
     <input id="draw-distance" type="range" min="10" max="256" step="1" value="128">
     <span id="draw-distance-value">128m</span>
   </div>
+  <div id="hud-brightness">
+    <label for="brightness">Brightness</label>
+    <input id="brightness" type="range" min="0.4" max="2.5" step="0.1" value="1.0">
+    <span id="brightness-value">1.0×</span>
+  </div>
+  <!-- This grid's OpenSim build ships no sun module, so the day/night sync
+       never receives a clock to follow. This drives the exact same path a
+       real sun update would, so the lighting, sun/moon and clock all work
+       off it. -->
+  <div id="hud-time">
+    <label>Time of day</label>
+    <button id="set-afternoon" class="tbtn" type="button">3pm</button>
+    <button id="set-noon" class="tbtn" type="button">Noon</button>
+    <button id="set-night" class="tbtn" type="button">Night</button>
+  </div>
   <div id="hud-stats">Objs: 0 | Avatars: 0</div>
   <!-- Own element, not nested in #hud-stats: that div's content is replaced
        wholesale via innerHTML on every stats refresh (see updateHudStats),
@@ -251,6 +272,6 @@
 <div id="version-badge" style="position: absolute; top: 10px; right: 10px; font-size: 11px; color: #9bb; background: rgba(10,15,20,0.7); border: 1px solid rgba(100,160,200,0.25); padding: 4px 8px; border-radius: 4px; pointer-events: none; z-index: 100; font-family: monospace;">
 </div>
 
-<script type="module" src="app.js?v=100.61"></script>
+<script type="module" src="app.js?v=100.73"></script>
 </body>
 </html>

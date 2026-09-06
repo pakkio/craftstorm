@@ -1646,6 +1646,23 @@ class Session:
         SunPhase with our own arc formula.
         """
         sun = parse_viewer_time(data, pos)
+        # A sim with no sun module still sends this packet on schedule, with
+        # SunDirection left at zeros. That is not a usable direction, and
+        # forwarding it drove the client's sky bodies onto the camera (see
+        # applySunUpdate in app.js). Drop it here so the client never has to
+        # reason about it, and log the first one so this is diagnosable
+        # instead of looking like "no day/night messages at all" -- which is
+        # exactly how it read before, because nothing on this path logged.
+        if max(abs(c) for c in sun["direction"]) < 1e-6:
+            if not getattr(self, "_warned_zero_sun", False):
+                self._warned_zero_sun = True
+                _log("viewer time: SunDirection is all zeros (no sun module on this sim); "
+                     "not forwarding day/night updates")
+            return
+        if not getattr(self, "_logged_sun", False):
+            self._logged_sun = True
+            _log(f"viewer time: sun dir={[round(c, 3) for c in sun['direction']]} "
+                 f"phase={sun['phase']:.3f} secPerDay={sun['secPerDay']}")
         asyncio.ensure_future(self.to_browser({"type": "sun", **sun}))
 
     def _handle_avatar_appearance(self, data, pos):
@@ -4077,12 +4094,18 @@ def parse_region_handshake_terrain(data, pos):
     A zero/unset slot is substituted with the matching DEFAULT_TERRAIN_TEXTURE_IDS
     entry, same as the real viewer's own per-slot fallback -- a region that
     only configures slot 0 is a common, valid case, not "no terrain data".
+    Exception: if all four slots are unset, defaults are deliberately NOT
+    substituted (see the all-zero check below) -- those defaults are Linden
+    Lab's proprietary library assets, confirmed 404 against a real OpenSim
+    grid's asset server, and a terrain that's solid white wherever a failed
+    texture load reads back as WebGL's opaque white is worse than the
+    client's plain procedural placeholder it would otherwise replace.
 
-    Returns (terrain_dict_or_None, error_or_None). None only for a packet too
-    short for this tail (or an old/nonstandard sim that never included it) --
-    reported as an error string for the caller to log, with no exception
-    raised, so the region message still goes out with just water height and
-    the client keeps its placeholder ground.
+    Returns (terrain_dict_or_None, error_or_None). None both for a packet too
+    short for this tail (or an old/nonstandard sim that never included it) and
+    for the all-four-unset case above -- reported as an error string for the
+    caller to log, with no exception raised, so the region message still goes
+    out with just water height and the client keeps its placeholder ground.
     """
     try:
         pos += 4    # BillableFactor
@@ -4100,6 +4123,20 @@ def parse_region_handshake_terrain(data, pos):
         # still has to send the region message (sim name, water height) it
         # already parsed before calling this.
         return None, str(e)
+    if all(d == ZERO_UUID_STR for d in detail_ids):
+        # The real viewer would substitute DEFAULT_TERRAIN_TEXTURE_IDS here
+        # (see the per-slot substitution below), but those are Linden Lab's
+        # proprietary library assets under fixed UUIDs -- confirmed by
+        # directly fetching all four against this grid's asset server: every
+        # one 404s. Most OpenSim installs don't carry LL's exact library
+        # content, so a region that configures none of its 4 slots (this
+        # grid's actual case) would otherwise trade a working procedural
+        # placeholder for a terrain that's solid white wherever those loads
+        # fail -- worse than the placeholder it replaced, not better. The
+        # client's own load-failure fallback exists for the partial case
+        # below, but treating "all four unset" as "no usable terrain data at
+        # all" and keeping the placeholder is the reliable choice here.
+        return None, "all-zero terrain texture ids (grid-default textures not verified fetchable)"
     detail_ids = [d if d != ZERO_UUID_STR else DEFAULT_TERRAIN_TEXTURE_IDS[i]
                   for i, d in enumerate(detail_ids)]
     return {

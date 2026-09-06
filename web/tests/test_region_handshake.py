@@ -39,17 +39,22 @@ class ParseRegionHandshakeTerrain(unittest.TestCase):
         self.assertEqual(terrain["startHeight"], [0, 10, 20, 30])
         self.assertEqual(terrain["heightRange"], [5, 5, 5, 5])
 
-    def test_all_zero_texture_ids_fall_back_to_grid_defaults_per_slot(self):
-        # Matches indra/newview/llvlcomposition.cpp's own setDetailAssetID:
-        # a null/zero incoming UUID leaves that slot at its pre-loaded
-        # default rather than meaning "no terrain data at all" -- a region
-        # that configures none of its 4 slots is common and valid, not an
-        # error case, and should render the same standard ground the real
-        # viewer would, not the placeholder.
+    def test_all_zero_texture_ids_keep_the_placeholder(self):
+        # The real viewer would substitute its library default textures here
+        # (indra/newview/llvlcomposition.cpp's setDetailAssetID treats a
+        # null/zero UUID as "leave this slot at its default", not an error).
+        # DEFAULT_TERRAIN_TEXTURE_IDS exists to do exactly that -- but those
+        # are Linden Lab's proprietary assets under fixed UUIDs, and a direct
+        # fetch test against a real OpenSim grid (most installs don't carry
+        # LL's exact library content) confirmed all four 404. Trading a
+        # working procedural placeholder for terrain that's solid white
+        # wherever those loads fail is a regression, not an improvement, so
+        # "all four unset" deliberately keeps meaning "no usable terrain
+        # data" here rather than reaching for defaults known not to resolve.
         data = terrain_tail([bridge.ZERO_UUID_STR] * 4, [0, 0, 0, 0], [10, 10, 10, 10])
         terrain, err = bridge.parse_region_handshake_terrain(data, 0)
-        self.assertIsNone(err)
-        self.assertEqual(terrain["textureIds"], list(bridge.DEFAULT_TERRAIN_TEXTURE_IDS))
+        self.assertIsNone(terrain)
+        self.assertIsNotNone(err)
 
     def test_partial_zero_texture_ids_only_substitute_the_unset_slots(self):
         real_id = str(uuid.uuid4())

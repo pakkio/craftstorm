@@ -24,7 +24,7 @@ import { sculptGridResolution } from './assets/sculpt_grid.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.61 (2026-09-06) - add analog clock to the HUD';
+const APP_BUILD = 'v100.73 (2026-09-06) - fix circular userData that broke every shared-texture clone';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -250,11 +250,22 @@ const SKY_BODY_DISTANCE = 2000; // inside skyDome's 2400 radius
 // heavier theme/light update below which only runs when new sun data
 // arrives. Cheap: two scaled vector adds, no allocations after startup.
 function updateSkyBodyPositions() {
-  if (!sunDirThree) return;
+  // Second guard on the same hazard applySunUpdate rejects: these sprites are
+  // depthTest:false and toneMapped:false, so one placed near the camera is an
+  // unmissable white sheet over the whole scene rather than a subtle glitch.
+  // Never trust a direction that cannot actually push them out to the sky.
+  if (!sunDirThree || sunDirThree.lengthSq() < 1e-6) {
+    sunSprite.visible = false;
+    moonSprite.visible = false;
+    return;
+  }
   sunSprite.position.copy(playerPos).addScaledVector(sunDirThree, SKY_BODY_DISTANCE);
-  sunSprite.visible = sunDirThree.y > -0.05;
   moonSprite.position.copy(playerPos).addScaledVector(sunDirThree, -SKY_BODY_DISTANCE);
-  moonSprite.visible = sunDirThree.y < 0.05;
+  // Strictly opposite hemispheres: the moon is the anti-sun here, so the two
+  // can never both be up (and so can never both sit on the horizon line at
+  // once, which is where the degenerate case put them).
+  sunSprite.visible = sunDirThree.y > -0.05;
+  moonSprite.visible = !sunSprite.visible;
 }
 
 // The one heavier update: sky/fog color, hemisphere/ambient light color and
@@ -290,7 +301,18 @@ function updateDayNightTheme() {
 
 function applySunUpdate(msg) {
   if (!Array.isArray(msg.direction) || msg.direction.length !== 3) return;
-  sunDirThree = simToThree(msg.direction).normalize();
+  const dir = simToThree(msg.direction);
+  // A sim with no sun module still broadcasts SimulatorViewerTimeMessage, it
+  // just leaves SunDirection as zeros. Vector3.normalize() maps (0,0,0) to
+  // (0,0,0) rather than failing, and a zero direction is catastrophic here:
+  // it reads as "sun exactly on the horizon", so both sky bodies pass their
+  // visibility test at once, and scaling it by SKY_BODY_DISTANCE puts both
+  // sprites at the player's own position -- a 90m sprite ~3m from the
+  // camera, drawn depthTest:false in the transparent pass, which is an
+  // opaque white sheet over the entire scene that no exposure setting can
+  // affect. Reject it and keep whatever the scene had.
+  if (dir.lengthSq() < 1e-6) return;
+  sunDirThree = dir.normalize();
   if (typeof msg.phase === 'number') lastSunPhase = msg.phase;
   updateDayNightTheme();
   updateHudStats();
@@ -459,6 +481,7 @@ function buildTerrainBlendMaterial(terrain) {
   const mat = new THREE.MeshStandardMaterial({ map: tex0 || makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.FrontSide });
   const sh = terrain.startHeight, hr = terrain.heightRange; // each [SW, SE, NW, NE]
   mat.onBeforeCompile = (shader) => {
+    mat.userData.shader = shader; // handle kept so watchTerrainTextureLoads can patch uniforms after compile
     shader.uniforms.tTerrain0 = { value: tex0 };
     shader.uniforms.tTerrain1 = { value: tex1 };
     shader.uniforms.tTerrain2 = { value: tex2 };
@@ -501,7 +524,54 @@ float terrainBilinear(vec4 c, float x, float y) {
   diffuseColor.rgb *= (g0.rgb * w0 + g1.rgb * w1 + g2.rgb * w2 + g3.rgb * w3) / wsum;
 }`);
   };
+  watchTerrainTextureLoads(mat, [tex0, tex1, tex2, tex3]);
   return mat;
+}
+
+// A texture that fails to fetch (network 404/400/504 -- see
+// fetchTextureNetwork's `permanent` handling) never gets image data, and
+// texture2D() on an never-uploaded sampler reads back as WebGL's opaque
+// white, not black. diffuseColor.rgb *= that sample leaves the surface at
+// its default white, so a failed slot doesn't just show a black hole (as a
+// null uniform would) -- it makes wherever that slot's blend weight is
+// nonzero flat white, easily read as "the whole terrain is white" if every
+// slot fails together (true right now for any grid, like this one, that
+// doesn't carry Linden Lab's library assets under DEFAULT_TERRAIN_TEXTURE_IDS'
+// exact UUIDs). Polls rather than hooking loadTexture's onReady because
+// that callback only ever fires on success (see finishTextureDecode) --
+// there is no existing failure notification to hook into.
+function watchTerrainTextureLoads(mat, textures, attemptsLeft = 12) {
+  const shader = mat.userData.shader;
+  if (!shader) { setTimeout(() => watchTerrainTextureLoads(mat, textures, attemptsLeft), 250); return; }
+  let goodTex = null;
+  let anyPending = false;
+  for (const t of textures) {
+    if (t && t.userData.ready) goodTex = goodTex || t;
+    else if (t && !t.userData.failed) anyPending = true;
+  }
+  if (!goodTex && anyPending && attemptsLeft > 0) {
+    setTimeout(() => watchTerrainTextureLoads(mat, textures, attemptsLeft - 1), 250);
+    return;
+  }
+  if (!goodTex) {
+    // Every slot failed (or is still stuck after ~3s, treated the same way):
+    // the blend has nothing real to show. Fall back to the plain procedural
+    // ground instead of leaving the fancy shader painting flat white -- the
+    // failure mode this function exists to avoid.
+    if (terrainMaterial === mat) {
+      const fallback = new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.FrontSide });
+      terrainMaterial = fallback;
+      for (const m of terrainMeshes.values()) { if (m.material === mat) m.material = fallback; }
+    }
+    return;
+  }
+  // At least one slot loaded: repoint any failed slot's sampler at it so a
+  // missing texture borrows a real one's color instead of contributing white.
+  for (let i = 0; i < textures.length; i++) {
+    const t = textures[i];
+    if (!t || t.userData.failed) shader.uniforms[`tTerrain${i}`].value = goodTex;
+  }
+  if (anyPending && attemptsLeft > 0) setTimeout(() => watchTerrainTextureLoads(mat, textures, attemptsLeft - 1), 250);
 }
 
 function applyRealTerrainTextures(terrain) {
@@ -903,6 +973,66 @@ function decodeTextureBlob(blob, tex, edge, isUpgrade) {
   });
 }
 
+// Two call sites clone a texture rather than referencing it directly
+// (cloneWithTexXform for a per-face repeat/offset/rotation, and
+// ensureTexAnimMaterials for an llSetTextureAnim face): each needs its own
+// Texture instance because those properties are per-instance, not shared.
+// In this three.js (r152+), Texture.image is a getter over a shared Source
+// object, and .clone() -> .copy() points the clone at that *same* Source
+// (`this.source = source.source`) rather than copying the image -- so a
+// clone's pixels are automatically always correct, live, with no syncing
+// needed. What is NOT shared is the GPU-side upload: three.js tracks that
+// per Texture instance, and only the texture .dispose() is actually called
+// on ever gets its stale-sized WebGL buffer freed and reallocated (the
+// reason finishTextureDecode calls it below in the first place). A clone
+// never has .dispose() called on itself, so when the shared image resolves
+// bigger later -- an ordinary progressive upgrade -- the clone tries to
+// upload the new size into its original, smaller GPU allocation and Chrome
+// logs exactly the "glTexSubImage2DRobustANGLE: Offset overflows texture
+// dimensions" warning seen in devtools, leaving that face blank (reads back
+// as opaque white, independent of exposure/brightness -- there is no image
+// data at all, so a white avatar/prim/terrain patch survives any exposure
+// setting the same way). registerTextureClone/disposeRegisteredClones below
+// close that gap by disposing every registered clone in step with its
+// source.
+//
+// The list deliberately lives in a WeakMap and NOT in userData: a
+// cloneWithTexXform clone points its own .userData at the shared texture's
+// object so readiness/opacity flags stay common, so a list parked there
+// would reference itself through the clones it holds. Texture.copy()
+// deep-copies userData with JSON.parse(JSON.stringify(...)), which throws
+// "Converting circular structure to JSON" on that cycle -- and it would
+// throw for every face after the first, i.e. exactly when the scene starts
+// sharing textures. Keying off the texture instead keeps the list reachable
+// without putting it inside the object being serialized, and lets a dropped
+// texture take its clone list with it.
+const textureClones = new WeakMap();
+function registerTextureClone(sharedTex, clone) {
+  let list = textureClones.get(sharedTex);
+  if (!list) { list = []; textureClones.set(sharedTex, list); }
+  list.push(clone);
+}
+
+// Clones are chainable: a static face may already be showing a transformed
+// clone (makePrimMaterial), and ensureTexAnimMaterials then clones *that*
+// for its own animated copy. Walk the chain so an upgrade reallocates every
+// descendant's GPU buffer, not just the first generation.
+function disposeRegisteredClones(sharedTex) {
+  const stack = [sharedTex];
+  const seen = new Set(stack);
+  while (stack.length) {
+    const list = textureClones.get(stack.pop());
+    if (!list) continue;
+    for (const c of list) {
+      if (seen.has(c)) continue;   // paranoia: never revisit, never loop
+      seen.add(c);
+      c.dispose();
+      c.needsUpdate = true;
+      stack.push(c);
+    }
+  }
+}
+
 function finishTextureDecode(tex, bitmap, edge) {
   // 'flipY' hands WebGL the rows bottom-up, so texcoord v=0 is the bottom
   // of the picture -- the convention the geometry assumes (see loadTexture).
@@ -915,6 +1045,10 @@ function finishTextureDecode(tex, bitmap, edge) {
   tex.userData.edge = edge;
   tex.userData.upgrading = false;
   if (oldImage && oldImage.close) { try { oldImage.close(); } catch {} }
+  // Every clone shares this same (now-updated) image already -- see the
+  // block comment above -- so only their own stale GPU allocation needs
+  // clearing, same as tex's own dispose() two lines up.
+  disposeRegisteredClones(tex);
   texSettled++;
   for (const cb of tex.userData.waiters) cb(tex);
   tex.userData.waiters.length = 0;
@@ -3107,6 +3241,7 @@ function cloneWithTexXform(sharedTex, xf) {
   // which moves the image the other way.
   t.rotation = -xf[4];
   t.userData = sharedTex.userData;   // opacity/readiness flags stay shared
+  registerTextureClone(sharedTex, t); // see finishTextureDecode's block comment
   return t;
 }
 
@@ -3832,6 +3967,7 @@ function ensureTexAnimMaterials(mesh, msg, anim) {
     const tex = sharedMap.clone();
     tex.center.set(0.5, 0.5);
     tex.needsUpdate = true;
+    registerTextureClone(sharedMap, tex); // see finishTextureDecode's block comment
     mat.map = tex;
     if (Array.isArray(mesh.material)) mesh.material[f] = mat;
     else mesh.material = mat;
@@ -3886,22 +4022,14 @@ function stepTextureAnims(t) {
                      offset: [sharedMap.offset.x, sharedMap.offset.y],
                      rotation: sharedMap.rotation };
       }
-      // Progressive texture loading replaces Texture.image in place, so a
-      // map-identity check alone leaves animated clones at their edge image.
-      if (sharedMap && sharedMap.image && rec.tex.image !== sharedMap.image) {
-        rec.tex.image = sharedMap.image;
-        // The clone's WebGL texture is still allocated at whatever size the
-        // *previous* image was. Without disposing first, three.js uploads
-        // the new (usually larger, post-upgrade) image via texSubImage2D
-        // into that old allocation -- an out-of-bounds GPU write that
-        // Chrome/ANGLE rejects with "glTexSubImage2DRobustANGLE: Offset
-        // overflows texture dimensions" and silently drops, leaving the
-        // face showing whatever was there before (often blank/untextured).
-        // Same fix as finishTextureDecode's own progressive upgrade, needed
-        // again here because this is a second, independent Texture object.
-        rec.tex.dispose();
-        rec.tex.needsUpdate = true;
-      }
+      // Progressive upgrades are now handled where they happen: see
+      // finishTextureDecode, which disposes every clone registered against
+      // the texture it just upgraded (registerTextureClone, called where
+      // rec.tex was created in ensureTexAnimMaterials). A same-tick
+      // image-identity check used to live here, but Texture.image is a
+      // getter over a shared Source object in this three.js -- rec.tex and
+      // sharedMap always read the same live image, so that comparison could
+      // never observe a difference and never actually ran its fix.
       if (rec.mat.transparent !== rec.sharedMat.transparent) {
         rec.mat.transparent = rec.sharedMat.transparent;
       }
@@ -5211,6 +5339,59 @@ drawDistanceInput.addEventListener('input', () => {
 // each pixel of drag would queue hundreds of full rebuilds.
 drawDistanceInput.addEventListener('change', sendDrawDistance);
 
+// Exposure control ("make it brighter"): a client-only render setting, no
+// bridge round-trip needed, so it applies live on every drag tick rather
+// than waiting for release like draw distance above. Requested after a
+// region with no usable terrain textures (see applyRealTerrainTextures)
+// left the ground looking flat and hard to read under the fixed lighting
+// this scene falls back to -- a manual override for exactly that case,
+// independent of whether real sun data (see applySunUpdate) ever arrives.
+const BRIGHTNESS_STORAGE_KEY = 'craftstorm-brightness';
+const brightnessInput = document.getElementById('brightness');
+const brightnessValue = document.getElementById('brightness-value');
+function applyBrightness(exposure) {
+  renderer.toneMappingExposure = exposure;
+  brightnessValue.textContent = `${exposure.toFixed(1)}×`;
+}
+if (brightnessInput) {
+  let savedBrightness = null;
+  try { savedBrightness = localStorage.getItem(BRIGHTNESS_STORAGE_KEY); } catch {}
+  const initial = savedBrightness ? Number(savedBrightness) : Number(brightnessInput.value);
+  if (Number.isFinite(initial) && initial > 0) {
+    brightnessInput.value = String(initial);
+    applyBrightness(initial);
+  }
+  brightnessInput.addEventListener('input', () => {
+    const exposure = Number(brightnessInput.value);
+    applyBrightness(exposure);
+    try { localStorage.setItem(BRIGHTNESS_STORAGE_KEY, String(exposure)); } catch {}
+  });
+}
+
+// Manual time of day. This grid's OpenSim build has no sun module (its
+// binaries carry ISunModule but no class implementing it), so
+// SimulatorViewerTimeMessage never arrives and the whole day/night path --
+// sun and moon direction, sky/fog/ambient palette, the HUD clocks -- sits
+// idle waiting for a clock that will never tick. These drive it directly by
+// synthesising the same message the sim would have sent, so the lighting is
+// controllable here regardless.
+//
+// Inverse of simHourOfDay's conversion: dayFrac = phase/2PI + 0.25, so
+// phase = (dayFrac - 0.25) * 2PI, which also places the sun sensibly on a
+// simple east-to-west arc -- 6am due east on the horizon, noon overhead,
+// 6pm due west, midnight below. Sim axes are X east, Y north, Z up.
+function setTimeOfDay(hour) {
+  const dayFrac = ((hour % 24) + 24) % 24 / 24;
+  const angle = (dayFrac - 0.25) * Math.PI * 2;
+  applySunUpdate({ direction: [Math.cos(angle), 0, Math.sin(angle)], phase: angle });
+  addChatLine('System', `Time of day set to ${formatSimClock() || `${hour}:00`}.`);
+}
+const timeButtons = [['set-afternoon', 15], ['set-noon', 12], ['set-night', 0]];
+for (const [id, hour] of timeButtons) {
+  const btn = document.getElementById(id);
+  if (btn) btn.addEventListener('click', () => setTimeOfDay(hour));
+}
+
 // Prefill (and, if enough is present, auto-submit) the login form from URL
 // query params, e.g.:
 //   ?first=Guest&last=User&pass=guest&grid=http%3A%2F%2Fedu3d.it%3A9000%2F
@@ -6269,7 +6450,191 @@ function sendSceneDiag() {
     drift: haveServerPos ? +playerPos.distanceTo(serverPlayerPos).toFixed(2) : null,
     perf: { ...perfStats, pixelRatio: renderPixelRatio, draws: renderer.info.render.calls,
             triangles: renderer.info.render.triangles },
+    // Diagnosing "textures turn white mid-session" needs to see whether GPU
+    // resources are climbing unbounded (textureCache has no eviction -- see
+    // its own declaration) toward a driver-side memory limit. renderer.info
+    // counts what's currently allocated; textureCache.size is every texture
+    // ever fetched this page load, since none are ever released.
+    gpu: { textures: renderer.info.memory.textures, geometries: renderer.info.memory.geometries,
+           programs: renderer.info.programs ? renderer.info.programs.length : null,
+           textureCacheSize: textureCache.size },
+    tex: textureStateDiag(),
+    probe: (wantPixelProbe = true, pixelProbe),
+    // Every 4th tick only: a thumbnail is a few KB of base64 and the point
+    // is to see one good frame, not to stream video into the log.
+    shot: nextFrameShot(),
   }) });
+}
+
+// Which of the several ways a surface can end up white is actually
+// happening. Guessing between them has now cost two wrong fixes, and the
+// states are only distinguishable from inside the running page:
+//   loaded/failed/pending  -- did the fetch pipeline ever settle the texture
+//   noImage                -- settled "ready" but Source.data is empty, the
+//                             one state that samples as flat white
+//   mapNoImage             -- materials actually on screen whose .map has no
+//                             image behind it (white surface, textured shader)
+//   noMap                  -- materials with no .map at all, rendering their
+//                             bare color (0xffffff on a prim = also white,
+//                             but for a completely different reason)
+// A scene that looks white with mapNoImage=0 and noMap=0 is not a texture
+// problem at all and rules the whole load pipeline out.
+// Every layer above the framebuffer now measures clean -- correct images on
+// the wire, all textures loaded with pixel data, all 2700+ drawn surfaces
+// carrying one -- while the screen still reads white. So read the actual
+// output: gl.readPixels on a centre block straight after render (same frame,
+// so no preserveDrawingBuffer needed). Pure white here means the renderer
+// really is producing white and the cause is lighting/tone-mapping/shader;
+// a correct average here means the 3D output is fine and something above it
+// (a DOM/CSS layer over the canvas) is what's actually white.
+let pixelProbe = null, wantPixelProbe = false;
+// Numbers have now cleared every layer in turn while the screen still looks
+// wrong, so send back the frame itself: read the drawing buffer, shrink it
+// to a thumbnail and ship it as a data URL the bridge log can carry. If the
+// thumbnail looks correct while the screen looks white, the 3D output is
+// fine and something above the canvas is the problem -- a distinction no
+// amount of scene-graph inspection can make.
+let frameShot = null, wantFrameShot = false, frameShotCanvas = null, frameShotTick = 0;
+function nextFrameShot() {
+  const out = (frameShotTick++ % 4 === 0) ? frameShot : null;
+  if (out) frameShot = null;   // send each capture once
+  wantFrameShot = true;        // ask the render loop for the next one
+  return out;
+}
+function captureFrameShot() {
+  if (!wantFrameShot) return;
+  wantFrameShot = false;
+  try {
+    const gl = renderer.getContext();
+    const bw = gl.drawingBufferWidth, bh = gl.drawingBufferHeight;
+    const tw = 128, th = Math.max(1, Math.round(tw * bh / bw));
+    if (!frameShotCanvas) {
+      frameShotCanvas = document.createElement('canvas');
+      frameShotCanvas.width = tw; frameShotCanvas.height = th;
+    }
+    const full = new Uint8Array(bw * bh * 4);
+    gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.UNSIGNED_BYTE, full);
+    const ctx = frameShotCanvas.getContext('2d');
+    const img = ctx.createImageData(tw, th);
+    for (let y = 0; y < th; y++) {
+      // readPixels is bottom-up; flip into normal top-down image order.
+      const sy = Math.min(bh - 1, Math.round((th - 1 - y) * bh / th));
+      for (let x = 0; x < tw; x++) {
+        const sx = Math.min(bw - 1, Math.round(x * bw / tw));
+        const s = (sy * bw + sx) * 4, d = (y * tw + x) * 4;
+        img.data[d] = full[s]; img.data[d + 1] = full[s + 1];
+        img.data[d + 2] = full[s + 2]; img.data[d + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    frameShot = frameShotCanvas.toDataURL('image/jpeg', 0.6);
+  } catch (e) {
+    frameShot = null;
+  }
+}
+function runPixelProbe() {
+  if (!wantPixelProbe) return;
+  wantPixelProbe = false;
+  try {
+    const gl = renderer.getContext();
+    const bw = gl.drawingBufferWidth, bh = gl.drawingBufferHeight;
+    // A 6x4 map of the whole frame, not just the centre: the centre block
+    // alone cannot distinguish "the scene is uniformly dark" from "the top
+    // is blown out and the middle happens to face something dark". Each
+    // cell is a small read so the total pixels moved stay trivial.
+    const cols = 6, rows = 4, cw = 10, ch = 10;
+    const grid = [];
+    const buf = new Uint8Array(cw * ch * 4);
+    let allR = 0, allG = 0, allB = 0, white = 0, cells = 0;
+    for (let ry = 0; ry < rows; ry++) {
+      const row = [];
+      for (let cx = 0; cx < cols; cx++) {
+        const px = Math.min(bw - cw, Math.max(0, Math.round((cx + 0.5) * bw / cols - cw / 2)));
+        // readPixels origin is bottom-left; build the grid top-row-first so
+        // it reads the way the screen looks.
+        const py = Math.min(bh - ch, Math.max(0, Math.round((rows - 0.5 - ry) * bh / rows - ch / 2)));
+        gl.readPixels(px, py, cw, ch, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        let r = 0, g = 0, b = 0;
+        const n = cw * ch;
+        for (let i = 0; i < n; i++) { r += buf[i * 4]; g += buf[i * 4 + 1]; b += buf[i * 4 + 2]; }
+        r = Math.round(r / n); g = Math.round(g / n); b = Math.round(b / n);
+        row.push([r, g, b]);
+        allR += r; allG += g; allB += b; cells++;
+        if (r > 245 && g > 245 && b > 245) white++;
+      }
+      grid.push(row);
+    }
+    pixelProbe = {
+      avg: [Math.round(allR / cells), Math.round(allG / cells), Math.round(allB / cells)],
+      whiteCells: white, cells,
+      grid,
+      size: [bw, bh],
+      exposure: +renderer.toneMappingExposure.toFixed(2),
+      toneMapping: renderer.toneMapping,
+      clear: renderer.getClearColor(new THREE.Color()).getHexString(),
+      bg: scene.background && scene.background.getHexString ? scene.background.getHexString() : null,
+      fog: scene.fog ? scene.fog.color.getHexString() : null,
+      // Both are toneMapped:false, so if either were wrongly visible it
+      // would show as a bright patch the brightness slider cannot touch --
+      // worth confirming rather than assuming the visibility gate holds.
+      sky: { sun: sunSprite.visible, moon: moonSprite.visible,
+             sunDir: sunDirThree ? sunDirThree.toArray().map(n => +n.toFixed(2)) : null,
+             domeVisible: skyDome.visible },
+    };
+  } catch (e) {
+    pixelProbe = { err: String(e && e.message || e).slice(0, 80) };
+  }
+}
+
+function textureStateDiag() {
+  let loaded = 0, failed = 0, pending = 0, noImage = 0;
+  for (const t of textureCache.values()) {
+    if (t.userData.failed) failed++;
+    else if (t.userData.ready) { loaded++; if (!t.image) noImage++; }
+    else pending++;
+  }
+  // Walk the scene graph, not objectMeshes: an avatar is a Group whose real
+  // geometry hangs off children (a top-level-only pass counts no avatar
+  // material at all), and an instanced prim's visible pixels come from the
+  // InstancedMesh's material while objectMeshes holds only its hidden proxy.
+  // Both of those are exactly the surfaces reported as white, so the earlier
+  // pass measured everything except the things in question.
+  const cls = { mesh: 0, instanced: 0, skinned: 0 };
+  let mapped = 0, mapNoImage = 0, noMap = 0, whiteNoMap = 0, hiddenLayer = 0;
+  const sample = [];
+  const camLayers = camera.layers;
+  scene.traverse((o) => {
+    if (!o.isMesh || !o.visible) return;
+    // Layer-excluded objects (instanced proxies live here) are never drawn,
+    // so their material state says nothing about what is on screen.
+    if (!camLayers.test(o.layers)) { hiddenLayer++; return; }
+    if (o.isInstancedMesh) cls.instanced++;
+    else if (o.isSkinnedMesh) cls.skinned++;
+    else cls.mesh++;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) {
+      if (!m) continue;
+      if (!m.map) {
+        noMap++;
+        if (m.color && m.color.getHex() === 0xffffff) {
+          whiteNoMap++;
+          if (sample.length < 4) {
+            sample.push({ why: 'noMap', kind: o.isInstancedMesh ? 'inst' : (o.isSkinnedMesh ? 'skin' : 'mesh'),
+                          name: o.name || null, mat: m.type });
+          }
+        }
+      } else if (!m.map.image) {
+        mapNoImage++;
+        if (sample.length < 4) {
+          sample.push({ why: 'noImage', kind: o.isInstancedMesh ? 'inst' : (o.isSkinnedMesh ? 'skin' : 'mesh'),
+                        texId: m.map.userData ? m.map.userData.texId || null : null });
+        }
+      } else {
+        mapped++;
+      }
+    }
+  });
+  return { loaded, failed, pending, noImage, mapped, mapNoImage, noMap, whiteNoMap, hiddenLayer, cls, sample };
 }
 
 // --------------------------------------------------------------------
@@ -6621,6 +6986,8 @@ function animate() {
   perfStarted = performance.now();
   renderer.render(scene, camera);
   recordPerf('render', perfStarted);
+  runPixelProbe();
+  captureFrameShot();
   if (bench) {
     if (bench.running) {
       bench.sample({ frameGap, perf: perfStats,

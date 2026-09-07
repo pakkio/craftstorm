@@ -39,22 +39,18 @@ class ParseRegionHandshakeTerrain(unittest.TestCase):
         self.assertEqual(terrain["startHeight"], [0, 10, 20, 30])
         self.assertEqual(terrain["heightRange"], [5, 5, 5, 5])
 
-    def test_all_zero_texture_ids_keep_the_placeholder(self):
-        # The real viewer would substitute its library default textures here
-        # (indra/newview/llvlcomposition.cpp's setDetailAssetID treats a
-        # null/zero UUID as "leave this slot at its default", not an error).
-        # DEFAULT_TERRAIN_TEXTURE_IDS exists to do exactly that -- but those
-        # are Linden Lab's proprietary assets under fixed UUIDs, and a direct
-        # fetch test against a real OpenSim grid (most installs don't carry
-        # LL's exact library content) confirmed all four 404. Trading a
-        # working procedural placeholder for terrain that's solid white
-        # wherever those loads fail is a regression, not an improvement, so
-        # "all four unset" deliberately keeps meaning "no usable terrain
-        # data" here rather than reaching for defaults known not to resolve.
+    def test_all_zero_texture_ids_use_bundled_defaults(self):
+        # The real viewer pre-populates these slots with its library defaults
+        # (indra/newview/llvlcomposition.cpp's constructor + setDetailAssetID
+        # treating a null/zero UUID as "leave this slot at its default"). Ours
+        # resolve to the bridge's bundled local PNGs (TERRAIN_DETAIL_LOCAL_FILES,
+        # served by serve_texture without touching the grid), so unlike LL's
+        # proprietary library assets they cannot 404 -- every intact packet
+        # yields a real elevation-blended ground, never the placeholder.
         data = terrain_tail([bridge.ZERO_UUID_STR] * 4, [0, 0, 0, 0], [10, 10, 10, 10])
         terrain, err = bridge.parse_region_handshake_terrain(data, 0)
-        self.assertIsNone(terrain)
-        self.assertIsNotNone(err)
+        self.assertIsNone(err)
+        self.assertEqual(terrain["textureIds"], list(bridge.DEFAULT_TERRAIN_TEXTURE_IDS))
 
     def test_partial_zero_texture_ids_only_substitute_the_unset_slots(self):
         real_id = str(uuid.uuid4())
@@ -80,6 +76,24 @@ class ParseRegionHandshakeTerrain(unittest.TestCase):
         terrain, err = bridge.parse_region_handshake_terrain(data, len(prefix))
         self.assertIsNone(err)
         self.assertEqual(terrain["textureIds"], ids)
+
+
+class BundledTerrainDefaults(unittest.TestCase):
+    def test_every_default_id_resolves_to_png_bytes(self):
+        for texture_id in bridge.DEFAULT_TERRAIN_TEXTURE_IDS:
+            data = bridge.local_terrain_detail_bytes(texture_id)
+            self.assertIsNotNone(data, texture_id)
+            self.assertTrue(data.startswith(b"\x89PNG"), texture_id)
+            self.assertGreater(len(data), 1000)
+
+    def test_unknown_id_resolves_to_none(self):
+        self.assertIsNone(bridge.local_terrain_detail_bytes(str(uuid.uuid4())))
+        self.assertIsNone(bridge.local_terrain_detail_bytes(bridge.ZERO_UUID_STR))
+
+    def test_mapping_covers_all_four_slots(self):
+        self.assertEqual(len(bridge.TERRAIN_DETAIL_LOCAL_FILES), 4)
+        for i, texture_id in enumerate(bridge.DEFAULT_TERRAIN_TEXTURE_IDS):
+            self.assertIn(texture_id, bridge.TERRAIN_DETAIL_LOCAL_FILES)
 
 
 if __name__ == "__main__":

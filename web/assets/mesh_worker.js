@@ -1,7 +1,10 @@
 // Builds static mesh buffers off the UI thread. Rigged meshes stay on the main
-// thread because their bind-shape transform is coupled to THREE's skeleton.
+// thread only for full skinning (coupled to THREE's skeleton); their STATIC
+// fallback bakes the bind pose here from precomputed matrices (main thread
+// has THREE, this worker does plain array math) -- same result as
+// buildMeshAssetGeometry's bake, verified by matching extents.
 self.onmessage = ({ data }) => {
-  const { id, faces, scale } = data;
+  const { id, faces, scale, bind, bindN } = data;
   let vertices = 0, indices = 0;
   for (const face of faces) {
     vertices += Math.floor((face.positions?.length || 0) / 3);
@@ -19,11 +22,27 @@ self.onmessage = ({ data }) => {
     const count = Math.floor((face.positions?.length || 0) / 3);
     for (let i = 0; i < count; i++) {
       const to = (vertexOffset + i) * 3;
-      pos[to] = face.positions[i * 3] * sx;
-      pos[to + 1] = face.positions[i * 3 + 1] * sy;
-      pos[to + 2] = face.positions[i * 3 + 2] * sz;
+      let px = face.positions[i * 3], py = face.positions[i * 3 + 1], pz = face.positions[i * 3 + 2];
+      if (bind) { // column-major 4x4, then prim scale on top (matches main thread)
+        const x = px, y = py, z = pz;
+        px = bind[0] * x + bind[4] * y + bind[8] * z + bind[12];
+        py = bind[1] * x + bind[5] * y + bind[9] * z + bind[13];
+        pz = bind[2] * x + bind[6] * y + bind[10] * z + bind[14];
+      }
+      pos[to] = px * sx;
+      pos[to + 1] = py * sy;
+      pos[to + 2] = pz * sz;
       if (face.normals?.length >= (i + 1) * 3) {
-        norm[to] = face.normals[i * 3]; norm[to + 1] = face.normals[i * 3 + 1]; norm[to + 2] = face.normals[i * 3 + 2];
+        let nx = face.normals[i * 3], ny = face.normals[i * 3 + 1], nz = face.normals[i * 3 + 2];
+        if (bindN) { // column-major 3x3 normal matrix, renormalized
+          const x = nx, y = ny, z = nz;
+          nx = bindN[0] * x + bindN[3] * y + bindN[6] * z;
+          ny = bindN[1] * x + bindN[4] * y + bindN[7] * z;
+          nz = bindN[2] * x + bindN[5] * y + bindN[8] * z;
+          const il = 1 / (Math.hypot(nx, ny, nz) || 1);
+          nx *= il; ny *= il; nz *= il;
+        }
+        norm[to] = nx; norm[to + 1] = ny; norm[to + 2] = nz;
         hasNormals = true;
       }
       if (face.uvs?.length >= (i + 1) * 2) {

@@ -459,6 +459,40 @@ DEFAULT_TERRAIN_TEXTURE_IDS = (
     "53a2f406-4895-1d13-d541-d2e3b86bc19c",  # TERRAIN_ROCK_DETAIL
 )
 
+# Bundled stand-ins for the four grid-standard terrain detail textures above.
+# Most OpenSim installs don't carry LL's exact library content, so the real
+# UUIDs 404 over GetTexture every time (confirmed against this grid) and the
+# client used to paint failed slots white-then-green. These tileable
+# procedurals (dirt/grass/mountain/rock roles, no proprietary bytes) ship in
+# web/assets and are served straight from disk for the matching UUIDs -- so
+# unlike LL's library assets they cannot 404, and every region, configured
+# or not, renders a real elevation-blended ground.
+TERRAIN_DETAIL_LOCAL_FILES = {
+    DEFAULT_TERRAIN_TEXTURE_IDS[0]: "terrain_detail_dirt.png",
+    DEFAULT_TERRAIN_TEXTURE_IDS[1]: "terrain_detail_grass.png",
+    DEFAULT_TERRAIN_TEXTURE_IDS[2]: "terrain_detail_mountain.png",
+    DEFAULT_TERRAIN_TEXTURE_IDS[3]: "terrain_detail_rock.png",
+}
+_TERRAIN_DETAIL_MEM = {}
+
+
+def local_terrain_detail_bytes(texture_id):
+    """PNG bytes for a default terrain detail UUID, or None for anything else."""
+    name = TERRAIN_DETAIL_LOCAL_FILES.get(texture_id)
+    if name is None:
+        return None
+    data = _TERRAIN_DETAIL_MEM.get(name)
+    if data is None:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", name), "rb") as f:
+                data = f.read()
+        except OSError:
+            return None
+        if data[:4] != b"\x89PNG":
+            return None
+        _TERRAIN_DETAIL_MEM[name] = data
+    return data
+
 
 def uuid_to_bytes(s):
     return uuidlib.UUID(s).bytes
@@ -773,6 +807,12 @@ class Session:
         # deltas), so these are overwritten whole on every message.
         self.avatar_anims = {}
         self.object_anims = {}
+        # IM sessions: session uuid -> {"peer": agent uuid, "name": display
+        # name}. Recorded from inbound session invites/sends (dialogs 13/14/17)
+        # so replies go back inside the same session instead of as stray
+        # session-less messages -- and so the sim's session traffic is never
+        # silently dropped for this avatar.
+        self.im_sessions = {}
         self.alive = False
         self._send_task = None
         self.get_texture_url = None
@@ -959,7 +999,13 @@ class Session:
             asyncio.ensure_future(self._negotiate_caps(seed_cap))
 
     CAPS_WANTED = ("GetTexture", "SetDisplayName", "GetDisplayNames", "GetMesh", "GetMesh2", "ViewerAsset",
-                   "ProvisionVoiceAccountRequest", "VoiceSignalingRequest")
+                   "ProvisionVoiceAccountRequest", "VoiceSignalingRequest",
+                   # No URL is needed from this one: merely REQUESTING the name
+                   # makes the sim set CapsFlags.ObjectAnim, without which it
+                   # never sends ObjectAnimation packets at all -- every animesh
+                   # cycler in the region (tavern cats, horses, ...) fired for
+                   # hours with zero packets until this string was added.
+                   "ObjectAnimation")
 
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
@@ -1198,17 +1244,34 @@ class Session:
         body += struct.pack("<i", channel)
         await self.send("ChatFromViewer", body, reliable=True)
 
-    async def send_im(self, to_agent_id, message):
-        # Dialog 0 = MESSAGE_FROM_AGENT, the plain 1:1 IM (llinstantmessage.h).
-        # ParentEstateID/RegionID/EstateID are unknown on this single-region
-        # circuit, so they go as zero -- OpenSim routes 1:1 IMs off
-        # AgentID/SessionID plus its own recipient lookup.
+    async def send_im(self, to_agent_id, message, dialog=0, session_id=None):
+        # Dialog 0 = MESSAGE_FROM_AGENT, the plain 1:1 IM (llinstantmessage.h;
+        # note libomv names some session dialogs differently -- SessionAdd 13
+        # is the viewer's SESSION_INVITE, SessionOfflineAdd 14 is
+        # SESSION_P2P_INVITE -- but the wire values match). ParentEstateID/
+        # RegionID/EstateID are unknown on this single-region circuit, so they
+        # go as zero -- OpenSim routes 1:1 IMs off AgentID/SessionID plus its
+        # own recipient lookup. Replies inside an established session pass
+        # dialog=17 with that session's id so the other side (and the sim's
+        # session fan-out) recognise them as continuations, not new contacts.
         try:
             to_bytes = uuid_to_bytes(to_agent_id)
         except Exception:
             raise ValueError(f"bad agent UUID: {to_agent_id}")
         if not self.agent_id or not self.session_id:
             raise RuntimeError("not logged in")
+        try:
+            dialog = int(dialog)
+        except (TypeError, ValueError):
+            dialog = 0
+        dialog = max(0, min(255, dialog))
+        if session_id:
+            try:
+                session_bytes = uuid_to_bytes(session_id)
+            except Exception:
+                raise ValueError(f"bad session UUID: {session_id}")
+        else:
+            session_bytes = uuid_to_bytes(str(uuidlib.uuid4()))
         message = str(message or "")
         if not message.strip():
             raise ValueError("message must not be empty")
@@ -1221,15 +1284,15 @@ class Session:
         body += uuid_to_bytes("00000000-0000-0000-0000-000000000000")
         body += struct.pack("<fff", pos[0], pos[1], pos[2])  # Position
         body += struct.pack("<B", 0)                         # Offline
-        body += struct.pack("<B", 0)                         # Dialog: message
-        body += uuid_to_bytes(str(uuidlib.uuid4()))          # ID (im session)
+        body += struct.pack("<B", dialog)                    # Dialog
+        body += session_bytes                                # ID (im session)
         body += struct.pack("<I", int(time.time()))          # Timestamp
         body += variable_field(from_name.encode("utf-8") + b"\x00", 1)
         body += variable_field(message.encode("utf-8") + b"\x00", 2)
         body += variable_field(b"", 2)                       # BinaryBucket
         body += struct.pack("<I", 0)                         # EstateBlock.EstateID
         body += struct.pack("<B", 0)                         # MetaData: 0 blocks
-        _log(f"im out to={to_agent_id[:8]} '{message[:80]}'")
+        _log(f"im out to={to_agent_id[:8]} dialog={dialog} '{message[:80]}'")
         await self.send("ImprovedInstantMessage", body, reliable=True)
 
     def _parse_anim_list(self, data, pos):
@@ -1293,11 +1356,15 @@ class Session:
             _log(f"Error handling ObjectAnimation: {e}")
 
     def _handle_im(self, data, pos):
-        # Inbound ImprovedInstantMessage. Only plain agent messages (dialog 0)
-        # are forwarded; typing pings, busy replies and session invites are
-        # logged and dropped -- this bridge tracks no IM sessions.
+        # Inbound ImprovedInstantMessage. Plain agent messages (dialog 0) are
+        # forwarded as before. Session dialogs are tracked, not dropped:
+        # 13/14 invite/P2P-invite opens (and names) a session, 17 carries its
+        # traffic, 18 closes it -- this is what lets anyone open a real IM
+        # session with this avatar instead of timing out on the invite.
+        # Anything else (typing pings, busy replies, group/Lure/inventory
+        # dialogs the browser has no UI for) stays logged-and-dropped.
         from_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
-        pos += 16  # SessionID
+        session_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
         from_group = data[pos]; pos += 1
         pos += 16  # ToAgentID (us)
         pos += 4   # ParentEstateID
@@ -1311,6 +1378,41 @@ class Session:
         message, pos = self._read_variable(data, pos, 2)
         fname = from_name.rstrip(b"\x00").decode("utf-8", "replace")
         mtxt = message.rstrip(b"\x00").decode("utf-8", "replace")
+        if dialog in (13, 14):
+            self.im_sessions[session_id] = {"peer": from_id, "name": fname or "Someone"}
+            _log(f"im session invite dialog={dialog} from={fname} session={session_id[:8]}")
+            asyncio.ensure_future(self.to_browser({
+                "type": "im",
+                "from": fname,
+                "fromId": from_id,
+                "message": mtxt,
+                "sessionId": session_id,
+                "invite": True,
+            }))
+            return
+        if dialog == 17:
+            self.im_sessions.setdefault(session_id, {"peer": from_id, "name": fname or "Someone"})
+            _log(f"im session msg from={fname} session={session_id[:8]} msg='{mtxt[:120]}'")
+            asyncio.ensure_future(self.to_browser({
+                "type": "im",
+                "from": fname,
+                "fromId": from_id,
+                "message": mtxt,
+                "sessionId": session_id,
+            }))
+            return
+        if dialog == 18:
+            self.im_sessions.pop(session_id, None)
+            _log(f"im session leave from={fname} session={session_id[:8]}")
+            asyncio.ensure_future(self.to_browser({
+                "type": "im",
+                "from": fname,
+                "fromId": from_id,
+                "message": "",
+                "sessionId": session_id,
+                "left": True,
+            }))
+            return
         if dialog != 0 or from_group:
             _log(f"im in dialog={dialog} group={from_group} from={fname} (dropped)")
             return
@@ -3160,6 +3262,11 @@ class Session:
             if gone and gone.get("fullId"):
                 self.avatar_anims.pop(gone["fullId"], None)
                 self.object_anims.pop(gone["fullId"], None)
+                # A gone avatar takes its IM sessions with it, so a later
+                # /im resolves fresh instead of answering a dead session.
+                for sid in [s for s, e in self.im_sessions.items()
+                            if e.get("peer") == gone["fullId"]]:
+                    self.im_sessions.pop(sid, None)
             self._visibility_cells_dirty = True
             self._browser_objects.pop(local_id, None)
             self._browser_transforms.pop(local_id, None)
@@ -4188,18 +4295,18 @@ def parse_region_handshake_terrain(data, pos):
     A zero/unset slot is substituted with the matching DEFAULT_TERRAIN_TEXTURE_IDS
     entry, same as the real viewer's own per-slot fallback -- a region that
     only configures slot 0 is a common, valid case, not "no terrain data".
-    Exception: if all four slots are unset, defaults are deliberately NOT
-    substituted (see the all-zero check below) -- those defaults are Linden
-    Lab's proprietary library assets, confirmed 404 against a real OpenSim
-    grid's asset server, and a terrain that's solid white wherever a failed
-    texture load reads back as WebGL's opaque white is worse than the
-    client's plain procedural placeholder it would otherwise replace.
+    This holds for all four slots at once too: the defaults resolve to the
+    bridge's bundled local PNGs (see TERRAIN_DETAIL_LOCAL_FILES, served by
+    serve_texture without ever touching the grid), never to LL's proprietary
+    library assets, so unlike those they cannot 404 -- every region whose
+    packet is intact gets a real elevation-blended ground instead of the
+    client's flat procedural placeholder.
 
-    Returns (terrain_dict_or_None, error_or_None). None both for a packet too
-    short for this tail (or an old/nonstandard sim that never included it) and
-    for the all-four-unset case above -- reported as an error string for the
-    caller to log, with no exception raised, so the region message still goes
-    out with just water height and the client keeps its placeholder ground.
+    Returns (terrain_dict_or_None, error_or_None). None only for a packet too
+    short for this tail (or an old/nonstandard sim that never included it) --
+    reported as an error string for the caller to log, with no exception
+    raised, so the region message still goes out with just water height and
+    the client keeps its placeholder ground.
     """
     try:
         pos += 4    # BillableFactor
@@ -4217,20 +4324,6 @@ def parse_region_handshake_terrain(data, pos):
         # still has to send the region message (sim name, water height) it
         # already parsed before calling this.
         return None, str(e)
-    if all(d == ZERO_UUID_STR for d in detail_ids):
-        # The real viewer would substitute DEFAULT_TERRAIN_TEXTURE_IDS here
-        # (see the per-slot substitution below), but those are Linden Lab's
-        # proprietary library assets under fixed UUIDs -- confirmed by
-        # directly fetching all four against this grid's asset server: every
-        # one 404s. Most OpenSim installs don't carry LL's exact library
-        # content, so a region that configures none of its 4 slots (this
-        # grid's actual case) would otherwise trade a working procedural
-        # placeholder for a terrain that's solid white wherever those loads
-        # fail -- worse than the placeholder it replaced, not better. The
-        # client's own load-failure fallback exists for the partial case
-        # below, but treating "all four unset" as "no usable terrain data at
-        # all" and keeping the placeholder is the reliable choice here.
-        return None, "all-zero terrain texture ids (grid-default textures not verified fetchable)"
     detail_ids = [d if d != ZERO_UUID_STR else DEFAULT_TERRAIN_TEXTURE_IDS[i]
                   for i, d in enumerate(detail_ids)]
     return {
@@ -4246,6 +4339,14 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
         format = "auto"
     cache_key = (texture_id, edge, format)
     png = _mem_cache_get(TEXTURE_PNG_CACHE, cache_key, TEXTURE_CACHE_MAX_ENTRIES)
+    if png is None:
+        # Bundled terrain defaults resolve locally and never touch the grid
+        # (see TERRAIN_DETAIL_LOCAL_FILES): most OpenSim installs don't carry
+        # LL's library assets, so these UUIDs 404 over GetTexture every time.
+        png = local_terrain_detail_bytes(texture_id)
+        if png is not None:
+            _mem_cache_put(TEXTURE_PNG_CACHE, cache_key, png, TEXTURE_CACHE_MAX_ENTRIES)
+            _log(f"texture local default {texture_id[:8]} {len(png)} bytes")
     if png is None:
         # Disk before network: this survives a bridge restart and skips the
         # JPEG2000 decode, which is the expensive half. Disk holds full-res
@@ -4474,12 +4575,14 @@ def _mcp_tool_defs():
         },
         {
             "name": "send_im",
-            "description": "Send a private instant message to one avatar by UUID via ImprovedInstantMessage. NPCs have no IM inbox and will not answer.",
+            "description": "Send a private instant message to one avatar by UUID via ImprovedInstantMessage. NPCs have no IM inbox and will not answer. Pass sessionId (+ dialog 17) to reply inside an established IM session instead of opening a session-less message.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "targetId": {"type": "string", "description": "Recipient avatar UUID."},
                     "message": {"type": "string", "description": "Message text."},
+                    "sessionId": {"type": "string", "description": "Optional IM session UUID to reply inside."},
+                    "dialog": {"type": "integer", "description": "Optional dialog byte (0 plain, 17 session send)."},
                 },
                 "required": ["targetId", "message"],
             },
@@ -4684,7 +4787,8 @@ async def _mcp_call_tool(name, args):
         if s is None or not s.alive or not s.agent_id:
             return "not logged in: cannot send IM", True
         try:
-            await s.send_im(args.get("targetId", ""), args.get("message", ""))
+            await s.send_im(args.get("targetId", ""), args.get("message", ""),
+                            dialog=args.get("dialog", 0), session_id=args.get("sessionId"))
         except (ValueError, RuntimeError) as e:
             return str(e), True
         return json.dumps({"sent": True, "targetId": args.get("targetId", "")}), False
@@ -5021,7 +5125,8 @@ async def dispatch(session: Session, cmd: dict):
         await session.send_chat(cmd.get("message", ""), cmd.get("channel", 0))
     elif t == "im":
         _log(f"dispatch im to={str(cmd.get('targetId',''))[:8]} '{str(cmd.get('message',''))[:40]}'")
-        await session.send_im(cmd.get("targetId", ""), cmd.get("message", ""))
+        await session.send_im(cmd.get("targetId", ""), cmd.get("message", ""),
+                              dialog=cmd.get("dialog", 0), session_id=cmd.get("sessionId"))
     elif t == "set_display_name":
         name = (cmd.get("name") or "").strip()
         if name:

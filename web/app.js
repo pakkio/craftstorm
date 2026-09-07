@@ -25,7 +25,7 @@ import { sculptGridResolution } from './assets/sculpt_grid.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v100.80 (2026-09-06) - WebRTC voice via wolfvoice: join/mute/roster';
+const APP_BUILD = 'v100.96 (2026-09-07) - sit resolves seat-relative pos, frozen while seated';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -61,11 +61,21 @@ scene.fog = new THREE.FogExp2(0x9fc7e8, 0.0012);
 const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2500);
 camera.position.set(0, 20, 0);
 
+// ?safe=1 boots straight into severe mode (no shadows, half resolution) for
+// devices/scenes that cannot survive full quality long enough to click
+// anything -- including the pause button. Full quality is NOT restored
+// automatically in safe mode; reload without the parameter for that.
+const SAFE_MODE = /[?&]safe=1/.test(location.search);
+// Operator quality defaults for heavy regions: shadow pass OFF (a full extra
+// scene render nobody asked for here) -- ?shadows=1 restores full-quality
+// default; severe auto-rescue never re-enables shadows by itself.
+const SHADOWS_DEFAULT = /[?&]shadows=1/.test(location.search);
+
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setSize(window.innerWidth, window.innerHeight);
 const MAX_PIXEL_RATIO = Math.min(window.devicePixelRatio, 1.5);
 const MIN_PIXEL_RATIO = 0.75;
-let renderPixelRatio = MAX_PIXEL_RATIO;
+let renderPixelRatio = 0.5; // half resolution default; climbs back only while frames stay healthy
 let renderScaleCooldown = 0;
 renderer.setPixelRatio(renderPixelRatio);
 renderer.shadowMap.enabled = true;
@@ -83,13 +93,30 @@ window.addEventListener('resize', () => {
 
 // Dynamic resolution is the browser equivalent of a viewer's render-quality
 // slider: preserve input and world simulation under GPU pressure, then recover
-// detail gradually once frame time is healthy again.
+// detail gradually once frame time is healthy again. Asymmetric hysteresis:
+// step DOWN the instant a frame hurts, step UP only after 5s of sustained
+// healthy frames -- without it the ratio flaps at the boundary and the whole
+// scene shimmers (every table, chair and floor edge crawls), which reads
+// exactly as "everything vibrates slightly".
+let renderScaleGoodT = 0;
 function updateRenderScale(dt, frameMs) {
   renderScaleCooldown -= dt;
-  if (renderScaleCooldown > 0) return;
+  if (frameMs > 45) {
+    renderScaleGoodT = 0;
+    if (renderScaleCooldown > 0) return;
+  } else if (frameMs < 22) {
+    renderScaleGoodT += dt;
+    if (renderScaleGoodT < 5 || renderScaleCooldown > 0) return;
+  } else {
+    renderScaleGoodT = 0;
+    return; // dead zone: neither bad enough to cut nor good enough to grow
+  }
+  // In severe shed the floor drops to half resolution: 0.75 still kills weak
+  // GPUs on dense scenes, and this is the fastest per-frame lever available.
+  const floor = (shedLevel >= 2 || shadowsShed) ? 0.5 : MIN_PIXEL_RATIO;
   let next = renderPixelRatio;
-  if (frameMs > 45) next = Math.max(MIN_PIXEL_RATIO, renderPixelRatio - 0.1);
-  else if (frameMs < 22) next = Math.min(MAX_PIXEL_RATIO, renderPixelRatio + 0.05);
+  if (frameMs > 45) next = Math.max(floor, renderPixelRatio - 0.1);
+  else next = Math.min(MAX_PIXEL_RATIO, renderPixelRatio + 0.05);
   if (next === renderPixelRatio) return;
   renderPixelRatio = Math.round(next * 20) / 20;
   renderer.setPixelRatio(renderPixelRatio);
@@ -102,7 +129,7 @@ const hemiLight = new THREE.HemisphereLight(0xdfefff, 0x4a5a3a, 0.9);
 scene.add(hemiLight);
 const sun = new THREE.DirectionalLight(0xfff8e8, 1.4);
 sun.position.set(120, 180, 80);
-sun.castShadow = true;
+sun.castShadow = SHADOWS_DEFAULT && !SAFE_MODE;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.near = 0.5;
 sun.shadow.camera.far = 600;
@@ -112,6 +139,13 @@ sun.shadow.camera.top = 300;
 sun.shadow.camera.bottom = -300;
 sun.shadow.bias = -0.0005;
 scene.add(sun);
+// Severe-rescue shadow state (see updateShedLevel): toggling the light's
+// shadow flag lets three re-key its programs once (one hitch), then every
+// frame skips the whole shadow pass. sun.castShadow=false needs no
+// material bookkeeping from us.
+let shadowsShed = !(SHADOWS_DEFAULT && !SAFE_MODE);
+if (SAFE_MODE && SHADOWS_DEFAULT) sun.castShadow = false; // (already false unless ?shadows=1 forced it on)
+let shadowRecoverT = 0;
 const ambientLight = new THREE.AmbientLight(0xffffff, 0.35);
 scene.add(ambientLight);
 // Moon: no real moon-direction data exists on the legacy day/night message
@@ -605,10 +639,12 @@ terrainMaterial.map.repeat.set(1, 1);
 // and NW are transposed from what "bilinear over compass corners" would
 // suggest) formula, not the geometrically tidy version: real regions were
 // authored against this exact math, not the sensible-looking one.
-// Perlin-noised transition boundaries are dropped for a plain smooth blend;
-// a hard height cutoff would look worse than the real viewer, but a noised
-// one is a lot of shader for a seam nobody is trying to reproduce a pixel
-// of. Implemented via onBeforeCompile so MeshStandardMaterial's own PBR
+// Perlin-noised transition boundaries are approximated with one octave of
+// cheap hash value noise (see terrainNoise below): a hard height cutoff
+// would look worse than the real viewer, and a clean smooth blend bands
+// visibly along contour lines -- the wobble breaks those into natural
+// patches, which is most of what the engine's own twiddle term buys.
+// Implemented via onBeforeCompile so MeshStandardMaterial's own PBR
 // lighting/shadow code is untouched -- only #include <map_fragment> (which
 // diffuseColor normally samples .map through) is replaced.
 const ZERO_TEXTURE_ID = '00000000-0000-0000-0000-000000000000';
@@ -641,11 +677,12 @@ function buildTerrainBlendMaterial(terrain) {
     shader.uniforms.uHeightRange = { value: new THREE.Vector4(hr[0], hr[1], hr[2], hr[3]) };
     shader.uniforms.uRegionSize = { value: new THREE.Vector2(regionSize[0], regionSize[1]) };
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWorldPos = transformed;');
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;\nvarying vec2 vTerrainUv;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWorldPos = transformed;\nvTerrainUv = uv;');
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
 varying vec3 vWorldPos;
+varying vec2 vTerrainUv;
 uniform sampler2D tTerrain0;
 uniform sampler2D tTerrain1;
 uniform sampler2D tTerrain2;
@@ -657,22 +694,50 @@ float terrainBilinear(vec4 c, float x, float y) {
   // c = (SW, SE, NW, NE); matches the engine's actual corner pairing.
   return (1.0 - x) * (1.0 - y) * c.x + x * (1.0 - y) * c.z
        + (1.0 - x) * y * c.y + x * y * c.w;
+}
+float terrainHash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float terrainNoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(terrainHash(i), terrainHash(i + vec2(1.0, 0.0)), u.x),
+             mix(terrainHash(i + vec2(0.0, 1.0)), terrainHash(i + vec2(1.0, 1.0)), u.x), u.y);
 }`)
       .replace('#include <map_fragment>', `{
   vec2 rUv = clamp(vec2(vWorldPos.x / uRegionSize.x, -vWorldPos.z / uRegionSize.y), 0.0, 1.0);
   float startH = terrainBilinear(uStartHeight, rUv.x, rUv.y);
   float heightRange = terrainBilinear(uHeightRange, rUv.x, rUv.y);
-  float scaled = clamp((vWorldPos.y - startH) * 4.0 / max(heightRange, 0.001), 0.0, 3.0);
-  vec4 g0 = texture2D(tTerrain0, vUv);
-  vec4 g1 = texture2D(tTerrain1, vUv);
-  vec4 g2 = texture2D(tTerrain2, vUv);
-  vec4 g3 = texture2D(tTerrain3, vUv);
+  // The engine adds a Perlin twiddle to the height before scaling
+  // (generateHeights); one noise octave here wobbles the 0..3 index by
+  // +/-0.35 instead, which breaks contour banding into patches without
+  // moving transitions tens of metres off the authored heights.
+  float twiddle = (terrainNoise(vWorldPos.xz * 0.08) - 0.5) * 0.7;
+  float scaled = clamp((vWorldPos.y - startH) * 4.0 / max(heightRange, 0.001) + twiddle, 0.0, 3.0);
+  vec4 g0 = texture2D(tTerrain0, vTerrainUv);
+  vec4 g1 = texture2D(tTerrain1, vTerrainUv);
+  vec4 g2 = texture2D(tTerrain2, vTerrainUv);
+  vec4 g3 = texture2D(tTerrain3, vTerrainUv);
+  // Macro layer: the same four details sampled ~7x larger (168m) with an
+  // offset decorrelating it from the base grid, mixed in by broad
+  // world-continuous noise patches. Both samplings tile seamlessly (the
+  // bundled PNGs wrap exactly, and every term here is a function of world
+  // position), so there are no tile borders anywhere -- just large random
+  // patches over the fine grain, which is what kills the squares-grid read.
+  vec2 mUv = vTerrainUv * (24.0 / 168.0) + vec2(0.37, 0.73);
+  vec4 h0 = texture2D(tTerrain0, mUv);
+  vec4 h1 = texture2D(tTerrain1, mUv);
+  vec4 h2 = texture2D(tTerrain2, mUv);
+  vec4 h3 = texture2D(tTerrain3, mUv);
+  float patchMask = terrainNoise(vWorldPos.xz * 0.012);
   float w0 = clamp(1.0 - scaled, 0.0, 1.0);
   float w1 = clamp(1.0 - abs(scaled - 1.0), 0.0, 1.0);
   float w2 = clamp(1.0 - abs(scaled - 2.0), 0.0, 1.0);
   float w3 = clamp(scaled - 2.0, 0.0, 1.0);
   float wsum = max(w0 + w1 + w2 + w3, 0.0001);
-  diffuseColor.rgb *= (g0.rgb * w0 + g1.rgb * w1 + g2.rgb * w2 + g3.rgb * w3) / wsum;
+  vec3 detail = (g0.rgb * w0 + g1.rgb * w1 + g2.rgb * w2 + g3.rgb * w3) / wsum;
+  vec3 macro = (h0.rgb * w0 + h1.rgb * w1 + h2.rgb * w2 + h3.rgb * w3) / wsum;
+  diffuseColor.rgb *= mix(detail, macro, 0.35 + 0.3 * patchMask);
 }`);
   };
   watchTerrainTextureLoads(mat, [tex0, tex1, tex2, tex3]);
@@ -686,9 +751,11 @@ float terrainBilinear(vec4 c, float x, float y) {
 // its default white, so a failed slot doesn't just show a black hole (as a
 // null uniform would) -- it makes wherever that slot's blend weight is
 // nonzero flat white, easily read as "the whole terrain is white" if every
-// slot fails together (true right now for any grid, like this one, that
-// doesn't carry Linden Lab's library assets under DEFAULT_TERRAIN_TEXTURE_IDS'
-// exact UUIDs). Polls rather than hooking loadTexture's onReady because
+// slot fails together (the common case used to be unset slots resolving to
+// Linden Lab's library UUIDs, which most OpenSim grids don't carry -- those
+// now resolve to the bridge's bundled local PNGs instead, so all-fail today
+// means a region with custom ground textures whose assets genuinely 404).
+// Polls rather than hooking loadTexture's onReady because
 // that callback only ever fires on success (see finishTextureDecode) --
 // there is no existing failure notification to hook into.
 function watchTerrainTextureLoads(mat, textures, attemptsLeft = 12) {
@@ -762,9 +829,14 @@ function buildTerrainPatchGeometry(pi, pj, size, heights) {
   const uvs = new Float32Array(verts * verts * 2);
   const norms = new Float32Array(verts * verts * 3);
 
-  // TILE_WORLD_SIZE matches the flat placeholder ground's density
-  // (512-unit plane, repeat=250 -> ~2.05m per tile)
-  const TILE_WORLD_SIZE = 512 / 250;
+  // TILE_WORLD_SIZE is the world size of one detail tile. The viewer uses
+  // RenderTerrainScale (12m, lldrawpoolterrain.cpp), but a single 12m grid
+  // repeated over a whole region reads as a mesh of squares -- the eye locks
+  // onto the repetition faster than onto any single texel. 24m halves the
+  // repeat count each way, and the macro layer in the blend shader below
+  // breaks the remaining periodicity with ~170m non-repeating patches, so
+  // no two nearby tiles ever look alike.
+  const TILE_WORLD_SIZE = 24;
 
   for (let iy = 0; iy < verts; iy++) {
     for (let ix = 0; ix < verts; ix++) {
@@ -863,11 +935,17 @@ function applyTerrainPatch(msg) {
   }
 
   // When a new patch arrives, refresh its adjacent neighbors (which previously
-  // may have extrapolated heights along their shared boundaries).
+  // may have extrapolated heights along their shared boundaries). Deferred to
+  // the per-frame queue: a burst of patches would otherwise rebuild up to 9
+  // geometries per message synchronously, inside the ws handler.
+  const npi = msg.pi, npj = msg.pj;
   for (let dy = -1; dy <= 1; dy++) {
     for (let dx = -1; dx <= 1; dx++) {
       if (dx === 0 && dy === 0) continue;
-      updatePatchMeshGeometry(msg.pi + dx, msg.pj + dy);
+      const k = `${npi + dx},${npj + dy}`;
+      if (!terrainPatches.has(k)) continue;
+      const cpi = npi + dx, cpj = npj + dy;
+      deferFrameWork(() => updatePatchMeshGeometry(cpi, cpj));
     }
   }
 }
@@ -903,6 +981,9 @@ let regionSize = [256, 256];
 // letting local gravity pull us through them.
 const serverPlayerPos = new THREE.Vector3();
 let haveServerPos = false;
+// True while the sim has us parented to a seat prim (see the isSelf branch
+// of upsertObject): prediction and gravity stay off, the sim owns us.
+let selfSitting = false;
 // Only a gross desync (teleport, region cross) justifies yanking the camera.
 // Anything smaller is absorbed by the floor rule below: hard-snapping on every
 // update fought the gravity integration and produced a ~4Hz vertical sawtooth
@@ -980,6 +1061,37 @@ const textureFetchQueue = []; // {textureId, tex, attempt, priority}
 // O(1) lookup for the priority-bump path below, instead of scanning the
 // whole queue to find the entry for a texture that's already waiting.
 const textureQueueIndex = new Map(); // tex -> queue entry
+// Download pause (the toolbar ⏸ button): halts texture/mesh pressure without
+// losing anything. In-flight texture fetches are aborted and parked back at
+// the FRONT of the queue (same texture object, waiters intact), new fetches
+// stop, and mesh-asset requests are remembered for retry on resume. Nothing
+// is marked failed, so resume continues exactly where it stopped.
+let downloadsPaused = false;
+const activeTextureControllers = new Set(); // AbortControllers of in-flight texture fetches
+const TEXTURE_FETCH_TIMEOUT_MS = 30000; // a stalled response must never hold one of the 6 slots forever
+const pausedMeshRetries = []; // {mesh, meshId, scale, textureIds} skipped while paused
+function setDownloadsPaused(v) {
+  downloadsPaused = v;
+  const btn = document.getElementById('dl-pause-btn');
+  if (btn) btn.textContent = v ? '▶ Downloads' : '⏸ Downloads';
+  if (v) {
+    // Abort in-flight texture fetches; each catch below re-queues its entry.
+    for (const ctl of activeTextureControllers) { try { ctl.abort(); } catch {} }
+  } else {
+    pumpTextureFetchQueue();
+    // Re-run meshes skipped while paused (aliveness-checked; distance rule
+    // re-applied, so far ones simply go back to deferred placeholders).
+    // Dedupe: refreshRiggedMesh can queue the same mesh more than once.
+    const seen = new Set();
+    const retry = pausedMeshRetries.splice(0);
+    for (const r of retry) {
+      if (!r.mesh || seen.has(r.mesh) || objectMeshes.get(r.mesh.userData._localId) !== r.mesh) continue;
+      seen.add(r.mesh);
+      applyMeshAssetToMesh(r.mesh, r.meshId, r.scale, r.textureIds, r.mesh.position, true);
+    }
+  }
+  updateHudStats();
+}
 // Session-cumulative download accounting for the HUD's x/y (y = total seen).
 let texIssued = 0, texSettled = 0, texBytes = 0, texIdbHits = 0;
 // Requests served straight from a completed cache entry (no fetch at all).
@@ -1014,7 +1126,7 @@ function loadTexture(textureId, onReady, priority = 9) {
     // the image in place; materials already referencing the texture object
     // pick it up via needsUpdate with no rebind.
     if (wantEdge > (tex.userData.edge || 0) && !tex.userData.upgrading && !tex.userData.failed) {
-      if (activeTextureFetches < MAX_CONCURRENT_TEXTURE_FETCHES) {
+      if (!downloadsPaused && activeTextureFetches < MAX_CONCURRENT_TEXTURE_FETCHES) {
         tex.userData.upgrading = true;
         activeTextureFetches++;
         texIssued++;
@@ -1067,6 +1179,23 @@ function loadTexture(textureId, onReady, priority = 9) {
   return tex;
 }
 
+// Texture upgrade poke for the cull pass: re-asks a visible mesh's maps at
+// the CURRENT distance. A texture grabbed small during the login burst (far
+// away, or slots saturated so the one-shot upgrade was skipped) otherwise
+// stays blurry forever -- nothing ever calls loadTexture for it again.
+// loadTexture no-ops except when a bigger edge is both due and fetchable, so
+// this is cheap and self-retrying every pass until sharp.
+function pokeMeshTextureUpgrades(mesh) {
+  const mats = mesh.material ? (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) : null;
+  if (!mats) return;
+  const prio = textureDistancePriority(mesh.position);
+  for (const mt of mats) {
+    const mp = mt && mt.map;
+    const tid = mp && mp.userData && mp.userData.texId;
+    if (tid) loadTexture(tid, null, prio);
+  }
+}
+
 function enqueueTextureFetch(textureId, tex, attempt, priority, edge) {
   const entry = { textureId, tex, attempt, priority, edge: edge ?? tex.userData?.edge ?? 512 };
   textureFetchQueue.push(entry);
@@ -1084,6 +1213,7 @@ function enqueueTextureFetch(textureId, tex, attempt, priority, edge) {
 }
 
 function pumpTextureFetchQueue() {
+  if (downloadsPaused) return; // entries stay queued; resume pumps (see setDownloadsPaused)
   while (activeTextureFetches < MAX_CONCURRENT_TEXTURE_FETCHES && textureFetchQueue.length) {
     // Sorted lazily, right before a slot actually consumes an entry -- see
     // the note in loadTexture above for why this moved out of push/bump.
@@ -1219,19 +1349,37 @@ function finishTextureDecode(tex, bitmap, edge) {
 }
 
 function fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, url) {
-  fetch(url).then((resp) => {
+  const ctl = new AbortController();
+  activeTextureControllers.add(ctl);
+  const timer = setTimeout(() => { try { ctl.abort(); } catch {} }, TEXTURE_FETCH_TIMEOUT_MS);
+  fetch(url, { signal: ctl.signal }).then((resp) => {
     if (!resp.ok) throw new Error(String(resp.status));
     const contentType = resp.headers.get('content-type');
     markTextureOpacity(tex, contentType);
     return resp.blob().then((blob) => ({ blob, contentType }));
   }).then(({ blob, contentType }) => {
+    // Fetch done: release the timeout + controller (decode runs async after).
+    clearTimeout(timer);
+    activeTextureControllers.delete(ctl);
     // Persist for reloads; fire-and-forget (quota errors resolve, not reject,
     // per the store contract).
     textureBlobStore.put(textureId, edge, format, { blob, contentType });
     return decodeTextureBlob(blob, tex, edge, isUpgrade);
   }).catch((err) => {
+    clearTimeout(timer);
+    activeTextureControllers.delete(ctl);
     activeTextureFetches--;
     if (isUpgrade) tex.userData.upgrading = false;
+    // Pause-abort is not a failure: park the entry back at the FRONT of the
+    // queue so resume continues with this texture first. Same texture object
+    // and waiters, no retry counted, nothing marked failed.
+    if (err && err.name === 'AbortError' && downloadsPaused) {
+      const entry = { textureId, tex, attempt, priority: tex.userData.priority ?? 9, edge };
+      textureFetchQueue.unshift(entry);
+      textureQueueIndex.set(tex, entry);
+      pumpTextureFetchQueue(); // no-op while paused; keeps the invariant callers expect
+      return;
+    }
     // Only a 503 is worth retrying: that is the bridge saying the GetTexture
     // CAP is still being negotiated, which early requests are expected to race.
     // A 404 is the asset server reporting the texture does not exist, and a 504
@@ -2433,11 +2581,17 @@ function updateHudStats() {
     else if (peakMs >= 150 || avgMs >= 60) { loadColor = '#ff9f1c'; loadWord = 'heavy'; }
     else if (peakMs >= 60 || avgMs >= 30) { loadColor = '#ffd166'; loadWord = 'busy'; }
     const loadDot = `<span title="frame ${avgMs.toFixed(0)}ms avg, ${peakMs.toFixed(0)}ms peak (${loadWord}, shed ${shedLevel})" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${loadColor};margin-right:4px;vertical-align:baseline;"></span>`;
+    const fps = avgMs > 0 ? Math.round(1000 / avgMs) : 0;
     const fetching = ` &nbsp;|&nbsp; <b>Load:</b> ${loadDot}${avgMs.toFixed(0)}ms` +
+      ` <span style="color:#8fb;" title="frames per second from the same average">(${fps}fps)</span>` +
       ` &nbsp;|&nbsp; <b>Tex:</b> ${texSettled}/${texIssued}` +
       ` <span style="color:#8fb;" title="wire bytes + IndexedDB hits">(${(texBytes / 1048576).toFixed(1)}MB${texIdbHits ? `, idb:${texIdbHits}` : ''})</span>` +
       ` &nbsp;|&nbsp; <b>Mesh:</b> ${meshSettled}/${meshIssued}` +
       (pendingMeshes > 0 ? ` <span style="color:#8fb;">(active)</span>` : '') +
+      (downloadsPaused ? ` <span style="color:#ffb020;" title="texture & mesh downloads paused — press Downloads to resume">⏸paused</span>` : '') +
+      (shadowsShed ? ` <span style="color:#ffb020;" title="severe auto-rescue: shadow pass off${SAFE_MODE ? ' (safe mode)' : ''}; recovers after 10s of healthy frames">noshadow</span>` : '') +
+      (textureFetchQueue.length > 0 ? ` <span style="color:#8fb;" title="textures waiting for a fetch slot">TQ:${textureFetchQueue.length}</span>` : '') +
+      (deferredFrameWork.length > 0 ? ` <span style="color:#8fb;" title="dress/refresh jobs spread over frames so input stays live">D:${deferredFrameWork.length}</span>` : '') +
       (msgQueue.length > 0 ? ` <span style="color:#ffb020;" title="bridge messages waiting for a frame budget">Q:${msgQueue.length}</span>` : '');
     if (loadColor === '#ff5252') {
       // Red frame: report the scene so the cause can be found and fixed --
@@ -2877,8 +3031,18 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
       const waiting = pendingSculptFetches.get(sculptId) || [];
       pendingSculptFetches.delete(sculptId); meshSettled++; updateHudStats();
 
-      for (const targetMesh of waiting) {
-        if (!targetMesh || !targetMesh.parent) continue;
+      // Same fan-out guard as /mesh/ above: one sculpt map shared by dozens
+      // of trees would otherwise build dozens of geometries (plus a canvas
+      // readback and an IndexedDB put each) inside this single onload.
+      // Near-first for the same reason: surroundings complete before background.
+      const nearestFirst = [...waiting].sort((a, b) => {
+        const da = a && a.position ? a.position.distanceToSquared(playerPos) : Infinity;
+        const db = b && b.position ? b.position.distanceToSquared(playerPos) : Infinity;
+        return da - db;
+      });
+      let sculptedInline = 0;
+      const dressSculpt = (targetMesh) => {
+        if (!targetMesh || !targetMesh.parent) return;
         const targetScale = targetMesh.userData._scale || scale;
         const targetLod = targetMesh.userData._detail === 'low';
         const geo = buildSculptGeometry(imgData, canvas.width, canvas.height, sculptType, sculptFlags, targetScale, targetLod);
@@ -2890,6 +3054,10 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
         // The initial placeholder's AABB was cached during upsert. Refresh it
         // now so a newly arrived sculpt path can actually become a floor.
         updateSpatialHash(targetMesh.userData._localId);
+      };
+      for (const targetMesh of nearestFirst) {
+        if (sculptedInline < 2) { sculptedInline++; dressSculpt(targetMesh); }
+        else { const tm = targetMesh; deferFrameWork(() => dressSculpt(tm)); }
       }
     };
     // format=sculpt: lossless PNG with alpha stripped. Through the default
@@ -2947,10 +3115,15 @@ function requestStaticMeshGeometry(meshData, scale) {
   if (!meshBuildWorker || vertices < MESH_WORKER_MIN_VERTICES) {
     return Promise.resolve(buildMeshAssetGeometry(meshData, scale, false));
   }
+  // Same bind-pose bake as the main-thread path (see riggedBindBake):
+  // precomputed here (needs THREE) and shipped as plain arrays.
+  const bake = riggedBindBake(meshData);
   return new Promise((resolve) => {
     const id = ++meshWorkerRequestId;
     meshWorkerPending.set(id, resolve);
-    meshBuildWorker.postMessage({ id, faces: meshData.faces, scale });
+    meshBuildWorker.postMessage({ id, faces: meshData.faces, scale,
+      bind: bake ? Array.from(bake.m.elements) : null,
+      bindN: bake ? Array.from(bake.n.elements) : null });
   });
 }
 
@@ -2997,7 +3170,25 @@ function slInverseBindToThree(arr16) {
     SL_TO_THREE_M, new THREE.Matrix4().fromArray(arr16));
 }
 
-// `rigged`: build the geometry for skinning rather than as a static prim.
+// Bind-pose bake for the STATIC fallback of a rigged asset (below). A rigged
+// asset's raw verts live in its own normalized space -- only bind_shape_matrix
+// carries the real proportions (a tavern cat's is 0.51 x 0.12 x 0.44, so the
+// raw geometry is a cube-ish blob). Returns three-frame Matrix4 + normal
+// matrix, or null when there is nothing to bake.
+//
+// Frame care: slBindShapeToThree is M*C^-1 (SL-frame result) -- the skinned
+// path gets away with it because its boneInverse (C*M_inv) supplies the
+// missing halves, which cancel in the middle (see the conjugation comment at
+// slBindShapeToThree). The static bake has no such partner, so without the
+// leading C the geometry lands with SL axes mislabeled as three's: the cat
+// came out 12cm tall and 44cm deep (lying flat) instead of 44cm tall. Left-
+// multiply by C here so the fallback stands up like the skinned bind pose.
+function riggedBindBake(meshData) {
+  const b = meshData && meshData.skin && meshData.skin.bindShapeMatrix;
+  if (!Array.isArray(b) || b.length !== 16) return null;
+  const m = new THREE.Matrix4().multiplyMatrices(SL_TO_THREE_M, slBindShapeToThree(b));
+  return { m, n: new THREE.Matrix3().getNormalMatrix(m) };
+}
 // A mesh asset stores its vertices normalised into a unit cube; for a static
 // mesh the prim's scale sizes it back up (the uploader set that scale to the
 // model's real extents). A rigged one is different: the skin block's
@@ -3012,6 +3203,13 @@ function buildMeshAssetGeometry(meshData, scale, rigged = false) {
   const sx = !rigged && scale ? Math.max(scale[0], 0.001) : 1;
   const sy = !rigged && scale ? Math.max(scale[2], 0.001) : 1;
   const sz = !rigged && scale ? Math.max(scale[1], 0.001) : 1;
+  // Static fallback of a rigged asset (idle animesh, pre-host worn mesh):
+  // bake the bind pose, otherwise proportions come out of the raw
+  // normalized space. Prim scale applies on top: object scale for animesh,
+  // interim size for worn (the full skinned path takes over when hosted).
+  const bake = !rigged ? riggedBindBake(meshData) : null;
+  const bakeE = bake ? bake.m.elements : null;
+  const bakeN = bake ? bake.n.elements : null;
 
   let totalVerts = 0;
   let totalIndices = 0;
@@ -3038,14 +3236,30 @@ function buildMeshAssetGeometry(meshData, scale, rigged = false) {
     const indexCount = f.indices?.length || 0;
 
     for (let i = 0; i < vertCount; i++) {
-      posArr[(vOffset + i) * 3 + 0] = f.positions[i * 3 + 0] * sx;
-      posArr[(vOffset + i) * 3 + 1] = f.positions[i * 3 + 1] * sy;
-      posArr[(vOffset + i) * 3 + 2] = f.positions[i * 3 + 2] * sz;
+      let px = f.positions[i * 3 + 0], py = f.positions[i * 3 + 1], pz = f.positions[i * 3 + 2];
+      if (bakeE) {
+        const x = px, y = py, z = pz; // Matrix4.elements is column-major
+        px = bakeE[0] * x + bakeE[4] * y + bakeE[8] * z + bakeE[12];
+        py = bakeE[1] * x + bakeE[5] * y + bakeE[9] * z + bakeE[13];
+        pz = bakeE[2] * x + bakeE[6] * y + bakeE[10] * z + bakeE[14];
+      }
+      posArr[(vOffset + i) * 3 + 0] = px * sx;
+      posArr[(vOffset + i) * 3 + 1] = py * sy;
+      posArr[(vOffset + i) * 3 + 2] = pz * sz;
 
       if (f.normals && f.normals.length >= (i + 1) * 3) {
-        normArr[(vOffset + i) * 3 + 0] = f.normals[i * 3 + 0];
-        normArr[(vOffset + i) * 3 + 1] = f.normals[i * 3 + 1];
-        normArr[(vOffset + i) * 3 + 2] = f.normals[i * 3 + 2];
+        let nx = f.normals[i * 3 + 0], ny = f.normals[i * 3 + 1], nz = f.normals[i * 3 + 2];
+        if (bakeN) {
+          const x = nx, y = ny, z = nz; // Matrix3.elements is column-major
+          nx = bakeN[0] * x + bakeN[3] * y + bakeN[6] * z;
+          ny = bakeN[1] * x + bakeN[4] * y + bakeN[7] * z;
+          nz = bakeN[2] * x + bakeN[5] * y + bakeN[8] * z;
+          const il = 1 / (Math.hypot(nx, ny, nz) || 1);
+          nx *= il; ny *= il; nz *= il;
+        }
+        normArr[(vOffset + i) * 3 + 0] = nx;
+        normArr[(vOffset + i) * 3 + 1] = ny;
+        normArr[(vOffset + i) * 3 + 2] = nz;
         hasNormals = true;
       }
       if (f.uvs && f.uvs.length >= (i + 1) * 2) {
@@ -3234,6 +3448,17 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = [], sourcePos = 
     return;
   }
 
+  if (downloadsPaused && !pendingMeshFetches.has(meshId)) {
+    // Remember for retry on resume (liveness-checked there); the prim
+    // placeholder stays until then. Meshes already riding an in-flight fetch
+    // fall through to the waiting set below and dress normally on arrival:
+    // in-flight mesh fetches are NOT aborted, since their catch would orphan
+    // those dresses with nothing to re-trigger them.
+    pausedMeshRetries.push({ mesh, meshId, scale, textureIds });
+    updateHudStats();
+    return;
+  }
+
   if (!pendingMeshFetches.has(meshId)) {
     pendingMeshFetches.set(meshId, new Set());
     meshIssued++;
@@ -3246,13 +3471,38 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = [], sourcePos = 
         meshAssetCache.set(meshId, meshData);
         const waiting = pendingMeshFetches.get(meshId) || [];
         pendingMeshFetches.delete(meshId); meshSettled++; updateHudStats();
-        for (const targetMesh of waiting) {
+        // Near-first: one popular asset can dress hundreds of instances, so
+        // dress the closest ones inline and defer the rest -- the avatar's
+        // surroundings complete first, distant/batch work never blocks input.
+        // (Same ordering the texture queue already uses; see pumpTextureFetchQueue.)
+        const nearestFirst = [...waiting].sort((a, b) => {
+          const da = a && a.position ? a.position.distanceToSquared(playerPos) : Infinity;
+          const db = b && b.position ? b.position.distanceToSquared(playerPos) : Infinity;
+          return da - db;
+        });
+        // Fan-out guard: one popular asset can dress hundreds of instances.
+        // This callback runs outside the message budget, so dress a few inline
+        // and defer the rest to the per-frame queue (see deferFrameWork).
+        let dressedInline = 0;
+        for (const targetMesh of nearestFirst) {
           if (!targetMesh) continue;
           // Killed while the fetch was in flight: nothing to dress any more.
           if (objectMeshes.get(targetMesh.userData._localId) !== targetMesh) continue;
-          applyMeshDataToMesh(targetMesh, meshData,
-                              targetMesh.userData._scale || scale,
-                              targetMesh.userData._textureIds || textureIds, priority);
+          if (dressedInline < 4) {
+            dressedInline++;
+            applyMeshDataToMesh(targetMesh, meshData,
+                                targetMesh.userData._scale || scale,
+                                targetMesh.userData._textureIds || textureIds, priority);
+          } else {
+            const tm = targetMesh;
+            deferFrameWork(() => {
+              if (objectMeshes.get(tm.userData._localId) !== tm) return;
+              applyMeshDataToMesh(tm, meshData,
+                                  tm.userData._scale || scale,
+                                  tm.userData._textureIds || textureIds,
+                                  textureDistancePriority(tm.position));
+            });
+          }
         }
       })
       .catch(err => {
@@ -4220,7 +4470,21 @@ function stepTextureAnims(t) {
 
 function upsertObject(msg) {
   if (msg.isSelf) {
-    const serverPos = simToThree(msg.pos);
+    let serverPos = simToThree(msg.pos);
+    // Sitting: the sim reports our position relative to the seat prim
+    // (ParentID set), so resolve it into the world through the scene graph
+    // -- the linkset hierarchy there mirrors the sim's. Using the raw offset
+    // as absolute snaps us (and the camera) to a near-origin point instead
+    // of onto the chair. Seat mesh missing (not streamed yet): keep the raw
+    // value; the next update after it arrives resolves.
+    selfSitting = !!(msg.parentId && msg.parentId !== 0);
+    if (selfSitting) {
+      const seat = objectMeshes.get(msg.parentId);
+      if (seat) {
+        seat.updateWorldMatrix(true, false);
+        serverPos = seat.localToWorld(serverPos);
+      }
+    }
     if (!flying) {
       worldFloorY = serverPos.y - 0.8;
       repositionGroundWater();
@@ -5059,6 +5323,34 @@ function drainMsgQueue() {
   }, { budgetMs: MSG_BUDGET_MS, maxMessages: MSG_MAX_PER_FRAME });
 }
 
+// Deferred frame work -- the "yield" trick for callbacks that run OUTSIDE
+// drainMsgQueue's per-frame budget: fetch onloads, /mesh/ settles and terrain
+// neighbor refreshes. One shared asset dressing hundreds of instances (or one
+// patch touching 8 neighbors) used to run fully inside a single microtask /
+// message, i.e. one long main-thread block with input queued behind it.
+// Heavy fan-outs dress the first few items inline and push the rest here;
+// animate() drains with a small time budget, so the window keeps answering
+// input, chat and camera mid-burst. Backlog shows in the HUD as D:n.
+const deferredFrameWork = [];
+function deferFrameWork(fn) { deferredFrameWork.push(fn); }
+const DEFERRED_BUDGET_MS = 4, DEFERRED_MAX_PER_FRAME = 64;
+function drainDeferredWork() {
+  let n = 0;
+  const t0 = performance.now();
+  while (deferredFrameWork.length && n < DEFERRED_MAX_PER_FRAME && performance.now() - t0 < DEFERRED_BUDGET_MS) {
+    const fn = deferredFrameWork.shift();
+    n++;
+    try { fn(); } catch (err) { console.error('[craftstorm] deferred work failed:', err); }
+  }
+}
+
+// 200ms rule: NO synchronous task may hold the main thread past 200ms.
+// Input, chat and camera only run BETWEEN our tasks, so any task that tries
+// to go longer must stop and yield immediately, resuming the remainder on a
+// later frame. Checkpoints below use this; violations show up first in the
+// HUD cpu line (cull/diag), which is where to look when the light goes red.
+const UI_YIELD_MS = 200;
+
 let customStartPos = null;
 
 // --------------------------------------------------------------------
@@ -5127,12 +5419,18 @@ function updateAnimTarget(fullId, lid, kind, anims) {
   }
   refreshTargetUnion(target);
   if (!target.tracks.size) {
-    // Nobody playing: settle a mounted rig back to bind pose instead of
-    // freezing it wherever the last clip left off.
+    // Nobody playing: settle mounted rigs back to bind pose instead of
+    // freezing wherever the last clip left off. Rigs usually live on child
+    // parts, not the scripted root (see resolveAnimeshParts, hoisted).
+    const rigged = [];
     if (target.lid != null) {
-      const mesh = objectMeshes.get(target.lid);
-      if (mesh && mesh.userData._animRig) resetAnimRig(mesh.userData._animRig);
+      const root = objectMeshes.get(target.lid);
+      if (root) rigged.push(root);
+      for (const part of resolveAnimeshParts(target)) {
+        if (part && !rigged.includes(part)) rigged.push(part);
+      }
     }
+    for (const mesh of rigged) if (mesh && mesh.userData._animRig) resetAnimRig(mesh.userData._animRig);
     animTargets.delete(fullId);
   }
 }
@@ -5351,40 +5649,106 @@ async function ensureAnimRig(mesh) {
   if (!meshData || !meshData.skin || !meshData.skin.jointNames ||
       !meshData.skin.jointNames.length || mesh.userData._deferredMeshAsset) return;
   mesh.userData._animRigPending = true;
+  mesh.userData._animRigError = null;
   try {
     const skelData = await loadSkeletonData();
     if (!mesh.parent || mesh.userData._animRig) return;
     const rig = buildAnimRig(meshData, skelData);
     mesh.add(rig.root);
+    // remountAnimRig reads the rig back off mesh.userData: assign BEFORE
+    // calling it. (Assigning after meant it always saw nothing and returned
+    // false -- every first-time animesh mount failed silently, forever.)
+    mesh.userData._animRig = rig;
     if (!remountAnimRig(mesh, meshData)) {
       mesh.remove(rig.root);
+      mesh.userData._animRig = null;
+      mesh.userData._animRigError = 'remount-false';
       return;
     }
-    mesh.userData._animRig = rig;
   } catch (err) {
+    mesh.userData._animRigError = String((err && err.message) || err).slice(0, 120);
     console.warn('[anim] rig build failed', err);
   } finally {
     mesh.userData._animRigPending = false;
   }
 }
 
+// Animesh linksets usually keep the script in a plain root prim while the
+// rigged mesh lives in a CHILD (tavern cats: script root + one mesh child,
+// and the root itself is mesh-flagged with no asset). The animation target
+// names the root, so resolve the part(s) that can actually carry a rig:
+// meshes whose asset is already cached and skinned. Self first, then a
+// breadth-first walk of linkset children (capped). Memoized on the target;
+// re-resolved (throttled) only while no part has a rig yet.
+function meshHasSkinnedAsset(mesh) {
+  const id = mesh && mesh.userData._meshId;
+  const md = id ? meshAssetCache.get(id) : null;
+  return !!(md && md.skin && md.skin.jointNames && md.skin.jointNames.length);
+}
+function resolveAnimeshParts(target) {
+  const out = [];
+  const consider = (mesh) => {
+    if (mesh && !out.includes(mesh) && meshHasSkinnedAsset(mesh)) out.push(mesh);
+  };
+  consider(target.lid != null ? objectMeshes.get(target.lid) : null);
+  if (target.lid != null) {
+    const seen = new Set([target.lid]);
+    let frontier = [target.lid];
+    while (frontier.length && out.length < 8) {
+      const next = [];
+      for (const [lid, st] of objectState) {
+        if (!st || seen.has(lid)) continue;
+        if (st.parentId && frontier.includes(st.parentId)) {
+          seen.add(lid);
+          next.push(lid);
+          consider(objectMeshes.get(lid));
+        }
+      }
+      frontier = next;
+    }
+  }
+  return out;
+}
 // Per-frame animesh sampling. Positions apply to every joint here (unlike
 // avatars): rest comes from the asset's own bind matrices, so absolute
 // position keys land exactly where the asset was authored.
 function stepAnimeshTargets(nowMs) {
   for (const target of animTargets.values()) {
     if (target.kind !== 'animesh' || target.lid == null) continue;
-    const mesh = objectMeshes.get(target.lid);
-    if (!mesh || mesh.visible === false) continue;
     const st = objectState.get(target.lid);
     if (!st || st.fullId !== target.fullId || st.isAvatar) continue;
-    if (!mesh.userData._animRig && !mesh.userData._animRigPending) {
-      ensureAnimRig(mesh);
+    // Rig-capable parts, throttled: the script usually lives in a plain root
+    // while the rigged mesh is a CHILD (tavern cats), so sampling only the
+    // root leaves the pet frozen forever (see resolveAnimeshParts).
+    if (!target._parts || (target._parts.length === 0 && nowMs - (target._partsAt || 0) > 2000)) {
+      target._parts = resolveAnimeshParts(target);
+      target._partsAt = nowMs;
+    }
+    let parts = (target._parts || []).filter((p) =>
+      p && p.parent && objectMeshes.get(p.userData._localId) === p);
+    if (parts.length !== (target._parts || []).length) target._parts = parts;
+    if (!parts.length) {
+      // No cached skinned asset anywhere in the linkset yet: poke the root
+      // (covers single-prim animesh; no-op until its asset caches).
+      const mesh = objectMeshes.get(target.lid);
+      if (mesh && mesh.visible !== false && !mesh.userData._animRig && !mesh.userData._animRigPending) {
+        ensureAnimRig(mesh);
+      }
       continue;
     }
-    const rig = mesh.userData._animRig;
-    if (!rig || !target.tracks.size) continue;
-    if (applyTargetToBones(target, rig.byName, nowMs, 'all')) updateSpatialHash(target.lid);
+    for (const mesh of parts) {
+      if (mesh.visible === false) continue;
+      if (!mesh.userData._animRig && !mesh.userData._animRigPending) {
+        ensureAnimRig(mesh);
+        continue;
+      }
+      const rig = mesh.userData._animRig;
+      if (!rig || !target.tracks.size) continue;
+      if (applyTargetToBones(target, rig.byName, nowMs, 'all')) {
+        const lid = mesh.userData._localId;
+        if (lid != null) updateSpatialHash(lid);
+      }
+    }
   }
 }
 
@@ -5564,7 +5928,21 @@ function handleBridgeMessage(msg) {
       break;
     }
     case 'im': {
-      addImLine(msg.from || 'Someone', msg.message, false, msg.fromId);
+      // Session traffic carries its session id (bridge tracks invites/sends/
+      // leaves); plain 1:1 messages have none. Remember the session per peer
+      // so /im replies go back inside it instead of as stray messages.
+      if (msg.sessionId && msg.fromId) {
+        if (msg.left) {
+          imSessions.delete(msg.fromId);
+          addChatLine('System', `${msg.from || 'Someone'} left the conversation.`);
+        } else {
+          imSessions.set(msg.fromId, { sessionId: msg.sessionId, name: msg.from || 'Someone' });
+          if (msg.invite) addChatLine('System', `${msg.from || 'Someone'} invited you to a conversation -- reply with /im.`);
+          if (msg.message) addImLine(msg.from || 'Someone', msg.message, false, msg.fromId);
+        }
+      } else {
+        addImLine(msg.from || 'Someone', msg.message, false, msg.fromId);
+      }
       break;
     }
   }
@@ -5587,6 +5965,9 @@ function nearestAvDist() {
   return best;
 }
 const imPanel = createImPanel({ document, nearestAvatarDistance: nearestAvDist });
+// Peer agent UUID -> {sessionId, name}, learned from inbound session traffic
+// (see case 'im'). /im answers inside the session when one is known.
+const imSessions = new Map();
 function refreshImPanel() { imPanel.refresh(); }
 function addImLine(from, text, outgoing, targetLabel) { imPanel.addLine(from, text, outgoing, targetLabel); }
 
@@ -5693,15 +6074,32 @@ loginForm.addEventListener('submit', async (e) => {
 // render-side fog setting. Dragging it down also kills objects already sent.
 const drawDistanceInput = document.getElementById('draw-distance');
 const drawDistanceValue = document.getElementById('draw-distance-value');
+const DRAW_DISTANCE_STORAGE_KEY = 'craftstorm-draw-distance';
+// Remember the slider across reloads (same pattern as brightness below);
+// default 20m for heavy regions (see the slider element default).
+try {
+  const saved = Number(localStorage.getItem(DRAW_DISTANCE_STORAGE_KEY));
+  if (Number.isFinite(saved) && saved >= 10 && saved <= 256) drawDistanceInput.value = String(saved);
+} catch {}
+drawDistanceValue.textContent = `${drawDistanceInput.value}m`;
 
 function sendDrawDistance() {
   const meters = Number(drawDistanceInput.value);
   drawDistanceValue.textContent = `${meters}m`;
+  // Local gate first: instant, no round trip -- the next cull pass hides
+  // everything beyond it, which is what makes the slider feel alive even
+  // while the tab is struggling.
+  DRAW_DISTANCE = meters;
+  try { localStorage.setItem(DRAW_DISTANCE_STORAGE_KEY, String(meters)); } catch {}
   send({ type: 'set_draw_distance', meters });
 }
 
 drawDistanceInput.addEventListener('input', () => {
   drawDistanceValue.textContent = `${drawDistanceInput.value}m`;
+  // Live local response on every drag tick (visibility flags only -- no
+  // restream, so this stays cheap); the bridge push waits for release.
+  DRAW_DISTANCE = Number(drawDistanceInput.value) || DRAW_DISTANCE;
+  try { localStorage.setItem(DRAW_DISTANCE_STORAGE_KEY, String(drawDistanceInput.value)); } catch {}
 });
 // Only push on release: every change restreams the scene, and firing that on
 // each pixel of drag would queue hundreds of full rebuilds.
@@ -6084,8 +6482,23 @@ setInterval(() => {
 // substring; live avatars and NPCs in view resolve the same way by any of
 // their known names, nearest match wins.
 const LANDMARKS = [
-  { name: 'lyra', aka: ['lyra.sanctum of whispers', 'sanctum', 'sanctum of whispers'], pos: [409.9, 283.7, 42.0] },
-  { name: 'boros', aka: ['boros.mountain', 'mountain'], pos: [406.8, 282.7, 41.3] },
+  // Story NPC home spots, mirrored from the Nexus server's NPC database
+  // (database_gradio_context_sim/NPCs/*.json "teleport", +1m spawn height).
+  // Lets /tp reach every NPC by name even when they are not rezzed in view
+  // (the live-avatar branch below only sees what is already around you).
+  { name: 'syra', aka: ['syra.ancient ruins', 'ancient ruins', 'ancient', 'rovine'], pos: [153.0, 78.0, 27.0] },
+  { name: 'theron', aka: ['theron.city', 'alto giudice theron', 'giudice'], pos: [390.0, 165.0, 25.0] },
+  { name: 'cassian', aka: ['cassian.city'], pos: [363.0, 162.0, 25.0] },
+  { name: 'irenna', aka: ['irenna.city'], pos: [385.0, 191.0, 24.0] },
+  { name: 'city', aka: ['city.citta', 'citta'], pos: [390.0, 165.0, 25.0] },
+  { name: 'elira', aka: ['elira.forest', 'forest', 'foresta'], pos: [259.0, 182.0, 23.0] },
+  { name: 'erasmus', aka: ['erasmus.liminal void', 'liminal void', 'liminal', 'oblio'], pos: [2.0, 3.0, 28.0] },
+  { name: 'boros', aka: ['boros.mountain', 'mountain', 'montagna'], pos: [437.0, 395.0, 61.0] },
+  { name: 'meridia', aka: ['meridia.nexus of paths', 'nexus of paths', 'nexus'], pos: [300.0, 257.0, 25.0] },
+  { name: 'lyra', aka: ['lyra.sanctum of whispers', 'sanctum', 'sanctum of whispers'], pos: [411.0, 281.0, 42.0] },
+  { name: 'jorin', aka: ['jorin.tavern', 'tavern', 'taverna'], pos: [108.0, 228.0, 30.0] },
+  { name: 'garin', aka: ['garin.village', 'village', 'villaggio', 'fabbro'], pos: [213.0, 303.0, 28.0] },
+  { name: 'mara', aka: ['mara.village', 'erborista'], pos: [265.0, 294.0, 23.0] },
 ];
 
 function resolveTpName(q) {
@@ -6177,7 +6590,9 @@ chatInput.addEventListener('keydown', (e) => {
         } else if (!message.trim()) {
           addChatLine('System', 'Usage: /im <name> <message>');
         } else {
-          send({ type: 'im', targetId: target.uuid, message });
+          const known = imSessions.get(target.uuid);
+          if (known) send({ type: 'im', targetId: target.uuid, message, sessionId: known.sessionId, dialog: 17 });
+          else send({ type: 'im', targetId: target.uuid, message });
           addImLine(null, message, true, target.label);
         }
       }
@@ -6209,6 +6624,12 @@ const keyState = { w: false, a: false, s: false, d: false, space: false, shift: 
 const mouseState = { left: false, right: false };
 let flying = false;
 let yawEuler = 0, pitchEuler = 0;
+// Boom-camera pitch limit, just shy of straight up/down so lookAt never
+// degenerates at the pole.
+const MAX_PITCH = 89 * Math.PI / 180;
+// Damped camera anchor (see the lookTarget smoothing at the camera block).
+const smoothLook = new THREE.Vector3(0, 20, 0);
+let smoothLookInit = false;
 
 // On-screen camera pad. Mouse-look requires pointer lock, which is awkward on a
 // trackpad and unavailable on touch, so these drive yaw/pitch directly. The
@@ -6329,7 +6750,7 @@ document.addEventListener('mousemove', (e) => {
   if (document.pointerLockElement !== renderer.domElement && !mouseState.left && !mouseState.right) return;
   yawEuler -= e.movementX * 0.0025;
   pitchEuler -= e.movementY * 0.0025;
-  pitchEuler = Math.max(-1.4, Math.min(1.4, pitchEuler));
+  pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler));
   pickDirty = true;
 });
 
@@ -6400,6 +6821,7 @@ document.addEventListener('pointerlockchange', () => {
   if (document.pointerLockElement !== renderer.domElement) mouseState.left = mouseState.right = false;
 });
 document.getElementById('stand-btn').addEventListener('click', () => send({ type: 'stand' }));
+document.getElementById('dl-pause-btn')?.addEventListener('click', () => setDownloadsPaused(!downloadsPaused));
 document.getElementById('clear-cache-btn').addEventListener('click', async () => {
   if (confirm('Clear all downloaded geometry and reload the page?')) {
     try {
@@ -6667,8 +7089,15 @@ let moveHoldStart = 0;
 // throw away anyway -- both handled below.
 // --------------------------------------------------------------------
 // Matches AgentUpdate's Far value sent to the sim (bridge.py send_agent_update)
-// -- set to 512m so entire cities and region builds are visible across the sim.
-const DRAW_DISTANCE = 512;
+// -- whole sims want 512m so entire cities are visible across the region.
+// LIVE from the draw-distance slider (see sendDrawDistance), which also
+// persists across reloads: heavy-region default is 20m. The slider used to
+// only tell the bridge to hold back far objects while this local gate stayed
+// at 512 -- dragging to 20m restreamed the scene but kept DRAWING everything
+// already here. Now the slider drives both: local visibility applies on the
+// next cull pass (~0.25s, no restream, no round trip), the bridge message
+// follows on release to trim streaming too.
+let DRAW_DISTANCE = Number(drawDistanceInput?.value) || 20;
 // Beyond this, avatars still render (bone pose is a one-time-per-update cost,
 // not worth hiding someone over) but stop re-posing every single frame --
 // the walk-cycle refresh rate drops instead of the geometry itself, since
@@ -6719,6 +7148,20 @@ function updateShedLevel(dt) {
     shedCooldown -= dt;
     if (shedCooldown <= 0) shedLevel = 0;
   }
+  // Severe rescue, fully automatic (no clicks needed -- a tab doing seconds
+  // per frame cannot be expected to press a button). Frames deep in the red
+  // are render-bound, never download-bound: pausing downloads cannot fix a
+  // 3600ms frame, only less pixels and no shadow pass can. Recovery needs
+  // 10s of genuinely healthy frames so it doesn't flap at the boundary;
+  // safe mode never auto-recovers (reload without ?safe=1 for full quality).
+  if (!shadowsShed && loadAvgMs > 250) {
+    shadowsShed = true; shadowRecoverT = 0; sun.castShadow = false;
+  } else if (shadowsShed && !SAFE_MODE && SHADOWS_DEFAULT && shedLevel === 0 && loadAvgMs < 30) {
+    shadowRecoverT += dt;
+    if (shadowRecoverT > 10) { shadowsShed = false; sun.castShadow = true; shadowRecoverT = 0; }
+  } else {
+    shadowRecoverT = 0;
+  }
 }
 
 // Non-avatar prims aren't otherwise touched every frame (they just sit where
@@ -6728,8 +7171,19 @@ function updateShedLevel(dt) {
 // equivalent per-object bounding-sphere/frustum test for free every draw
 // call, so duplicating it here would only cost CPU without changing what
 // actually gets drawn.
+let cullKeys = null, cullCursor = 0, _cullManaged = 0, _cullTiny = 0;
 function updatePrimCulling() {
-  syncInstanceMatrices();
+  // Chunked pass state lives outside: a full sweep over 11k+ objects must
+  // never hold the main thread past UI_YIELD_MS. Keys are snapshotted at pass
+  // start (new arrivals wait for the next pass, 0.25s later); stale entries
+  // are skipped by liveness check below. The animate loop keeps calling until
+  // the cursor clears (see the cullTimer site).
+  const t0 = performance.now();
+  if (!cullKeys) {
+    cullKeys = [...objectMeshes.keys()];
+    cullCursor = 0;
+    _cullManaged = 0; _cullTiny = 0;
+    syncInstanceMatrices();
   // Cone gate: only roots inside the camera frustum stay rendered. three.js
   // would skip them at draw anyway, but that still pays matrix updates,
   // LOD rebuilds and (for skinned meshes) bone uploads -- hiding them here
@@ -6742,14 +7196,26 @@ function updatePrimCulling() {
   // A spatial instance group represents one 64m cell. Reset its caster bit
   // once per cull pass, then enable only cells near the player below.
   for (const group of instanceGroups.values()) if (group.mesh) group.mesh.castShadow = false;
-  let managed = 0, tinyCulled = 0;
-  for (const [lid, mesh] of objectMeshes) {
+  } // end one-time pass setup; resumes below skip straight to the cursor
+  let managed = _cullManaged, tinyCulled = _cullTiny;
+  for (; cullCursor < cullKeys.length; cullCursor++) {
+    // 200ms rule: yield immediately, resume next frame with the cursor.
+    // The check itself runs once per 128 roots so it costs nothing on the
+    // normal path, where the whole pass finishes in milliseconds.
+    if ((cullCursor & 127) === 0 && cullCursor > 0 && performance.now() - t0 > UI_YIELD_MS) {
+      _cullManaged = managed; _cullTiny = tinyCulled;
+      return;
+    }
+    const lid = cullKeys[cullCursor];
+    const mesh = objectMeshes.get(lid);
+    if (!mesh) continue;
     const st = objectState.get(lid);
     if (st?.isAvatar) continue;
     if (mesh.userData._hud) { mesh.visible = false; continue; }
     // For child prims in a linkset, visibility is governed by the root prim
     if (st?.parentId && st.parentId !== 0) {
       mesh.visible = true;
+      pokeMeshTextureUpgrades(mesh);
       continue;
     }
     managed++;
@@ -6808,6 +7274,7 @@ function updatePrimCulling() {
     // most of its draw calls but barely affect the image.
     mesh.castShadow = vis && dist <= SHADOW_DISTANCE && !mesh.userData._flexible;
     if (!vis) continue;   // no LOD rebuilds for what isn't drawn
+    pokeMeshTextureUpgrades(mesh);
     curRenderSet.add(lid);
     const deferredAsset = mesh.userData._deferredMeshAsset;
     if (deferredAsset && dist <= MESH_ASSET_LOAD_DISTANCE) {
@@ -6843,6 +7310,8 @@ function updatePrimCulling() {
   renderManaged = managed;
   renderVisible = curRenderSet.size;
   tinyCulledLastTick = tinyCulled;
+  cullKeys = null; cullCursor = 0; // pass complete; next call starts a new sweep
+  cullTimer = 0; // a chunked pass must not chain straight into the next one
 }
 
 // --------------------------------------------------------------------
@@ -6900,12 +7369,18 @@ function meshWorldScale(m) {
 }
 function sendSceneDiag() {
   if (!loggedIn) return;
+  // The diagnostic must never BE the hitch (200ms rule): under load send
+  // counters only -- no scene walks (meshWorldScale over 11k), no vertex
+  // walks (bounding boxes over worn meshes), no pipeline stalls (readPixels
+  // probe, full-frame thumbnail). Full detail resumes by itself once frames
+  // are healthy, so a hot tab still reports that it is hot.
+  const hot = loadAvgMs > 120;
   const round1 = (v) => v.toArray().map(n => +n.toFixed(1));
   const avatars = [];
   for (const [lid, st] of objectState) {
     if (!st.isAvatar) continue;
     const m = objectMeshes.get(lid);
-    avatars.push({
+    avatars.push(hot ? { lid, kids: m ? m.children.length : 0 } : {
       lid, name: `${st.firstName || ''} ${st.lastName || ''}`.trim() || null,
       mesh: !!m, vis: m ? m.visible : null, rdy: m ? !!m.userData.ready : null,
       kids: m ? m.children.length : 0,
@@ -6933,7 +7408,9 @@ function sendSceneDiag() {
     });
   }
   // Whatever is physically biggest -- the thing that would swallow the view.
+  // Skipped when hot (full meshWorldScale walk over the scene).
   let biggest = null;
+  if (!hot) {
   for (const [lid, m] of objectMeshes) {
     const ws = meshWorldScale(m);
     const mag = Math.max(ws[0], ws[1], ws[2]);
@@ -6942,6 +7419,7 @@ function sendSceneDiag() {
       biggest = { lid, mag: +mag.toFixed(1), wscale: ws, isAvatar: !!st?.isAvatar,
                   shape: st?.shape || null, pos: round1(m.position) };
     }
+  }
   }
   send({ type: 'diag', text: JSON.stringify({
     build: APP_BUILD,
@@ -6952,8 +7430,29 @@ function sendSceneDiag() {
     cam: round1(camera.position), camDist: +camDistance.toFixed(1), mode: cameraMode,
     objs: objectMeshes.size, avatars, biggest,
     drift: haveServerPos ? +playerPos.distanceTo(serverPlayerPos).toFixed(2) : null,
+    // Animesh debugging: per target, whether the rig exists, whether any
+    // track actually has clip data, and whether the mesh carries a mesh id.
+    // A target with tracks but no rig (or no mesh id) explains a frozen pet.
+    animesh: [...animTargets.values()].filter(t => t.kind === 'animesh').slice(0, 40).map(t => {
+      const mesh = t.lid != null ? objectMeshes.get(t.lid) : null;
+      const tracks = t.tracks ? [...t.tracks.values()] : [];
+      const parts = (t._parts || []).map(p => ({
+        lid: p ? p.userData._localId : null,
+        meshId: p && p.userData._meshId ? p.userData._meshId.slice(0, 8) : null,
+        rig: !!(p && p.userData._animRig), pend: !!(p && p.userData._animRigPending),
+        skinned: !!(p && p.userData._riggedMesh),
+        inScene: !!(p && p.parent), defer: !!(p && p.userData._deferredMeshAsset),
+        err: p ? (p.userData._animRigError || null) : null }));
+      return { lid: t.lid, tracks: tracks.length,
+        withClip: tracks.filter(tr => tr && tr.clip).length,
+        mesh: !!mesh, meshId: mesh && mesh.userData._meshId ? mesh.userData._meshId.slice(0, 8) : null,
+        rig: !!(mesh && mesh.userData._animRig), rigPending: !!(mesh && mesh.userData._animRigPending),
+        skinned: !!(mesh && mesh.userData._riggedMesh),
+        vis: mesh ? !!mesh.visible : null, parts };
+    }),
     perf: { ...perfStats, pixelRatio: renderPixelRatio, draws: renderer.info.render.calls,
-            triangles: renderer.info.render.triangles },
+            triangles: renderer.info.render.triangles,
+            loadAvg: +loadAvgMs.toFixed(1), loadPeak: +loadPeakMs.toFixed(0), shed: shedLevel },
     // Diagnosing "textures turn white mid-session" needs to see whether GPU
     // resources are climbing unbounded (textureCache has no eviction -- see
     // its own declaration) toward a driver-side memory limit. renderer.info
@@ -6962,11 +7461,12 @@ function sendSceneDiag() {
     gpu: { textures: renderer.info.memory.textures, geometries: renderer.info.memory.geometries,
            programs: renderer.info.programs ? renderer.info.programs.length : null,
            textureCacheSize: textureCache.size },
-    tex: textureStateDiag(),
-    probe: (wantPixelProbe = true, pixelProbe),
+    tex: hot ? { cache: textureCache.size } : textureStateDiag(),
+    probe: hot ? null : (wantPixelProbe = true, pixelProbe),
     // Every 4th tick only: a thumbnail is a few KB of base64 and the point
     // is to see one good frame, not to stream video into the log.
-    shot: nextFrameShot(),
+    // Never while hot: readPixels stalls the pipeline we are trying to drain.
+    shot: hot ? null : nextFrameShot(),
   }) });
 }
 
@@ -7201,6 +7701,7 @@ function animate() {
   let perfStarted = performance.now();
   drainMsgQueue();
   recordPerf('message', perfStarted);
+  drainDeferredWork();
 
   if (loggedIn) {
     // Flexible prims wind animation -- purely decorative, first to go.
@@ -7257,7 +7758,7 @@ function animate() {
     if (camPad.yaw) yawEuler += camPad.yaw * CAM_PAD_RATE * dt;
     if (camPad.pitch) {
       pitchEuler += camPad.pitch * CAM_PAD_RATE * dt;
-      pitchEuler = Math.max(-1.4, Math.min(1.4, pitchEuler));   // same clamp as mouse-look
+      pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler));   // same clamp as mouse-look
     }
     // Keep yaw wrapped to (-PI, PI]. It's sent to the bridge as the z
     // component of a compressed quaternion (see bridge.py send_agent_update),
@@ -7351,7 +7852,15 @@ function animate() {
         playerPos.y -= MOVE_SPEED * dt;
       }
     }
-    if (flying) {
+    // Seated: the sim owns our position entirely (we're parented to the seat
+    // prim server-side). Freeze prediction here or gravity, floor clamps and
+    // drift snaps fight the seat every frame -- the camera anchor follows the
+    // resolved server position instead. Real viewers lock movement the same
+    // way; Escape (stand) clears selfSitting on the next self update.
+    if (selfSitting && haveServerPos) {
+      playerPos.copy(serverPlayerPos);
+      verticalVel = 0;
+    } else if (flying) {
       verticalVel = 0;
       if (keyState.space) playerPos.y += MOVE_SPEED * dt;
       if (keyState.shift) playerPos.y -= MOVE_SPEED * dt;
@@ -7391,17 +7900,46 @@ function animate() {
     // rather than lagging a frame behind.
     const lookTarget = playerPos.clone();
     lookTarget.y += EYE_HEIGHT;
+    // Anchor smoothing: playerPos carries sub-cm jitter (server-lift flicker
+    // at probe boundaries, gravity sawtooth) that the eye reads as the whole
+    // world vibrating -- table, chair and floor edges crawl. Flying looks
+    // stable only because Y goes smooth there. Damp the anchor the boom is
+    // hung from: deliberate moves track with ~100ms lag, 5-10Hz jitter never
+    // reaches the eye. Teleports (>5m jump) snap, never glide. Gameplay
+    // (playerPos itself) untouched.
+    if (!smoothLookInit || lookTarget.distanceToSquared(smoothLook) > 25) {
+      smoothLook.copy(lookTarget);
+      smoothLookInit = true;
+    } else {
+      smoothLook.lerp(lookTarget, 1 - Math.exp(-dt * 8));
+    }
     if (cameraMode === 'front') {
       // Camera in front of the avatar looking back at their face -- fixed to
       // avatar yaw only (no mouse pitch), matching Front.xml's non-orbiting preset.
       const faceOffset = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(0, yawEuler, 0)).multiplyScalar(FRONT_DISTANCE);
-      camera.position.copy(lookTarget).add(faceOffset);
+      camera.position.copy(smoothLook).add(faceOffset);
     } else {
       const camOffset = new THREE.Vector3(0, 0, camDistance).applyEuler(new THREE.Euler(pitchEuler, yawEuler, 0, 'YXZ'));
-      camera.position.copy(lookTarget).add(camOffset);
+      camera.position.copy(smoothLook).add(camOffset);
+      // Boom/ground collision: SHORTEN the boom (dolly in toward the eyes),
+      // never lift the camera. Lifting changes the view angle, so every
+      // steep up-look snapped back toward level ("bouncing") as soon as the
+      // boom swung under the floor -- shortening preserves the angle, the
+      // same tradeoff reference viewers make.
+      const floorY = worldFloorY + 0.4;
+      if (camera.position.y < floorY) {
+        const MIN_BOOM = 0.6; // never pull inside the head
+        const t = camOffset.y < -1e-4 ? (floorY - smoothLook.y) / camOffset.y : -1;
+        if (t > 0 && t < 1) {
+          camera.position.copy(smoothLook).addScaledVector(
+            camOffset, Math.max(t, Math.min(1, MIN_BOOM / camOffset.length())));
+        } else {
+          camera.position.y = floorY;
+        }
+      }
     }
-    camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
-    camera.lookAt(lookTarget);
+    if (cameraMode === 'front') camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
+    camera.lookAt(smoothLook);
     camera.updateMatrixWorld();
     _cullMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     _cullFrustum.setFromProjectionMatrix(_cullMatrix);
@@ -7452,8 +7990,11 @@ function animate() {
     }
 
     cullTimer += dt;
-    if (cullTimer > (shedLevel >= 1 ? CULL_INTERVAL * 2 : CULL_INTERVAL)) {
-      cullTimer = 0;
+    // A pass that yields early (see the UI_YIELD_MS checkpoint) leaves its
+    // cursor set: keep calling every frame until it clears instead of waiting
+    // for the next interval, or a heavy scene would never finish one sweep.
+    if (cullKeys || cullTimer > (shedLevel >= 1 ? CULL_INTERVAL * 2 : CULL_INTERVAL)) {
+      if (!cullKeys) cullTimer = 0;
       perfStarted = performance.now();
       updatePrimCulling();
       recordPerf('cull', perfStarted);

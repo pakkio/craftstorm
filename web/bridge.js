@@ -117,6 +117,39 @@ const CTRL_STAND_UP = 0x10000;
 const CHAT_TYPE_NORMAL = 1;
 const ZERO_UUID_STR = '00000000-0000-0000-0000-000000000000';
 
+// The four grid-standard terrain detail textures (indra/llcommon/
+// indra_constants.cpp, SW,SE,NW,NE order), mirrored from bridge.py's
+// DEFAULT_TERRAIN_TEXTURE_IDS. Most OpenSim installs don't carry LL's exact
+// library content, so these UUIDs 404 over GetTexture -- the bridge instead
+// serves its own bundled tileable PNGs from web/assets (same slot roles,
+// no proprietary bytes), so unset detail slots always resolve locally.
+const DEFAULT_TERRAIN_TEXTURE_IDS = [
+  '0bc58228-74a0-7e83-89bc-5c23464bcec5', // TERRAIN_DIRT_DETAIL
+  '63338ede-0037-c4fd-855b-015d77112fc8', // TERRAIN_GRASS_DETAIL
+  '303cd381-8560-7579-23f1-f0a880799740', // TERRAIN_MOUNTAIN_DETAIL
+  '53a2f406-4895-1d13-d541-d2e3b86bc19c', // TERRAIN_ROCK_DETAIL
+];
+const TERRAIN_DETAIL_LOCAL_FILES = {
+  [DEFAULT_TERRAIN_TEXTURE_IDS[0]]: 'terrain_detail_dirt.png',
+  [DEFAULT_TERRAIN_TEXTURE_IDS[1]]: 'terrain_detail_grass.png',
+  [DEFAULT_TERRAIN_TEXTURE_IDS[2]]: 'terrain_detail_mountain.png',
+  [DEFAULT_TERRAIN_TEXTURE_IDS[3]]: 'terrain_detail_rock.png',
+};
+const terrainDetailMem = new Map();
+function localTerrainDetailBytes(textureId) {
+  const name = TERRAIN_DETAIL_LOCAL_FILES[textureId];
+  if (!name) return null;
+  let data = terrainDetailMem.get(name);
+  if (data === undefined) {
+    try {
+      data = fs.readFileSync(path.join(WEB_DIR, 'assets', name));
+    } catch (e) { return null; }
+    if (data.length < 4 || data[0] !== 0x89 || data[1] !== 0x50) return null; // PNG magic
+    terrainDetailMem.set(name, data);
+  }
+  return data;
+}
+
 function uuidToBytes(s) {
   return Buffer.from(String(s).replace(/-/g, ''), 'hex');
 }
@@ -1108,10 +1141,31 @@ class Session {
     let simName; [simName, pos] = this._readVariable(data, pos, 1);
     pos += 16; // SimOwner
     pos += 1; // IsEstateManager (BOOL, 1 byte)
-    const waterHeight = data.readFloatLE(pos);
+    const waterHeight = data.readFloatLE(pos); pos += 4;
     const sname = rstripNulls(simName).toString('utf8');
     _log(`region handshake sim='${sname}' water=${waterHeight.toFixed(1)}`);
-    this.toBrowser({ type: 'region', simName: sname, waterHeight });
+    // Ground-texture tail: BillableFactor + CacheID, then TerrainDetail0-3,
+    // TerrainStartHeight and TerrainHeightRange (LLViewerRegion::
+    // unpackRegionHandshake). A zero slot keeps the matching bundled default,
+    // same as the viewer's own per-slot fallback -- including all four at
+    // once, which now resolve locally (see TERRAIN_DETAIL_LOCAL_FILES).
+    // Too short (old/nonstandard sim): region goes out with water only.
+    const regionMsg = { type: 'region', simName: sname, waterHeight };
+    try {
+      let p = pos + 4 + 16;
+      const detailIds = [];
+      for (let i = 0; i < 4; i++) {
+        detailIds.push(bytesToUuid(data.subarray(p, p + 16))); p += 16;
+      }
+      const startHeight = [0, 1, 2, 3].map((k) => data.readFloatLE(p + k * 4)); p += 16;
+      const heightRange = [0, 1, 2, 3].map((k) => data.readFloatLE(p + k * 4)); p += 16;
+      regionMsg.terrain = {
+        textureIds: detailIds.map((d, i) => (d === ZERO_UUID_STR ? DEFAULT_TERRAIN_TEXTURE_IDS[i] : d)),
+        startHeight,   // [SW, SE, NW, NE]
+        heightRange,   // [SW, SE, NW, NE]
+      };
+    } catch (e) { /* truncated tail: water-only region message */ }
+    this.toBrowser(regionMsg);
     const agent = Buffer.concat([uuidToBytes(this.agentId), uuidToBytes(this.sessionId)]);
     this.send('RegionHandshakeReply', Buffer.concat([agent, u32le(0)]), true).catch(() => {});
 
@@ -1962,6 +2016,19 @@ function withTimeout(promise, ms) {
 }
 
 async function serveTexture(textureId, res) {
+  // Bundled terrain defaults resolve locally, never touching the grid.
+  const local = localTerrainDetailBytes(textureId);
+  if (local) {
+    _log(`texture local default ${textureId.slice(0, 8)} ${local.length} bytes`);
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'max-age=86400',
+      'Content-Length': local.length,
+      Connection: 'close',
+    });
+    res.end(local);
+    return;
+  }
   let png = texturePngCache.get(textureId);
   if (png === undefined) {
     const session = lastLoggedInSession;
@@ -2195,4 +2262,5 @@ module.exports = {
   BitReader, decodePatchHeader, decodePatchCoeffs, idctPatch, finalizeHeights, getPatchTables,
   parseLegacyPsBlock, shapeFromPathProfile, shapeFromPcode, parseNameValues, parseAvatarName,
   quatFromVec3, u16ToF32, readCstring, decodeMeshAsset, Session, normalizeUuid,
+  DEFAULT_TERRAIN_TEXTURE_IDS, localTerrainDetailBytes,
 };

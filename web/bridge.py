@@ -106,7 +106,7 @@ ANIM_CACHE_DIR = os.path.join(CACHE_DIR, "anims", ANIM_CACHE_VERSION)
 # Bump when the decoding of anything stored in an object entry changes: cached
 # entries are replayed verbatim and are never re-parsed, so a decoder fix would
 # otherwise keep serving values produced by the old, wrong parser.
-OBJECT_CACHE_VERSION = "v2"
+OBJECT_CACHE_VERSION = "v3"     # v3: animated (animesh) flag
 OBJECT_CACHE_DIR = os.path.join(CACHE_DIR, "objects", OBJECT_CACHE_VERSION)
 OBJECT_CACHE_SAVE_INTERVAL = 60.0
 CACHE_MAX_AGE_DAYS = float(os.environ.get("CRAFTSTORM_CACHE_MAX_AGE_DAYS", "7"))
@@ -2994,6 +2994,7 @@ class Session:
             sculpt_type = 0
             sculpt_flags = 0
             is_mesh = False
+            animated = False
             light = None
             flexible = None
             if p >= len(b):
@@ -3037,6 +3038,13 @@ class Session:
                     elif param_type in (0x53, 0x60, 0x70):  # PARAMS_MESH / PARAMS_EXTENDED_MESH
                         shape = "mesh"
                         is_mesh = True
+                        # LLExtendedMeshParams packs one U32 of flags; bit 0 is
+                        # ANIMATED_MESH_ENABLED_FLAG -- the "animated object"
+                        # (animesh) checkbox. Lives on the linkset root. Without
+                        # it the viewer only rigs a mesh once an animation is
+                        # reported, so an idle animesh sat as a static bake.
+                        if param_type == 0x70 and n >= 4:
+                            animated = bool(struct.unpack_from("<I", b, p)[0] & 0x1)
                 except Exception:
                     pass
                 p += n
@@ -3119,7 +3127,7 @@ class Session:
                 "parentId": parent_id, "textureId": texture_id, "textureIds": texture_ids,
                 "particle": particle, "shape": shape,
                 "sculptId": sculpt_id, "sculptType": sculpt_type, "sculptFlags": sculpt_flags,
-                "isMesh": is_mesh, "light": light, "flexible": flexible, "volumeParams": volume_params,
+                "isMesh": is_mesh, "animated": animated, "light": light, "flexible": flexible, "volumeParams": volume_params,
                 "faceColors": face_colors,
                 "faceTexTransforms": face_tex,
                 "firstName": first_name, "lastName": last_name, "name": obj_name, "title": obj_title, "text": text
@@ -3199,6 +3207,7 @@ class Session:
             sculpt_type = 0
             sculpt_flags = 0
             is_mesh = False
+            animated = False
             light = None
             flexible = None
             if _ep:
@@ -3242,6 +3251,8 @@ class Session:
                         elif ptype in (0x53, 0x60, 0x70):
                             shape = "mesh"
                             is_mesh = True
+                            if ptype == 0x70 and sz >= 4:  # see _extract_compressed_extras
+                                animated = bool(struct.unpack_from("<I", _ep, ep_p)[0] & 0x1)
                         ep_p += sz
                 except Exception:
                     pass
@@ -3287,6 +3298,7 @@ class Session:
                 "sculptType": sculpt_type,
                 "sculptFlags": sculpt_flags,
                 "isMesh": is_mesh,
+                "animated": animated,
                 "light": light,
                 "flexible": flexible,
                 "volumeParams": volume_params,

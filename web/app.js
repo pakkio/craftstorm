@@ -21,6 +21,9 @@ import { createObjectRegistry } from './scene/object_registry.js';
 import { sculptGridResolution } from './assets/sculpt_grid.js';
 import { sculptGridPositions, computeIndexedNormals, boundingSphereOfPositions } from './assets/sculpt_build.js';
 import { buildVolumePositions, finishVolumePositions, estimateVolumeTris } from './assets/volume_build.js';
+import { bindShapeRootQuaternion } from './assets/anim_root.js';
+import { createFlySpeedEstimator, observeFlySample, resetFlySpeed } from './assets/fly_speed.js';
+import { restFromBind } from './assets/anim_rest.js';
 
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
@@ -28,7 +31,7 @@ import { buildVolumePositions, finishVolumePositions, estimateVolumeTris } from 
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.0.2 (2026-09-08) - sit facing, alt camera, gpu timer, diag copy';
+const APP_BUILD = 'v2.0.7 (2026-09-08) - animesh bind scale + root rotation + idle rigs, sim-measured fly speed';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -3094,8 +3097,7 @@ function updateHudStats() {
                  geoEvict: cacheStats.geoEvict, mem,
                  draws: renderer.info.render.calls, tris: renderer.info.render.triangles,
                  pixelRatio: +renderPixelRatio.toFixed(2),
-                 gpuMs: (gpuTimer && typeof gpuTimer.state.gpuMs === 'number') ? +gpuTimer.state.gpuMs.toFixed(1) : null,
-                 gpuDisjoint: gpuTimer ? gpuTimer.state.disjoint : null,
+                 gpu: gpuDiagSnapshot(),
                  phases },
       }) });
     }
@@ -3107,11 +3109,17 @@ function updateHudStats() {
     const cachePct = texReq > 0 ? Math.round(texCacheHits / texReq * 100) : 100;
     const renderInfo = { offPct, cachePct };
     const gpu = renderer.info.render;
+    // Exact disjoint GPU ms when the extension serves, else the bound EMA
+    // (frame gap minus CPU, marked ~). One snapshot shape so HUD, hitch diag
+    // and clipboard diag always agree.
+    const gpuDiag = gpuDiagSnapshot();
     let gpuPart = '';
     try {
-      const gm = gpuTimer && gpuTimer.state.gpuMs;
-      if (typeof gm === 'number') gpuPart = ` <span style="color:#8fb;" title="GPU wall-time (disjoint timer, async); CPU submit time is the draw figure in the Load line">gpu ${gm.toFixed(1)}ms</span>`;
-      else if (gpuTimer && !gpuTimer.state.supported) gpuPart = ` <span style="color:#666;" title="GPU timing unsupported on this context (no disjoint-timer extension)">gpu n/a</span>`;
+      if (gpuDiag.exact) {
+        gpuPart = ` <span style="color:#8fb;" title="GPU wall-time (disjoint timer, async); CPU submit time is the draw figure in the Load line">gpu ${gpuDiag.ms.toFixed(1)}ms</span>`;
+      } else {
+        gpuPart = ` <span style="color:#ffd166;" title="No disjoint-timer extension on this context: frame gap minus measured CPU (present-wait + GC + uninstrumented). Honest estimate, not a measurement.">gpu~ ${gpuDiag.boundMs.toFixed(0)}ms</span>`;
+      }
     } catch {}
     const cpu = `msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / ` +
       `pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms`;
@@ -4099,6 +4107,15 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
       targetMesh.geometry = geometry;
       try { queueGeometryBVH(geometry); } catch {}
       updateSpatialHash(targetMesh.userData._localId);
+      // An animated object renders through its rig even when nothing plays
+      // (indra's control avatar exists idle too): mount at bind rest with the
+      // root bind rotation now, rather than leaving the static bake -- which
+      // sits in bind space at prim scale, i.e. a cow on its side -- until an
+      // ObjectAnimation happens to arrive. stepAnimeshTargets drives it later.
+      if (meshData.skin && !targetMesh.userData._animRig && !targetMesh.userData._animRigPending &&
+          meshHasSkinnedAsset(targetMesh) && animeshFlagged(targetMesh)) {
+        ensureAnimRig(targetMesh);
+      }
     });
   }
   targetMesh.userData._riggedHost = host;
@@ -5152,6 +5169,7 @@ function upsertObject(msg) {
       worldFloorY = serverPos.y - 0.8;
       repositionGroundWater();
     }
+    sampleFlySpeed(serverPos);
     serverPlayerPos.copy(serverPos);
     haveServerPos = true;
     maybeSnapToServer(serverPos);
@@ -5453,6 +5471,9 @@ function upsertObject(msg) {
     isAvatar,
     isSelf: msg.isSelf,
     isPhantom: msg.isPhantom !== undefined ? msg.isPhantom : (prev?.isPhantom || false),
+    // Animated-object (animesh) flag, sent on the linkset root's extended
+    // mesh params. See animeshFlagged.
+    animated: msg.animated !== undefined ? !!msg.animated : (prev?.animated || false),
     // Both needed by rehomeAttachments to find, after the fact, everything
     // parented to a given avatar that's waiting on its joint pivot.
     parentId: msg.parentId || 0,
@@ -6281,16 +6302,95 @@ function animeshRigMount(mesh) {
   return mount || mesh;
 }
 
-// (Re)parent an animesh part's rig root under its linkset root with identity
-// locals. Records the mount so the per-frame step can re-home when the
-// linkset changes around a live rig (late root, relink).
+// Root rotation of a free-standing animesh rig. Indra's control avatar does
+// NOT follow the root prim's rotation alone: LLControlAvatar::
+// matchVolumeTransform (MAINT-8671) composes the ROOT part's bind_shape_matrix
+// rotation -- rows unscaled, inverted -- in front of it (bind_rot * obj_rot).
+// Mounting the rig with an identity local instead left every animesh whose
+// mesh was exported with a rotated bind pose lying on its side (the cow),
+// while assets exported in SL's frame (horses, cats) have an identity bind
+// rotation and never showed it. Identity for attachments (indra composes
+// obj_rot * joint_rot there, no bind_rot), for a plain-prim root with no skin
+// block (script root + mesh child), and until the root's asset is cached --
+// syncAnimRootRotation picks it up per frame once it arrives. Math lives in
+// assets/anim_root.js (unit-tested); this just caches per asset.
+const animRootQCache = new Map(); // meshId -> THREE.Quaternion
+const _identityQ = new THREE.Quaternion();
+// Every mesh carrying a rig, playing or idle. stepAnimeshTargets only walks
+// targets with animations; idle rigs (mounted off the animated flag) still
+// need the root bind rotation picked up once the root's asset caches, and a
+// re-home when their linkset changes. Pruned as meshes leave the scene.
+const animRigMeshes = new Set();
+function syncIdleAnimRigs() {
+  for (const mesh of animRigMeshes) {
+    if (!mesh.parent || !mesh.userData._animRig ||
+        objectMeshes.get(mesh.userData._localId) !== mesh) {
+      animRigMeshes.delete(mesh);
+      continue;
+    }
+    if (mesh.userData._animRigMount && mesh.userData._animRigMount !== animeshRigMount(mesh)) {
+      homeAnimRig(mesh);
+    }
+    syncAnimRootRotation(mesh);
+  }
+}
+function animRootQuaternion(mount) {
+  if (!mount) return _identityQ;
+  const lid = mount.userData._localId;
+  const st = lid != null ? objectState.get(lid) : null;
+  if (st && st.parentId) {
+    const pst = objectState.get(st.parentId);
+    if (pst && pst.isAvatar) return _identityQ; // worn animesh: no bind_rot
+  }
+  const meshId = mount.userData._meshId;
+  if (!meshId) return _identityQ;
+  let q = animRootQCache.get(meshId);
+  if (q) return q;
+  const md = meshAssetCache.get(meshId);
+  const bind = md && md.skin && md.skin.bindShapeMatrix;
+  if (!bind) return _identityQ; // not cached yet, or root is not a skinned mesh
+  const arr = bindShapeRootQuaternion(bind);
+  q = arr ? new THREE.Quaternion(arr[0], arr[1], arr[2], arr[3]) : _identityQ.clone();
+  animRootQCache.set(meshId, q);
+  return q;
+}
+// Is this part of an animated object? Indra reads the flag off the linkset
+// ROOT (LLVOVolume::isAnimatedObject -> getRootEdit()->getExtendedMeshFlags),
+// never off the child, so walk up and ask the root. Attachments to an avatar
+// stop at the attached linkset's own root.
+function animeshFlagged(mesh) {
+  let id = mesh ? mesh.userData._localId : null;
+  for (let depth = 0; depth < 8 && id != null; depth++) {
+    const st = objectState.get(id);
+    if (!st || st.isAvatar) return false;
+    const pid = st.parentId;
+    if (!pid) return !!st.animated;
+    const pst = objectState.get(pid);
+    if (!pst || pst.isAvatar) return !!st.animated;
+    id = pid;
+  }
+  return false;
+}
+// Per-frame: the root's asset may cache after the rig was homed, and a
+// re-home changes which mesh is the root.
+function syncAnimRootRotation(mesh) {
+  const rig = mesh.userData._animRig;
+  if (!rig || !rig.root) return;
+  const q = animRootQuaternion(mesh.userData._animRigMount || animeshRigMount(mesh));
+  if (!rig.root.quaternion.equals(q)) rig.root.quaternion.copy(q);
+}
+
+// (Re)parent an animesh part's rig root under its linkset root: zero offset,
+// unit scale, and the root's bind_shape rotation (see animRootQuaternion).
+// Records the mount so the per-frame step can re-home when the linkset
+// changes around a live rig (late root, relink).
 function homeAnimRig(mesh) {
   const rig = mesh.userData._animRig;
   if (!rig || !rig.root) return null;
   const mount = animeshRigMount(mesh);
   if (rig.root.parent !== mount) mount.add(rig.root);
   rig.root.position.set(0, 0, 0);
-  rig.root.quaternion.identity();
+  rig.root.quaternion.copy(animRootQuaternion(mount));
   rig.root.scale.set(1, 1, 1);
   mesh.userData._animRigMount = mount;
   return mount;
@@ -6327,23 +6427,29 @@ function buildAnimRig(meshData, skelData) {
     bone.name = name;
     byName.set(name, bone);
   });
-  names.forEach((name, i) => {
-    let p = joints[name] ? (joints[name].parent || null) : null, pIdx = -1;
+  // Nearest ancestor that this asset actually rigs to, per joint: the skeleton
+  // hierarchy names parents the asset may have skipped.
+  const parentOf = names.map((name) => {
+    let p = joints[name] ? (joints[name].parent || null) : null;
     while (p) {
-      if (idx.has(p)) { pIdx = idx.get(p); break; }
+      if (idx.has(p)) return idx.get(p);
       const pj = joints[p];
       p = pj ? (pj.parent || null) : null;
     }
+    return -1;
+  });
+  // Local rest transforms, scale included -- see assets/anim_rest.js for why
+  // dropping the bind scale breaks bone.matrixWorld * boneInverse == identity.
+  const rest = restFromBind(THREE, threeBind, parentOf);
+  names.forEach((name, i) => {
+    const pIdx = parentOf[i];
     const parentBone = pIdx >= 0 ? byName.get(names[pIdx]) : root;
     const bone = byName.get(name);
     if (threeBind[i]) bone.userData.bindWorld = threeBind[i].clone();
-    if (threeBind[i]) {
-      if (pIdx >= 0 && threeBind[pIdx]) _pm.copy(threeBind[pIdx]).invert();
-      else _pm.identity();
-      _lm.multiplyMatrices(_pm, threeBind[i]);
-      _lm.decompose(_p, _q, _s);
-      bone.position.copy(_p);
-      bone.quaternion.copy(_q);
+    if (rest[i]) {
+      bone.position.copy(rest[i].position);
+      bone.quaternion.copy(rest[i].quaternion);
+      bone.scale.copy(rest[i].scale);
     } else {
       const sj = joints[name];
       if (sj && sj.pos) bone.position.set(sj.pos[0], sj.pos[1], sj.pos[2]);
@@ -6383,6 +6489,7 @@ function buildAnimRig(meshData, skelData) {
       best.add(bone);
       bone.position.copy(_p);
       bone.quaternion.copy(_q);
+      bone.scale.copy(_s); // bind scale matters here too (assets/anim_rest.js)
       placed.push(bone);
     }
   }
@@ -6395,7 +6502,7 @@ function buildAnimRig(meshData, skelData) {
   });
   const rig = { root, byName, skeleton: new THREE.Skeleton(boneList, inverses), rest: new Map() };
   for (const [name, bone] of byName) {
-    rig.rest.set(name, { p: bone.position.clone(), q: bone.quaternion.clone() });
+    rig.rest.set(name, { p: bone.position.clone(), q: bone.quaternion.clone(), s: bone.scale.clone() });
   }
   return rig;
 }
@@ -6410,6 +6517,7 @@ function resetAnimRig(rig) {
     if (!rest) continue;
     bone.position.copy(rest.p);
     bone.quaternion.copy(rest.q);
+    if (rest.s) bone.scale.copy(rest.s);
   }
 }
 
@@ -6482,6 +6590,7 @@ async function ensureAnimRig(mesh) {
       mesh.userData._animRigError = 'remount-false';
       return;
     }
+    animRigMeshes.add(mesh);
   } catch (err) {
     mesh.userData._animRigError = String((err && err.message) || err).slice(0, 120);
     console.warn('[anim] rig build failed', err);
@@ -6566,6 +6675,7 @@ function stepAnimeshTargets(nowMs) {
       if (mesh.userData._animRigMount && mesh.userData._animRigMount !== animeshRigMount(mesh)) {
         homeAnimRig(mesh);
       }
+      syncAnimRootRotation(mesh);
       if (applyTargetToBones(target, rig.byName, nowMs, 'all')) {
         const lid = mesh.userData._localId;
         if (lid != null) updateSpatialHash(lid);
@@ -6606,6 +6716,10 @@ function handleBridgeMessage(msg) {
       voiceClient?.onCapResponse(msg);
       break;
     case 'region_handle': {
+      // Region crossing or teleport: fly speed is a per-region setting, and a
+      // stale estimate from the last one would overshoot into a rubber-band.
+      resetFlySpeed(flySpeed);
+      haveFlyPrevServer = false;
       const h = Number(msg.handle);
       if (Number.isFinite(h) && h > 0 && h !== voiceRegionHandle) {
         voiceRegionHandle = h;
@@ -6624,6 +6738,7 @@ function handleBridgeMessage(msg) {
     case 'self_pos': {
       const p = simToThree(msg.pos);
       const firstServerPosition = !haveServerPos;
+      sampleFlySpeed(p);
       serverPlayerPos.copy(p);
       haveServerPos = true;
       if (customStartPos) {
@@ -6916,6 +7031,54 @@ loginForm.addEventListener('submit', async (e) => {
   // slider is set to before the region starts arriving.
   sendDrawDistance();
 });
+
+// Remember-last-location (opt-in): while logged in, the sim's own position
+// for us is saved every few seconds; with the checkbox on, the next login
+// starts from that saved spot as a web-side "custom" start. Same localStorage
+// pattern as sex/draw-distance/brightness. URL ?start=/region params still
+// win (they apply after this prefill).
+const LAST_LOC_KEY = 'craftstorm-last-location';
+const REMEMBER_LOC_KEY = 'craftstorm-remember-loc';
+let lastLocSaveT = 0;
+function isRememberLocOn() {
+  try { return document.getElementById('remember-loc')?.checked
+    || localStorage.getItem(REMEMBER_LOC_KEY) === '1'; } catch { return false; }
+}
+function saveLastLocation(nowMs) {
+  try {
+    if (!loggedIn || !haveServerPos) return;
+    if (nowMs - lastLocSaveT < 10000) return;
+    lastLocSaveT = nowMs;
+    const s = threeToSim(serverPlayerPos);
+    if (!s.every(Number.isFinite)) return;
+    localStorage.setItem(LAST_LOC_KEY, JSON.stringify({
+      region: currentRegionName, x: +s[0].toFixed(1), y: +s[1].toFixed(1), z: +s[2].toFixed(1),
+    }));
+  } catch {}
+}
+function prefillLastLocation() {
+  try {
+    const box = document.getElementById('remember-loc');
+    const remembered = localStorage.getItem(REMEMBER_LOC_KEY) === '1';
+    if (box && remembered) box.checked = true;
+    if (!remembered) return;
+    const raw = localStorage.getItem(LAST_LOC_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    if (!saved || !Number.isFinite(saved.x) || !Number.isFinite(saved.y) || !Number.isFinite(saved.z)) return;
+    if (saved.region) {
+      const reg = document.getElementById('region-name');
+      if (reg) reg.value = saved.region;
+    }
+    const setN = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
+    setN('start-x', saved.x); setN('start-y', saved.y); setN('start-z', saved.z);
+    if (startTypeSelect) { startTypeSelect.value = 'custom'; startTypeSelect.dispatchEvent(new Event('change')); }
+  } catch {}
+}
+document.getElementById('remember-loc')?.addEventListener('change', (e) => {
+  try { localStorage.setItem(REMEMBER_LOC_KEY, e.target.checked ? '1' : '0'); } catch {}
+});
+prefillLastLocation();
 
 // Draw distance: the bridge holds back anything further than this and releases
 // what is left nearest-first, so this is a live streaming budget rather than a
@@ -7590,7 +7753,38 @@ function pickFocusPoint() {
       while (o && !pickLocalId.has(o)) o = o.parent;
       if (o && o.visible !== false) return h.point.clone();
     }
-    if (hits.length) return hits[0].point.clone();
+    // Earth itself is not a pick root (only object meshes register), so the
+    // set above never hits terrain or water. Test the ground explicitly and
+    // take whichever is nearer, exactly like teleport targeting does.
+    let best = hits.length ? hits[0].point.clone() : null;
+    let bestDist = hits.length ? hits[0].distance : Infinity;
+    try {
+      const ground = tpRaycaster.intersectObjects(terrainGroup.children, false);
+      if (ground.length && ground[0].distance < bestDist) {
+        best = ground[0].point.clone();
+        bestDist = ground[0].distance;
+      }
+    } catch {}
+    // Sea: the water plane is scene dressing, not a pick root either.
+    try {
+      if (typeof water !== 'undefined' && water) {
+        const wet = tpRaycaster.intersectObject(water, false);
+        if (wet.length && wet[0].distance < bestDist) {
+          best = wet[0].point.clone();
+          bestDist = wet[0].distance;
+        }
+      }
+    } catch {}
+    // Sky: nothing to hit at all. Focus a point along the ray (a few boom
+    // lengths out) so the drag still orbits something predictable instead of
+    // falling back to the avatar behind your back.
+    if (!best) {
+      try {
+        const d = Math.max(10, Math.min(150, camDistance * 3));
+        best = tpRaycaster.ray.at(d, new THREE.Vector3());
+      } catch {}
+    }
+    if (best) return best;
   } catch {}
   return null;
 }
@@ -7749,13 +7943,7 @@ function collectDiagJson() {
   const phaseAvg = {};
   try { for (const k of Object.keys(perfStats)) phaseAvg[k] = +Number(perfStats[k]).toFixed(2); } catch {}
   const gpu = { ms: null, disjoint: 0, supported: false };
-  try {
-    if (gpuTimer) {
-      gpu.supported = !!gpuTimer.state.supported;
-      gpu.ms = typeof gpuTimer.state.gpuMs === 'number' ? +gpuTimer.state.gpuMs.toFixed(1) : null;
-      gpu.disjoint = gpuTimer.state.disjoint | 0;
-    }
-  } catch {}
+  try { Object.assign(gpu, gpuDiagSnapshot()); } catch {}
   let draws = 0, tris = 0;
   try { draws = renderer.info.render.calls; tris = renderer.info.render.triangles; } catch {}
   let workerQueues = {};
@@ -7783,7 +7971,11 @@ function collectDiagJson() {
     geo: { meshIssued, meshSettled, sculptPending: pendingSculptFetches.size, estBytes: Math.round(cacheStats.geoBytes), budgetBytes: GEO_BUDGET_BYTES, evicted: cacheStats.geoEvict, failedEvict: cacheStats.geoFailedEvict, bvhBuildMs: Math.round((bvhBuildStats && bvhBuildStats.buildMs) || 0), bvhFallback: (bvhBuildStats && bvhBuildStats.fallback) || 0 },
     workers: workerQueues,
     scene: { objects: objectMeshes.size, objCount: _objCount, avatars: _avatarCount, region: currentRegionName, drawDistance: DRAW_DISTANCE, particles: particleSystems.size },
-    player: { pos: playerPos.toArray().map((n) => +n.toFixed(2)), yaw: +yawEuler.toFixed(2), pitch: +pitchEuler.toFixed(2), flying, sitting: selfSitting, camDistance: +camDistance.toFixed(2), cameraMode, camPos: camera.position.toArray().map((n) => +n.toFixed(2)), drift: haveServerPos ? +playerPos.distanceTo(serverPlayerPos).toFixed(2) : null, exposure: +renderer.toneMappingExposure.toFixed(2) },
+    player: { pos: playerPos.toArray().map((n) => +n.toFixed(2)), yaw: +yawEuler.toFixed(2), pitch: +pitchEuler.toFixed(2), flying, sitting: selfSitting, camDistance: +camDistance.toFixed(2), cameraMode, camPos: camera.position.toArray().map((n) => +n.toFixed(2)), drift: haveServerPos ? +playerPos.distanceTo(serverPlayerPos).toFixed(2) : null, exposure: +renderer.toneMappingExposure.toFixed(2),
+      // Measured from the sim (assets/fly_speed.js). Still at MOVE_SPEED with
+      // samples 0 means no flight has been observed yet; a horizontal well
+      // above it means the estimate took and flight should feel right.
+      flySpeed: { h: +flySpeed.horizontal.toFixed(2), v: +flySpeed.vertical.toFixed(2), samples: flySpeed.samples } },
     downloadsPaused,
     // Backlogs and interaction state: a red frame with deep queues is a
     // different animal from one with empty queues (download/CPU vs GPU).
@@ -8048,6 +8240,41 @@ const MOVE_SPEED = 2.4576; // walk: must equal the sim's AgentControlMidVel
 // is authoritative past SERVER_SNAP_DISTANCE of drift, so predicting faster
 // than the sim walks into a rubber-band back on every key release.
 const EYE_HEIGHT = 1.62;
+// Flight speed is measured from the sim, not hardcoded: see assets/fly_speed.js.
+// Seeded with MOVE_SPEED so flight before the first measurement behaves exactly
+// as it did, then converging within a few 10Hz ticks of actually flying.
+const flySpeed = createFlySpeedEstimator(MOVE_SPEED);
+// Whether a horizontal / vertical fly key was held across the interval that
+// the next self_pos closes. Set by the frame loop, consumed by that handler:
+// a tick with no key held says nothing about how fast the sim flies.
+let flyHeldH = false, flyHeldV = false;
+let lastFlySampleT = 0;
+const _flyPrevServer = new THREE.Vector3();
+let haveFlyPrevServer = false;
+// Fold one server position into the flight-speed estimate. Called from the
+// self_pos path BEFORE serverPlayerPos is overwritten, so the delta is the
+// distance the SIM moved us since the previous tick.
+function sampleFlySpeed(p) {
+  const now = performance.now();
+  if (!flying) {
+    haveFlyPrevServer = false;
+    flyHeldH = flyHeldV = false;
+    return;
+  }
+  if (haveFlyPrevServer) {
+    observeFlySample(flySpeed, {
+      dt: now - lastFlySampleT,
+      dh: Math.hypot(p.x - _flyPrevServer.x, p.z - _flyPrevServer.z),
+      dv: Math.abs(p.y - _flyPrevServer.y),
+      movingH: flyHeldH,
+      movingV: flyHeldV,
+    });
+  }
+  _flyPrevServer.copy(p);
+  haveFlyPrevServer = true;
+  lastFlySampleT = now;
+  flyHeldH = flyHeldV = false;
+}
 // Matches the real viewer's default rear-view third-person distance:
 // app_settings/camera/TPP.xml CameraOffsetRearView (-3, -0.4, -0.2) magnitude
 // (~3.03) * CameraOffsetScale (1.1) = ~3.34m. The web viewer previously sat
@@ -8136,6 +8363,29 @@ const prevRenderSet = new Set(), curRenderSet = new Set();
 // Main-thread responsiveness signal for the HUD load light: uncapped rAF gap
 // (clock.getDelta in animate is clamped at 50ms and would hide real hitches).
 let loadAvgMs = 16, loadPeakMs = 0, lastFrameStamp = 0;
+// GPU-bound estimate for contexts without disjoint-timer support: frame gap
+// minus measured CPU. It folds in present-wait, GC and anything
+// uninstrumented, so it is shown with a ~ and never mixed into the exact
+// disjoint number — but on a red frame with small CPU phases it is the only
+// number that explains the gap, which is exactly when it matters.
+let gpuBoundEmaMs = 0;
+
+// One GPU snapshot shape for HUD, hitch diag and clipboard diag: exact
+// disjoint milliseconds when the extension serves, otherwise the bound EMA
+// (frame gap minus CPU, marked ~ downstream).
+function gpuDiagSnapshot() {
+  try {
+    const gm = gpuTimer && gpuTimer.state.gpuMs;
+    if (typeof gm === 'number') {
+      return { ms: +gm.toFixed(1), exact: true, disjoint: gpuTimer.state.disjoint | 0,
+               supported: true, boundMs: +gpuBoundEmaMs.toFixed(1) };
+    }
+    return { ms: null, exact: false, disjoint: gpuTimer ? gpuTimer.state.disjoint | 0 : 0,
+             supported: !!(gpuTimer && gpuTimer.state.supported), boundMs: +gpuBoundEmaMs.toFixed(1) };
+  } catch {
+    return { ms: null, exact: false, disjoint: 0, supported: false, boundMs: 0 };
+  }
+}
 // Rolling hot-path timings and renderer counters. Exposed in the HUD and
 // diagnostic stream so optimization is driven by a real bottleneck rather
 // than an overall FPS guess.
@@ -8425,9 +8675,51 @@ function wornReport(avatarLocalId) {
 }
 
 const _diagVec = new THREE.Vector3();
+const _diagQ = new THREE.Quaternion();
+const _diagE = new THREE.Euler();
 function meshWorldScale(m) {
   m.updateWorldMatrix(true, false);
   return m.getWorldScale(_diagVec).toArray().map(n => +n.toFixed(2));
+}
+// Live rig pose for an animesh target: local (what the sampler wrote) and
+// world (what the hierarchy composed) orientation of the spine chain, plus
+// the head's world position. Settles "rolled by sampling vs rolled by rig"
+// without a screenshot: a sideways WORLD with sane LOCALS is a hierarchy
+// (parent/bind) fault; sideways LOCALS is a sampling/conversion fault.
+const RIG_DIAG_JOINTS = ['mPelvis', 'PELVIS', 'mTorso', 'mChest', 'mNeck', 'mHead'];
+function rigRootRotDiag(rig) {
+  try {
+    const e = _diagE.setFromQuaternion(rig.root.quaternion, 'XYZ');
+    return [e.x, e.y, e.z].map((v) => +(v * 180 / Math.PI).toFixed(1));
+  } catch { return null; }
+}
+function rigPoseDiag(mesh) {
+  try {
+    const rig = mesh && mesh.userData._animRig;
+    if (!rig || !rig.byName) return null;
+    const out = {};
+    for (const j of RIG_DIAG_JOINTS) {
+      const b = rig.byName.get(j);
+      if (!b) continue;
+      b.updateWorldMatrix(true, false);
+      const l = _diagE.setFromQuaternion(b.quaternion, 'XYZ');
+      const wq = b.getWorldQuaternion(_diagQ);
+      const w = _diagE.setFromQuaternion(wq, 'XYZ');
+      out[j] = {
+        l: [l.x, l.y, l.z].map((v) => +((v * 180) / Math.PI).toFixed(1)),
+        w: [w.x, w.y, w.z].map((v) => +((v * 180) / Math.PI).toFixed(1)),
+      };
+    }
+    const head = rig.byName.get('mHead');
+    if (head) {
+      head.updateWorldMatrix(true, false);
+      head.getWorldPosition(_diagVec);
+      out.headPos = _diagVec.toArray().map((n) => +n.toFixed(2));
+    }
+    return out;
+  } catch {
+    return null;
+  }
 }
 function sendSceneDiag() {
   if (!loggedIn) return;
@@ -8515,13 +8807,21 @@ function sendSceneDiag() {
         rig: !!(p && p.userData._animRig), pend: !!(p && p.userData._animRigPending),
         skinned: !!(p && p.userData._riggedMesh),
         inScene: !!(p && p.parent), defer: !!(p && p.userData._deferredMeshAsset),
-        err: p ? (p.userData._animRigError || null) : null }));
+        err: p ? (p.userData._animRigError || null) : null,
+        // Root bind rotation actually applied (deg, three frame) and which
+        // linkset mesh the rig is mounted on -- a cow lying on its side with
+        // rootRot [0,0,0] means the root's asset never cached or has no skin.
+        rootRot: p && p.userData._animRig ? rigRootRotDiag(p.userData._animRig) : null,
+        mount: p && p.userData._animRigMount ? p.userData._animRigMount.userData._localId : null,
+        mountMesh: p && p.userData._animRigMount && p.userData._animRigMount.userData._meshId
+          ? p.userData._animRigMount.userData._meshId.slice(0, 8) : null }));
       return { lid: t.lid, tracks: tracks.length,
         withClip: tracks.filter(tr => tr && tr.clip).length,
         mesh: !!mesh, meshId: mesh && mesh.userData._meshId ? mesh.userData._meshId.slice(0, 8) : null,
         rig: !!(mesh && mesh.userData._animRig), rigPending: !!(mesh && mesh.userData._animRigPending),
         skinned: !!(mesh && mesh.userData._riggedMesh),
-        vis: mesh ? !!mesh.visible : null, parts };
+        vis: mesh ? !!mesh.visible : null,
+        pose: mesh && mesh.userData._meshId ? rigPoseDiag(mesh) : null, parts };
     }),
     perf: { ...perfStats, pixelRatio: renderPixelRatio, draws: renderer.info.render.calls,
             triangles: renderer.info.render.triangles,
@@ -8832,6 +9132,12 @@ function animate() {
     // garbage collection being the prime suspect -- and not in any phase.
     const other = frameGap - framePhaseMs;
     if (other > perfPeakOther) perfPeakOther = other;
+    // Feed the GPU-bound fallback (tab-hidden gaps clamped out: a 5s gap is
+    // throttling, not graphics).
+    try {
+      const sample = Math.max(0, Math.min(1000, other));
+      gpuBoundEmaMs += (sample - gpuBoundEmaMs) * 0.05;
+    } catch {}
   }
   framePhaseMs = 0;
   lastFrameStamp = frameStamp;
@@ -8906,6 +9212,7 @@ function animate() {
       stepAnimeshTargets(frameStamp);
       recordPerf('anim', perfStarted);
     }
+    if (animRigMeshes.size) syncIdleAnimRigs();
 
     if (keyState.a) yawEuler += TURN_RATE * dt;
     if (keyState.d) yawEuler -= TURN_RATE * dt;
@@ -8951,8 +9258,14 @@ function animate() {
     const shiftRun = keyHeld('shift') && !flying;
     const running = isMoving && (shiftRun || (moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS));
     if (isMoving) {
-      move.normalize().multiplyScalar(MOVE_SPEED * (running ? RUN_MULTIPLIER : 1) * dt);
+      // Flying: predict at the speed the sim is actually flying us (measured,
+      // see flySpeed). The run multiplier is a ground concept -- the sim's fly
+      // speed already accounts for AGENT_CONTROL_FAST_AT, which the key sender
+      // includes while flying too.
+      const speed = flying ? flySpeed.horizontal : MOVE_SPEED * (running ? RUN_MULTIPLIER : 1);
+      move.normalize().multiplyScalar(speed * dt);
       walkPhase += dt * (flying ? 4 : (running ? 12 : 8));
+      if (flying) flyHeldH = true;
     }
 
     // Collision must never be able to take the frame loop down with it.
@@ -9016,7 +9329,8 @@ function animate() {
       if (playerPos.y <= groundY + NEAR_FLOOR_EPS) {
         setFlying(false);
       } else {
-        playerPos.y -= MOVE_SPEED * dt;
+        playerPos.y -= flySpeed.vertical * dt;
+        flyHeldV = true;
       }
     }
     // Seated: the sim owns our position entirely (we're parented to the seat
@@ -9029,8 +9343,8 @@ function animate() {
       verticalVel = 0;
     } else if (flying) {
       verticalVel = 0;
-      if (keyHeld('space')) playerPos.y += MOVE_SPEED * dt;
-      if (keyHeld('shift')) playerPos.y -= MOVE_SPEED * dt;
+      if (keyHeld('space')) { playerPos.y += flySpeed.vertical * dt; flyHeldV = true; }
+      if (keyHeld('shift')) { playerPos.y -= flySpeed.vertical * dt; flyHeldV = true; }
     } else {
       if (coll.hitCeiling && verticalVel > 0) {
         verticalVel = 0;
@@ -9235,6 +9549,7 @@ function animate() {
       perfStarted = performance.now();
       updateHudStats();
       recordPerf('hud', perfStarted);
+      saveLastLocation(frameStamp);
     }
   } else {
     for (const ps of particleSystems.values()) ps.update(dt);

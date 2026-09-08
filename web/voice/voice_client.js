@@ -114,7 +114,8 @@ export class VoiceClient {
     this.mutedPeers = new Set(); // agentIds the user muted (persist across rejoins)
 
     this._capSeq = 0;
-    this._pendingCaps = new Map(); // id -> {resolve, reject, timer}
+    this._pendingCaps = new Map(); // id -> {resolve, reject, timer, gen}
+    this._generation = 0; // bumped on every teardown; stale async work is dropped
     this._pendingCandidates = [];
     this._iceTimer = null;
     this._posTimer = null;
@@ -125,6 +126,12 @@ export class VoiceClient {
   onCapResponse(msg) {
     const entry = this._pendingCaps.get(msg.id);
     if (!entry) return false;
+    if (entry.gen !== this._generation) {
+      // Late reply to a torn-down call: drop so it can't resurrect a call.
+      this._pendingCaps.delete(msg.id);
+      try { clearTimeout(entry.timer); } catch {}
+      return false;
+    }
     this._pendingCaps.delete(msg.id);
     clearTimeout(entry.timer);
     entry.resolve(msg);
@@ -133,12 +140,13 @@ export class VoiceClient {
 
   callCap(cap, bodyXml) {
     const id = `vc${++this._capSeq}`;
+    const gen = this._generation;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._pendingCaps.delete(id);
         reject(new Error('voice capability timed out'));
       }, CAP_TIMEOUT_MS);
-      this._pendingCaps.set(id, { resolve, reject, timer });
+      this._pendingCaps.set(id, { resolve, reject, timer, gen });
       try {
         this.deps.send({ type: 'voice_cap', id, cap, body: bodyXml });
       } catch (e) {
@@ -185,6 +193,9 @@ export class VoiceClient {
     const keepMuted = this.micMuted;
     await this._teardown(true);
     this.micMuted = keepMuted;
+    // _teardown leaves state as 'on'; start() would early-return and leave
+    // the call dead with the old peer connection closed.
+    this.state = 'off';
     await this.start();
   }
 
@@ -255,6 +266,7 @@ export class VoiceClient {
     // No ICE servers: wolfvoice answers from a directly-attached public
     // address, so its host candidate is routable and our peer-reflexive
     // address is learned from the connectivity check.
+    const gen = this._generation;
     this.pc = new RTCPeerConnection({ iceServers: [] });
     // Data channel BEFORE the offer so m=application is in it — wolfvoice
     // will not consider the session usable until SLData opens.
@@ -280,6 +292,7 @@ export class VoiceClient {
       + '</map></llsd>';
 
     const resp = await this.callCap('ProvisionVoiceAccountRequest', body);
+    if (gen !== this._generation) throw new Error('voice superseded by stop/rejoin');
     if (!resp.ok) throw new Error(`provision failed (HTTP ${resp.status})`);
     const reply = parseLlsdXml(resp.body);
     if (!reply || typeof reply !== 'object') throw new Error('voice server sent an unreadable answer');
@@ -487,6 +500,14 @@ export class VoiceClient {
   }
 
   async _teardown(keepMic = false) {
+    // Invalidate all in-flight negotiation/capability work first so a late
+    // old response can't create a stale call after stop/rejoin.
+    this._generation++;
+    for (const [id, entry] of this._pendingCaps) {
+      try { clearTimeout(entry.timer); } catch {}
+      try { entry.reject(new Error('voice torn down')); } catch {}
+    }
+    this._pendingCaps.clear();
     this._pendingCandidates.length = 0;
     this._lastPosJson = null;
     if (this._posTimer) { clearInterval(this._posTimer); this._posTimer = null; }

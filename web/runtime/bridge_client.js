@@ -22,9 +22,21 @@ export class BridgeClient {
     return new Promise((resolve, reject) => {
       const socket = new this.WebSocketImpl(url);
       this.socket = socket;
-      socket.onopen = () => resolve();
-      socket.onerror = (event) => reject(event);
+      let settled = false;
+      socket.onopen = () => {
+        if (this.socket !== socket) return;
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      socket.onerror = (event) => {
+        if (this.socket !== socket) return;
+        if (settled) return;
+        settled = true;
+        reject(event);
+      };
       socket.onmessage = (event) => {
+        if (this.socket !== socket) return;
         try {
           const message = JSON.parse(event.data);
           // The bridge batches wire traffic, then the client expands it here
@@ -50,7 +62,12 @@ export class BridgeClient {
         catch { console.warn('[craftstorm] dropping malformed bridge message'); }
       };
       socket.onclose = (event) => {
-        if (this.socket === socket) this.socket = null;
+        if (this.socket !== socket) return;
+        this.socket = null;
+        if (!settled) {
+          settled = true;
+          try { reject(new Error('bridge socket closed before open')); } catch {}
+        }
         this.onClose(event);
       };
     });

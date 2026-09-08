@@ -315,10 +315,75 @@ export function getGeometryBVH(geometry, opts) {
       bvhCache.set(geometry, null);
       return null;
     }
+    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
     bvh = buildBVH(geometry, opts);
+    try {
+      const dt = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : 0) - t0;
+      bvhBuildStats.buildMs += dt;
+    } catch {}
     bvhCache.set(geometry, bvh); // may be null (degenerate/too big): don't retry
   }
   return bvh;
+}
+
+// Async build queue: first query must not pay a 200ms+ synchronous build
+// inside the render/collision path. Heavy geometry is queued at attach time
+// and built before (or between) frames; queries use normal three.js raycasts
+// until the worker/idle result arrives. Shared immutable geometry shares its
+// entry via the WeakMap, so one build serves every user.
+const bvhBuildQueue = [];
+const bvhBuildQueued = new Set();
+export const bvhBuildStats = { buildMs: 0, queued: 0, fallback: 0 };
+let bvhBuildScheduled = false;
+
+export function peekGeometryBVH(geometry) {
+  if (!geometry) return null;
+  const bvh = bvhCache.get(geometry);
+  return bvh === undefined ? null : bvh;
+}
+
+export function cancelGeometryBVH(geometry) {
+  if (!geometry || !bvhBuildQueued.has(geometry)) return;
+  bvhBuildQueued.delete(geometry);
+  const at = bvhBuildQueue.indexOf(geometry);
+  if (at >= 0) bvhBuildQueue.splice(at, 1);
+}
+
+export function queueGeometryBVH(geometry) {
+  if (!geometry || bvhCache.has(geometry) || bvhBuildQueued.has(geometry)) return;
+  if (triCountOfGeometry(geometry) < BVH_MIN_TRIS) {
+    bvhCache.set(geometry, null);
+    return;
+  }
+  bvhBuildQueue.push(geometry);
+  bvhBuildQueued.add(geometry);
+  bvhBuildStats.queued = bvhBuildQueue.length;
+  if (bvhBuildScheduled) return;
+  bvhBuildScheduled = true;
+  const flush = () => {
+    bvhBuildScheduled = false;
+    // One build per idle slice: a 65k-tri build is ~250ms, so never drain
+    // the whole queue in one task.
+    const geo = bvhBuildQueue.shift();
+    if (geo) {
+      bvhBuildQueued.delete(geo);
+      bvhBuildStats.queued = bvhBuildQueue.length;
+      try {
+        if (!bvhCache.has(geo)) getGeometryBVH(geo);
+      } catch {}
+    }
+    if (bvhBuildQueue.length) {
+      bvhBuildScheduled = true;
+      try {
+        if (typeof requestIdleCallback !== 'undefined') requestIdleCallback(flush, { timeout: 500 });
+        else setTimeout(flush, 0);
+      } catch { setTimeout(flush, 0); }
+    }
+  };
+  try {
+    if (typeof requestIdleCallback !== 'undefined') requestIdleCallback(flush, { timeout: 500 });
+    else setTimeout(flush, 0);
+  } catch { setTimeout(flush, 0); }
 }
 
 export function bvhEligible(mesh) {
@@ -353,18 +418,52 @@ function worldScaleBounds(matrixWorld) {
 }
 
 // Raycast one mesh via its BVH; pushes three-shaped hits into `hits`.
+// Returns true when the BVH was used, false when the caller should fall back
+// to three.js (not built yet, unsuitable geometry, bad transform). The async
+// queue (queueGeometryBVH) builds heavy geometry at attach/idle time so the
+// first query never pays a 200ms+ synchronous build on the render path.
 export function raycastMeshBVH(mesh, raycaster, hits) {
-  const bvh = getGeometryBVH(mesh.geometry);
-  if (!bvh) return false;
+  const bvh = peekGeometryBVH(mesh.geometry);
+  if (bvh === undefined || bvh === null) {
+    // Not built yet (or known-unsuitable): count the fallback and let the
+    // caller use the regular three.js raycast until the queued build lands.
+    try { bvhBuildStats.fallback++; } catch {}
+    if (bvh === undefined && mesh.geometry) {
+      try { queueGeometryBVH(mesh.geometry); } catch {}
+    }
+    return false;
+  }
+  // Reject singular/nonfinite transforms explicitly: fall back to three.js.
+  try {
+    const me = mesh.matrixWorld && mesh.matrixWorld.elements;
+    if (!me) return false;
+    for (let i = 0; i < 16; i++) if (!Number.isFinite(me[i])) return false;
+  } catch { return false; }
   _inv.copy(mesh.matrixWorld).invert();
+  try {
+    const ie = _inv.elements;
+    for (let i = 0; i < 16; i++) if (!Number.isFinite(ie[i])) return false;
+    const det = _inv.determinant();
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-24) return false;
+  } catch { return false; }
   _lo.copy(raycaster.ray.origin).applyMatrix4(_inv);
-  _ld.copy(raycaster.ray.direction).transformDirection(_inv);
-  const scales = worldScaleBounds(mesh.matrixWorld);
-  const minScale = Math.min(scales[0], scales[1], scales[2]);
-  // Superset local range: exact for uniform scale, conservative otherwise;
-  // world distance is re-checked exactly below, so overshoot only costs
-  // extra triangle tests, never a wrong hit.
-  const localFar = raycaster.far / Math.max(0.125, Math.min(8, minScale));
+  // Transform the direction with the inverse linear part WITHOUT normalizing
+  // (transformDirection would normalize and lose the scale). Keep k = |ld|,
+  // traverse with the normalized direction and scale the far plane: localFar
+  // = worldFar * k. Exact for uniform scale, conservative otherwise; world
+  // distance is re-checked exactly below.
+  {
+    const dx = raycaster.ray.direction.x, dy = raycaster.ray.direction.y, dz = raycaster.ray.direction.z;
+    const e = _inv.elements;
+    _ld.set(
+      e[0] * dx + e[4] * dy + e[8] * dz,
+      e[1] * dx + e[5] * dy + e[9] * dz,
+      e[2] * dx + e[6] * dy + e[10] * dz);
+  }
+  const k = _ld.length();
+  if (!Number.isFinite(k) || k <= 1e-12 || k >= 1e12) return false;
+  _ld.divideScalar(k);
+  const localFar = raycaster.far * k;
   const found = raycastBVH(bvh, _lo.x, _lo.y, _lo.z, _ld.x, _ld.y, _ld.z, localFar, []);
   if (!found.length) return true; // BVH used, no hit
   found.sort((p, q) => p.t - q.t);
@@ -417,9 +516,18 @@ export function intersectObjectsAccelerated(raycaster, objects, recursive, opts 
   }
   const hits = raycaster.intersectObjects(light.concat(others), false);
   for (const m of heavy) {
-    // getGeometryBVH returns null for unsuitable geometry (no position,
-    // over cap): fall back to three for exactly that mesh.
-    if (!getGeometryBVH(m.geometry)) {
+    // peekGeometryBVH returns null for unsuitable geometry (no position,
+    // over cap) and undefined-turned-null for not-yet-built: both fall back
+    // to three for exactly that mesh until the queued build arrives.
+    const cached = peekGeometryBVH(m.geometry);
+    if (!cached) {
+      if (cached === null && m.geometry && !bvhCache.has(m.geometry)) {
+        // null without a cache entry means peek saw absence; queue a build.
+      }
+      if (m.geometry && triCountOfGeometry(m.geometry) >= minTris) {
+        try { queueGeometryBVH(m.geometry); } catch {}
+        try { bvhBuildStats.fallback++; } catch {}
+      }
       const extra = raycaster.intersectObject(m, false);
       for (const h of extra) hits.push(h);
       continue;

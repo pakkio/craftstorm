@@ -351,7 +351,9 @@ test('heavy bvh wall still blocks and single-sided falls back', () => {  globalT
   const before = collision.bvhStats.builds;
   const blocked = collision.checkCollision(new THREE.Vector3(), new THREE.Vector3(0.1, 0, 0));
   assert.equal(blocked.move.x, 0);
-  assert.ok(collision.bvhStats.builds > before, 'expected a BVH build for the heavy wall');
+  // #14: the first query must NOT pay a synchronous BVH build on the render
+  // path — it falls back to three.js while construction is queued async.
+  assert.equal(collision.bvhStats.builds, before, 'no synchronous BVH build on the query path');
   // A FrontSide heavy mesh must NOT take the BVH path (face-culling parity).
   const single = new THREE.Mesh(heavy.geometry, new THREE.MeshBasicMaterial());
   const rc = new THREE.Raycaster(new THREE.Vector3(-5, 1.5, 0), new THREE.Vector3(1, 0, 0), 0, 60);

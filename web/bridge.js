@@ -1827,9 +1827,14 @@ function serveStatic(urlPath, res) {
 // --------------------------------------------------------------------------
 // Texture (JPEG2000 -> PNG) and mesh (LLSD -> JSON) fetch/decode/cache
 // --------------------------------------------------------------------------
-async function fetchAndDecodeTexture(getTextureUrl, textureId) {
+async function fetchAndDecodeTexture(getTextureUrl, textureId, edge, format) {
   const { hostname, port, path: basePath } = resolveRequestTarget(getTextureUrl);
-  const resp = await httpRequest({ hostname, port, path: `${basePath}?texture_id=${textureId}`, method: 'GET', timeoutMs: 20000 });
+  // Parity with bridge.py: preserve the capability's own query string when
+  // adding texture_id (bridge.py _cap_path). Edge/format are this bridge's
+  // transcoding params (Python grades + WebP); Node serves full PNG and keys
+  // the cache on them so graded URLs never collide.
+  const sep = basePath.includes('?') ? '&' : '?';
+  const resp = await httpRequest({ hostname, port, path: `${basePath}${sep}texture_id=${textureId}`, method: 'GET', timeoutMs: 20000 });
   if (resp.status !== 200) throw new Error(`GetTexture returned ${resp.status}`);
   // See the module docstring: this grid's J2K textures can carry more
   // components than most decoders support, so decode via the real
@@ -1990,7 +1995,8 @@ async function fetchAndDecodeMesh(session, meshId) {
   for (const [baseUrl, query, isMeshCap] of urlsToTry) {
     try {
       const { hostname, port, path: basePath } = resolveRequestTarget(baseUrl);
-      const resp = await httpRequest({ hostname, port, path: `${basePath}${query}`, method: 'GET', timeoutMs: 20000 });
+      const sep = basePath.includes('?') ? '&' : '?';
+      const resp = await httpRequest({ hostname, port, path: `${basePath}${sep}${query.slice(1)}`, method: 'GET', timeoutMs: 20000 });
       if (resp.status === 200) {
         const decoded = decodeMeshAsset(resp.data);
         if (decoded && decoded.faces) return Buffer.from(JSON.stringify(decoded), 'utf8');
@@ -2015,7 +2021,7 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function serveTexture(textureId, res) {
+async function serveTexture(textureId, res, edge, format) {
   // Bundled terrain defaults resolve locally, never touching the grid.
   const local = localTerrainDetailBytes(textureId);
   if (local) {
@@ -2029,7 +2035,12 @@ async function serveTexture(textureId, res) {
     res.end(local);
     return;
   }
-  let png = texturePngCache.get(textureId);
+  // Parity with bridge.py parse_texture_params: graded (?edge=) + format
+  // (?format=webp|sculpt) discriminate the cache. Node does not transcode
+  // (always full PNG); the params still route here so graded clients get a
+  // correct image instead of a wrong-cache-hit or 404.
+  const cacheKey = `${textureId}|${edge || ''}|${format || ''}`;
+  let png = texturePngCache.get(cacheKey);
   if (png === undefined) {
     const session = lastLoggedInSession;
     if (!session || !session.getTextureUrl) {
@@ -2038,17 +2049,17 @@ async function serveTexture(textureId, res) {
       res.end();
       return;
     }
-    let promise = inFlightTextures.get(textureId);
+    let promise = inFlightTextures.get(cacheKey);
     if (!promise) {
       promise = (async () => {
         _log(`texture fetch ${textureId.slice(0, 8)}...`);
-        const data = await withTimeout(fetchAndDecodeTexture(session.getTextureUrl, textureId), TEXTURE_FETCH_TIMEOUT_MS);
-        texturePngCache.set(textureId, data);
+        const data = await withTimeout(fetchAndDecodeTexture(session.getTextureUrl, textureId, edge, format), TEXTURE_FETCH_TIMEOUT_MS);
+        texturePngCache.set(cacheKey, data);
         _log(`texture ok ${textureId.slice(0, 8)} ${data.length} bytes`);
         return data;
       })();
-      inFlightTextures.set(textureId, promise);
-      promise.catch(() => {}).finally(() => inFlightTextures.delete(textureId));
+      inFlightTextures.set(cacheKey, promise);
+      promise.catch(() => {}).finally(() => inFlightTextures.delete(cacheKey));
     }
     try {
       png = await promise;
@@ -2140,7 +2151,7 @@ function handleHttpRequest(req, res) {
   if (cleanPath.startsWith('/texture/')) {
     const id = normalizeUuid(cleanPath.slice('/texture/'.length));
     if (!id) { res.writeHead(400, { 'Content-Length': 0, Connection: 'close' }); res.end(); return; }
-    serveTexture(id, res).catch((e) => { _log(`serveTexture error: ${e}`); try { res.destroy(); } catch (e2) { /* ignore */ } });
+    serveTexture(id, res, u.searchParams.get('edge'), u.searchParams.get('format')).catch((e) => { _log(`serveTexture error: ${e}`); try { res.destroy(); } catch (e2) { /* ignore */ } });
   } else if (cleanPath.startsWith('/mesh/')) {
     const id = normalizeUuid(cleanPath.slice('/mesh/'.length));
     if (!id) { res.writeHead(400, { 'Content-Length': 0, Connection: 'close' }); res.end(); return; }

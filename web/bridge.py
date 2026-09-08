@@ -280,6 +280,59 @@ def _object_cache_store(region_key, entries):
         _log(f"object cache write failed for {region_key}: {e}")
 
 LAST_LOGGED_IN_SESSION = None
+# Every live WS session, so HTTP asset routes can serve the right
+# capability URL per client instead of one user's URL for another user.
+# LAST_LOGGED_IN_SESSION is kept as a backwards-compatible alias for the
+# most recent alive session (existing tests set it directly).
+ACTIVE_SESSIONS = set()
+
+
+def _make_cap_conn(parsed):
+    """HTTPSConnection for https URLs, HTTPConnection otherwise."""
+    if (parsed.scheme or "").lower() == "https":
+        return http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=20)
+    return http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=20)
+
+
+def _cap_path(parsed, extra_query=""):
+    """Request path preserving the capability's own query string."""
+    path = parsed.path or "/"
+    queries = []
+    if parsed.query:
+        queries.append(parsed.query)
+    if extra_query:
+        queries.append(extra_query.lstrip("?&"))
+    if queries:
+        path += "?" + "&".join(queries)
+    return path
+
+
+def _active_session(agent_id=None):
+    """Most recent alive session, or the one matching agent_id when given."""
+    if agent_id:
+        try:
+            aid = str(agent_id).lower()
+        except Exception:
+            aid = ""
+        for s in list(ACTIVE_SESSIONS):
+            try:
+                if s and getattr(s, "alive", False) and str(getattr(s, "agent_id", "") or "").lower() == aid:
+                    return s
+            except Exception:
+                continue
+    for s in list(ACTIVE_SESSIONS):
+        try:
+            if s and getattr(s, "alive", False) and getattr(s, "agent_id", None):
+                return s
+        except Exception:
+            continue
+    s = LAST_LOGGED_IN_SESSION
+    try:
+        if s is not None and getattr(s, "alive", False) and getattr(s, "agent_id", None):
+            return s
+    except Exception:
+        pass
+    return None
 # In-memory image caches. Unbounded dicts here are a slow server-side leak: a
 # busy region serves thousands of distinct (texture, edge, format) variants per
 # session, each up to ~1MB. LRU caps keep hot textures in RAM while old ones
@@ -826,6 +879,9 @@ class Session:
         self.display_names = {}            # agent uuid -> display name
         self._pending_display_names = set()
         self._display_name_task = None
+        # Session-owned background tasks (capability proxies). A slow voice
+        # HTTP call must not block movement/control on the WS reader loop.
+        self._background_tasks = set()
 
     def next_seq(self):
         self.seq += 1
@@ -868,20 +924,30 @@ class Session:
     async def _flush_browser_updates(self):
         # One display refresh is enough to combine packets in the same UDP
         # burst while retaining interaction latency.
-        await asyncio.sleep(1 / 60)
-        objects, transforms = self._browser_objects, self._browser_transforms
-        self._browser_objects, self._browser_transforms = {}, {}
-        if objects:
-            await self.to_browser({"type": "objects", "objects": list(objects.values())})
-        if transforms:
-            # Hot path: pack transforms as flat arrays (~45% smaller than
-            # dicts). The client expands both forms, so mixed-version tabs
-            # keep working during deploys.
-            packed = []
-            for t in transforms.values():
-                p = pack_transform(t)
-                packed.append(p if p is not None else t)
-            await self.to_browser({"type": "object_transforms", "objects": packed})
+        try:
+            await asyncio.sleep(1 / 60)
+            while True:
+                objects, transforms = self._browser_objects, self._browser_transforms
+                self._browser_objects, self._browser_transforms = {}, {}
+                if objects:
+                    await self.to_browser({"type": "objects", "objects": list(objects.values())})
+                if transforms:
+                    # Hot path: pack transforms as flat arrays (~45% smaller than
+                    # dicts). The client expands both forms, so mixed-version tabs
+                    # keep working during deploys.
+                    packed = []
+                    for t in transforms.values():
+                        p = pack_transform(t)
+                        packed.append(p if p is not None else t)
+                    await self.to_browser({"type": "object_transforms", "objects": packed})
+                if not self._browser_objects and not self._browser_transforms:
+                    break
+                # Updates arrived during the awaits above: loop immediately
+                # without another 1/60s delay rather than stranding them.
+        finally:
+            self._browser_flush_task = None
+            if self._browser_objects or self._browser_transforms:
+                self._schedule_browser_flush()
 
     # ---------------- login ----------------
     def xmlrpc_login(self, login_uri, first, last, passwd, start="last"):
@@ -901,12 +967,13 @@ class Session:
 <member><name>options</name><value><array><data></data></array></value></member>
 </struct></value></param></params>
 </methodCall>"""
-        host = login_uri.split("://", 1)[1]
-        hostname, _, rest = host.partition(":")
-        port_str, _, _ = rest.partition("/")
-        port = int(port_str) if port_str else 80
-        conn = http.client.HTTPConnection(hostname, port, timeout=15)
-        conn.request("POST", "/", body=req, headers={"Content-Type": "text/xml"})
+        parsed_login = urllib.parse.urlsplit(login_uri)
+        login_path = _cap_path(parsed_login) if parsed_login.path or parsed_login.query else "/"
+        if (parsed_login.scheme or "").lower() == "https":
+            conn = http.client.HTTPSConnection(parsed_login.hostname, parsed_login.port or 443, timeout=15)
+        else:
+            conn = http.client.HTTPConnection(parsed_login.hostname, parsed_login.port or 80, timeout=15)
+        conn.request("POST", login_path, body=req, headers={"Content-Type": "text/xml"})
         resp = conn.getresponse()
         data = resp.read()
         conn.close()
@@ -975,6 +1042,25 @@ class Session:
             region_size = [256, 256]
         self.region_size = region_size
 
+        # A new login must not inherit the previous session's scene: clear
+        # server-side state and tell the browser to drop rendered objects.
+        # Queue clearing alone leaves already-rendered meshes on screen.
+        self.objects = {}
+        self.object_crcs = {}
+        self._cache_miss_queue = []
+        self._cache_miss_sent = {}
+        self._sent_to_browser = set()
+        self._visibility_cells = {}
+        self._visibility_cells_dirty = True
+        self._browser_objects = {}
+        self._browser_transforms = {}
+        self.display_names = {}
+        self._pending_display_names = set()
+        self.avatar_anims = {}
+        self.object_anims = {}
+        self.im_sessions = {}
+        await self.to_browser({"type": "scene_reset", "reason": "login"})
+
         await self.to_browser({
             "type": "login_ok",
             "firstName": result.get("first_name", first),
@@ -987,6 +1073,7 @@ class Session:
 
         global LAST_LOGGED_IN_SESSION
         LAST_LOGGED_IN_SESSION = self
+        ACTIVE_SESSIONS.add(self)
 
         self.alive = True
         asyncio.ensure_future(self._recv_loop())
@@ -1010,12 +1097,12 @@ class Session:
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
         body = f'<?xml version="1.0" encoding="UTF-8"?><llsd><array>{names}</array></llsd>'.encode()
-        host = seed_cap.split("://", 1)[1]
-        hostname, _, rest = host.partition(":")
-        port_str, _, path = rest.partition("/")
-        port = int(port_str) if port_str else 80
-        conn = http.client.HTTPConnection(hostname, port, timeout=15)
-        conn.request("POST", "/" + path, body=body, headers={"Content-Type": "application/llsd+xml"})
+        parsed = urllib.parse.urlsplit(seed_cap)
+        if (parsed.scheme or "").lower() == "https":
+            conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=15)
+        else:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=15)
+        conn.request("POST", _cap_path(parsed), body=body, headers={"Content-Type": "application/llsd+xml"})
         resp = conn.getresponse()
         data = resp.read()
         status = resp.status
@@ -1073,8 +1160,10 @@ class Session:
         """
         query = "&".join(f"ids={i}" for i in agent_ids)
         parsed = urllib.parse.urlsplit(cap_url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        conn = http.client.HTTPConnection(parsed.hostname, port, timeout=15)
+        if (parsed.scheme or "").lower() == "https":
+            conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=15)
+        else:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=15)
         sep = "&" if parsed.query else "?"
         conn.request("GET", f"{parsed.path}{'?' + parsed.query if parsed.query else ''}{sep}{query}")
         resp = conn.getresponse()
@@ -1139,12 +1228,12 @@ class Session:
             f'<string>{esc(old_name)}</string><string>{esc(new_name)}</string>'
             '</array></map></llsd>'
         ).encode()
-        host = cap_url.split("://", 1)[1]
-        hostname, _, rest = host.partition(":")
-        port_str, _, path = rest.partition("/")
-        port = int(port_str) if port_str else 80
-        conn = http.client.HTTPConnection(hostname, port, timeout=15)
-        conn.request("POST", "/" + path, body=body, headers={"Content-Type": "application/llsd+xml"})
+        parsed = urllib.parse.urlsplit(cap_url)
+        if (parsed.scheme or "").lower() == "https":
+            conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=15)
+        else:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=15)
+        conn.request("POST", _cap_path(parsed), body=body, headers={"Content-Type": "application/llsd+xml"})
         resp = conn.getresponse()
         data = resp.read()
         status = resp.status
@@ -1183,11 +1272,10 @@ class Session:
         # Returns (http status, raw bytes). Runs in an executor, like the rest.
         data = body_xml.encode("utf-8") if isinstance(body_xml, str) else (body_xml or b"")
         parsed = urllib.parse.urlsplit(cap_url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        conn = http.client.HTTPConnection(parsed.hostname, port, timeout=20)
+        conn = _make_cap_conn(parsed)
         conn.request("POST", path, body=data, headers={"Content-Type": "application/llsd+xml"})
         resp = conn.getresponse()
         payload = resp.read()
@@ -1466,12 +1554,26 @@ class Session:
         await self.send("AgentUpdate", body)
 
     async def _agent_update_loop(self):
-        try:
-            while self.alive:
+        # This task is the only thing that ever tells the sim which movement
+        # keys are held -- nothing else sends ControlFlags. It used to wrap the
+        # whole loop in `except Exception: pass`, so a single failed send ended
+        # it for good: the avatar could not move again for the rest of the
+        # session, silently, while chat and object updates carried on and made
+        # the session look healthy. A connected UDP socket reports an earlier
+        # ICMP port-unreachable as ECONNREFUSED on the *next* send, so one
+        # transient failure here is both plausible and survivable. Log it and
+        # keep sending. CancelledError derives from BaseException, so logout's
+        # cancel() still stops the loop instead of being retried forever.
+        fails = 0
+        while self.alive:
+            try:
                 await self.send_agent_update()
-                await asyncio.sleep(0.1)
-        except Exception:
-            pass
+                fails = 0
+            except Exception as e:
+                fails += 1
+                if fails == 1 or fails % 50 == 0:
+                    _log(f"agent update send failed ({fails} in a row): {e!r}")
+            await asyncio.sleep(0.1)
 
     async def send_touch(self, local_id):
         _log(f"touch localId={local_id} agent {self.agent_id[:8] if self.agent_id else '?'}")
@@ -1558,6 +1660,21 @@ class Session:
     async def logout(self):
         _log(f"logout agent {self.agent_id[:8] if self.agent_id else '?'} alive={self.alive}")
         self.alive = False
+        for task in list(getattr(self, "_background_tasks", ())):
+            try:
+                task.cancel()
+            except Exception:
+                pass
+        if getattr(self, "_background_tasks", None):
+            try:
+                await asyncio.gather(*self._background_tasks, return_exceptions=True)
+            except Exception:
+                pass
+            self._background_tasks.clear()
+        try:
+            ACTIVE_SESSIONS.discard(self)
+        except Exception:
+            pass
         if self._send_task:
             self._send_task.cancel()
             self._send_task = None
@@ -1590,12 +1707,27 @@ class Session:
 
     # ---------------- incoming sim -> browser ----------------
     async def _recv_loop(self):
+        # Same failure shape as _agent_update_loop above: `except Exception:
+        # break` meant one transient recv error permanently stopped every
+        # inbound packet -- no object updates, no chat, no position
+        # corrections -- without a single line in the log to say so. Retry,
+        # and only give up after a sustained run of failures. A socket closed
+        # at logout ends the loop through self.alive first.
         loop = asyncio.get_event_loop()
+        fails = 0
         while self.alive:
             try:
                 data = await loop.sock_recv(self.sock, 4096)
-            except Exception:
-                break
+            except Exception as e:
+                fails += 1
+                if fails == 1 or fails % 50 == 0:
+                    _log(f"sim recv failed ({fails} in a row): {e!r}")
+                if fails >= 200:
+                    _log("sim recv: giving up after 200 consecutive failures")
+                    break
+                await asyncio.sleep(0.05)
+                continue
+            fails = 0
             self._handle_packet(data)
 
     def _handle_packet(self, raw):
@@ -2634,16 +2766,24 @@ class Session:
                 # Roots that still have visible children must stay: killing one
                 # would strand its subtree in the browser's scene graph.
                 held_parents = set()
-                for lid in self._sent_to_browser:
+                for lid in tuple(self._sent_to_browser):
                     o = self.objects.get(lid)
-                    if o and o.get("parentId"):
+                    if o is None:
+                        # Defensive: kill path or a missed discard left a
+                        # tombstone; stop scanning it forever.
+                        self._sent_to_browser.discard(lid)
+                        continue
+                    if o.get("parentId"):
                         held_parents.add(o["parentId"])
                 # Visible objects are a bounded set, so checking their drop
                 # distance stays cheap. Withheld objects come only from cells
                 # intersecting the draw radius rather than every region prim.
                 for local_id in tuple(self._sent_to_browser):
                     obj = self.objects.get(local_id)
-                    if not obj or obj.get("isAvatar"):
+                    if obj is None:
+                        self._sent_to_browser.discard(local_id)
+                        continue
+                    if obj.get("isAvatar"):
                         continue
                     pos = self._abs_pos(obj)
                     if not pos:
@@ -3270,6 +3410,7 @@ class Session:
             self._visibility_cells_dirty = True
             self._browser_objects.pop(local_id, None)
             self._browser_transforms.pop(local_id, None)
+            self._sent_to_browser.discard(local_id)
             # Forget the cached-update bookkeeping too, so a later
             # ObjectUpdateCached for this id counts as a fresh miss.
             self.object_crcs.pop(local_id, None)
@@ -3355,9 +3496,8 @@ async def serve_static(path, writer):
 
 def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_EDGE, format="auto"):
     parsed = urllib.parse.urlsplit(get_texture_url)
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    conn = http.client.HTTPConnection(parsed.hostname, port, timeout=20)
-    conn.request("GET", f"{parsed.path}?texture_id={texture_id}")
+    conn = _make_cap_conn(parsed)
+    conn.request("GET", _cap_path(parsed, f"texture_id={texture_id}"))
     resp = conn.getresponse()
     raw = resp.read()
     conn.close()
@@ -3760,9 +3900,8 @@ def _fetch_and_decode_mesh(session, mesh_id):
     for base_url, query, is_mesh_cap in urls_to_try:
         try:
             parsed = urllib.parse.urlsplit(base_url)
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=20)
-            conn.request("GET", f"{parsed.path}{query}")
+            conn = _make_cap_conn(parsed)
+            conn.request("GET", _cap_path(parsed, query.lstrip("?")))
             resp = conn.getresponse()
             raw = resp.read()
             conn.close()
@@ -4030,9 +4169,8 @@ def _fetch_anim_asset(session, anim_id):
     for base_url, param in combos:
         try:
             parsed = urllib.parse.urlsplit(base_url)
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=ANIM_FETCH_TIMEOUT)
-            conn.request("GET", f"{parsed.path}?{param}={anim_id}")
+            conn = _make_cap_conn(parsed)
+            conn.request("GET", _cap_path(parsed, f"{param}={anim_id}"))
             resp = conn.getresponse()
             raw = resp.read()
             conn.close()
@@ -4106,7 +4244,19 @@ async def _ensure_anim_clip(session, anim_id):
         return None
 
 
-async def serve_anim(anim_id, writer):
+def _query_param(path, name):
+    try:
+        qs = path.split("?", 1)[1] if "?" in path else ""
+        for part in qs.split("&"):
+            k, _, v = part.partition("=")
+            if k == name:
+                return urllib.parse.unquote(v)
+    except Exception:
+        pass
+    return None
+
+
+async def serve_anim(anim_id, writer, agent_id=None):
     clip = _mem_cache_get(ANIM_CLIP_CACHE, anim_id, ANIM_CACHE_MAX_ENTRIES)
     if clip is None:
         clip = await asyncio.get_event_loop().run_in_executor(
@@ -4120,7 +4270,7 @@ async def serve_anim(anim_id, writer):
             _mem_cache_put(ANIM_CLIP_CACHE, anim_id, clip, ANIM_CACHE_MAX_ENTRIES)
             _log(f"anim disk hit {anim_id[:8]}")
     if clip is None:
-        session = LAST_LOGGED_IN_SESSION
+        session = _active_session(agent_id)
         if not session or not session.alive:
             writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
@@ -4141,7 +4291,7 @@ async def serve_anim(anim_id, writer):
     await writer.drain()
 
 
-async def serve_mesh(mesh_id, writer):
+async def serve_mesh(mesh_id, writer, agent_id=None):
     json_bytes = _mem_cache_get(MESH_JSON_CACHE, mesh_id, MESH_CACHE_MAX_ENTRIES)
     if json_bytes is None:
         # Decoded LLSD mesh geometry is expensive to rebuild and was previously
@@ -4152,7 +4302,7 @@ async def serve_mesh(mesh_id, writer):
             _mem_cache_put(MESH_JSON_CACHE, mesh_id, json_bytes, MESH_CACHE_MAX_ENTRIES)
             _log(f"mesh disk hit {mesh_id[:8]} {len(json_bytes)} bytes")
     if json_bytes is None:
-        session = LAST_LOGGED_IN_SESSION
+        session = _active_session(agent_id)
         if not session or (not getattr(session, "get_mesh_url", None) and not getattr(session, "get_texture_url", None)):
             _log(f"mesh miss {mesh_id[:8]} no GetMesh/GetTexture CAP yet -> 503")
             writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -4333,7 +4483,7 @@ def parse_region_handshake_terrain(data, pos):
     }, None
 
 
-async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"):
+async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto", agent_id=None):
     edge = max(128, min(MAX_TEXTURE_EDGE, edge))
     if format not in ("webp", "sculpt"):
         format = "auto"
@@ -4358,7 +4508,7 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
             _mem_cache_put(TEXTURE_PNG_CACHE, cache_key, png, TEXTURE_CACHE_MAX_ENTRIES)
             _log(f"texture disk hit {texture_id[:8]} {len(png)} bytes")
     if png is None:
-        session = LAST_LOGGED_IN_SESSION
+        session = _active_session(agent_id)
         if not session or not session.get_texture_url:
             _log(f"texture miss {texture_id[:8]} no CAPS yet -> 503")
             writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -4466,10 +4616,14 @@ def ws_frame(text: str) -> bytes:
 class WSConn:
     def __init__(self, writer):
         self.writer = writer
+        self._send_lock = asyncio.Lock()
 
     async def send(self, text):
-        self.writer.write(ws_frame(text))
-        await self.writer.drain()
+        # Concurrent voice replies and scene updates share one socket;
+        # without a lock their frames can interleave mid-write.
+        async with self._send_lock:
+            self.writer.write(ws_frame(text))
+            await self.writer.drain()
 
 
 def _resolve_prop_waiters(session, full_id, props):
@@ -4492,8 +4646,8 @@ def _resolve_prop_waiters(session, full_id, props):
 
 
 def _mcp_snapshot():
-    """Summarise the bridge's single live session, or None when logged out."""
-    s = LAST_LOGGED_IN_SESSION
+    """Summarise the bridge's most recent live session, or None when logged out."""
+    s = _active_session()
     if s is None or not s.alive or not s.agent_id:
         return None
     me = s.objects.get(s.self_local_id) if s.self_local_id else None
@@ -5032,8 +5186,9 @@ async def handle_conn(reader, writer):
                     else:
                         # Distance-graded textures (?edge=) + format negotiation
                         # (?format=webp). Missing/invalid params mean full auto.
+                        # ?agent_id= routes multi-user bridges to the right caps.
                         edge, fmt = parse_texture_params(path)
-                        await serve_texture(texture_id, writer, edge, fmt)
+                        await serve_texture(texture_id, writer, edge, fmt, _query_param(path, "agent_id"))
                 elif clean_path.startswith("/anim/"):
                     anim_id = clean_path[len("/anim/"):]
                     try:
@@ -5042,7 +5197,7 @@ async def handle_conn(reader, writer):
                         writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         await writer.drain()
                     else:
-                        await serve_anim(anim_id, writer)
+                        await serve_anim(anim_id, writer, _query_param(path, "agent_id"))
                 elif clean_path.startswith("/mesh/"):
                     mesh_id = clean_path[len("/mesh/"):]
                     try:
@@ -5051,7 +5206,7 @@ async def handle_conn(reader, writer):
                         writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         await writer.drain()
                     else:
-                        await serve_mesh(mesh_id, writer)
+                        await serve_mesh(mesh_id, writer, _query_param(path, "agent_id"))
                 else:
                     await serve_static(path, writer)
             finally:
@@ -5134,8 +5289,19 @@ async def dispatch(session: Session, cmd: dict):
             await session.set_display_name(name)
     elif t == "voice_cap":
         # WebRTC voice signaling proxy: {id, cap, body (LLSD-XML)}. Reply comes
-        # back as voice_cap_response with the same id.
-        await session.voice_cap(cmd.get("id"), cmd.get("cap", ""), cmd.get("body", ""))
+        # back as voice_cap_response with the same id. Run in a session-owned
+        # task: the HTTP POST can take up to 20s and must not head-of-line
+        # block movement/control already buffered on the same socket.
+        # State-changing ops (chat/touch/sit/move/...) keep awaiting inline
+        # to preserve their ordering.
+        async def _run_voice_cap():
+            try:
+                await session.voice_cap(cmd.get("id"), cmd.get("cap", ""), cmd.get("body", ""))
+            except Exception as e:
+                _log(f"voice_cap background error: {e}")
+        task = asyncio.ensure_future(_run_voice_cap())
+        session._background_tasks.add(task)
+        task.add_done_callback(session._background_tasks.discard)
     elif t == "move":
         session.keys = int(cmd.get("keys", 0))
         session.yaw = float(cmd.get("yaw", 0.0))

@@ -3,7 +3,10 @@
 // fallback bakes the bind pose here from precomputed matrices (main thread
 // has THREE, this worker does plain array math) -- same result as
 // buildMeshAssetGeometry's bake, verified by matching extents.
+import { boundingSphereOfPositions } from './sculpt_build.js';
+
 self.onmessage = ({ data }) => {
+  const t0 = performance.now();
   const { id, faces, scale, bind, bindN } = data;
   let vertices = 0, indices = 0;
   for (const face of faces) {
@@ -55,6 +58,7 @@ self.onmessage = ({ data }) => {
     vertexOffset += count;
     indexOffset += face.indices?.length || 0;
   }
-  self.postMessage({ id, pos: pos.buffer, norm: norm.buffer, uv: uv.buffer, idx: idx.buffer, groups, hasNormals, index32: vertices > 65535 },
-                   [pos.buffer, norm.buffer, uv.buffer, idx.buffer]);
+  self.postMessage({ id, pos: pos.buffer, norm: norm.buffer, uv: uv.buffer, idx: idx.buffer, groups, hasNormals, index32: vertices > 65535,
+    sphere: boundingSphereOfPositions(pos), ms: performance.now() - t0 },
+    [pos.buffer, norm.buffer, uv.buffer, idx.buffer]);
 };

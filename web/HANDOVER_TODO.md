@@ -1,0 +1,212 @@
+# Web stability and performance handover
+
+This handover covers the issues found in the 2026-09-08 review. It is an implementation order, not a request to rewrite the renderer at once. The existing working tree is already dirty; preserve unrelated changes in `app.js`, `bridge.py`, and `assets/mesh_worker.js`.
+
+The review found twelve reproduced defects plus one confirmed browser resource-lifetime problem. Existing suites passed before this handover was written:
+
+- `npm test`
+- `python3 -m unittest discover -s tests -v` (73 tests)
+
+Temporary reproductions remain at `/tmp/craftstorm-review-repro.mjs` and `/tmp/craftstorm-review-server-repro.py`. Turn their cases into committed regression tests before deleting them.
+
+## Recommended landing order
+
+1. Fix stale WebSocket events, voice rejoin, and bridge command scheduling. These are correctness bugs with contained changes.
+2. Fix texture-material mutation, texture queue state, and texture-upload staging. These affect normal rendering and can make content permanently wrong.
+3. Fix sculpt-cache fan-out, instance-group bookkeeping, and BVH scale handling.
+4. Add asset ownership, cache budgets, worker failure handling, and profiling. These are larger changes and should land behind measurable limits.
+
+Avoid combining all of this into one change. Each item below has an independently testable acceptance condition.
+
+## 1. Ignore callbacks from obsolete WebSockets
+
+**Files:** `runtime/bridge_client.js`, `tests/browser_flows.test.mjs`
+
+`BridgeClient.connect()` closes the previous socket, but its later `message`, `close`, and `error` callbacks remain installed. A delayed old message reaches the current queue and a delayed old close triggers application reconnect handling.
+
+**Fix:** In every socket callback, first check `if (this.socket !== socket) return;`. Preserve the current socket's normal `onclose` behaviour. Ensure `connect()` also rejects or otherwise settles its promise if its own socket closes before opening.
+
+**Regression test:** Connect socket A, connect socket B, then deliver a message and close event from A. Assert that B remains open, `onClose` was not called, and the queue remains empty.
+
+## 2. Fix voice rejoin state transitions
+
+**Files:** `voice/voice_client.js`, add a focused Node test
+
+`VoiceClient.rejoin()` invokes `_teardown(true)` while `state === 'on'`, then calls `start()`. `start()` returns immediately for `on`, so the peer connection has been closed without a new negotiation.
+
+**Fix:** Add a `rejoining` state or set `state = 'off'` after teardown and before `start()`. Use a monotonically increasing connection generation: capture it in async negotiation and capability callbacks; discard callbacks from earlier generations after stop/rejoin. This prevents a late old response from creating a stale call.
+
+**Regression test:** Stub `_negotiate`, begin with an active call, call `rejoin()`, and assert one new negotiation and a live new peer connection. Also test that a late old response is ignored.
+
+## 3. Let movement and control messages bypass slow voice capability calls
+
+**Files:** `bridge.py`, `tests/test_agent_loops.py` or a new bridge dispatch test
+
+`handle_ws_client()` awaits `dispatch()`. A `voice_cap` HTTP request can take up to 20 seconds; a stop-moving command already buffered on the same WebSocket waits behind it while the agent loop continues sending old movement keys.
+
+**Fix:** Start capability proxies in session-owned tasks instead of awaiting them in the reader loop. Keep a `Session._background_tasks` set, remove completed tasks with callbacks, and cancel/await them in `logout()`. Continue to await state-changing operations that require ordering. Serialize `WSConn.send()` with an `asyncio.Lock`, since concurrent voice replies and updates can otherwise interleave WebSocket writes.
+
+**Regression test:** Hold a fake `voice_cap` coroutine, send a `move` command after it, and assert that `session.keys` changes before releasing the voice request.
+
+## 4. Make bridge browser flushing self-rescheduling
+
+**Files:** `bridge.py`, bridge batching tests
+
+`_flush_browser_updates()` swaps its dictionaries then awaits a WebSocket send. Updates that arrive during that await go into new dictionaries. `_schedule_browser_flush()` sees the old task still running, so it does nothing; when the task finishes, those updates can remain unsent forever.
+
+**Fix:** In a `finally` block, clear the active-task reference and call `_schedule_browser_flush()` if either batch dictionary is nonempty. Alternatively, make one flush task loop until both queues are empty. Keep the 1/60 second coalescing delay only before the first batch; do not add a delay between already-pending batches.
+
+**Regression test:** Block a fake `ws.send`, queue object 1, queue object 2 while the send is blocked, release it, and assert object 2 is sent in a later batch.
+
+## 5. Remove killed IDs from the visibility set
+
+**Files:** `bridge.py`, bridge visibility tests
+
+`_handle_kill_object()` removes the object dictionary but leaves its local ID in `_sent_to_browser`. The visibility loop scans that tombstone forever.
+
+**Fix:** Call `self._sent_to_browser.discard(local_id)` in `_handle_kill_object()`. Also discard IDs for missing objects while iterating `_sent_to_browser` as defensive cleanup.
+
+**Regression test:** Seed an object and `_sent_to_browser`, process a kill packet, and assert neither contains the ID.
+
+## 6. Never mutate cached shared materials
+
+**Files:** `app.js`, preferably extract material-update logic into a small tested module
+
+`makePrimMaterial()` caches materials, but the texture-update branch assigns directly to `mesh.material.map`. Two unrelated objects sharing the material therefore change together when one gets a new texture update.
+
+**Fix:** Treat entries in `primMaterialCache` as immutable. When texture, colour, alpha, or UV transform changes, obtain the correct replacement from `makePrimMaterial()` and replace the object's material slot. Do not mutate `map`, `color`, `transparent`, `opacity`, or UV settings on a cached material.
+
+For per-face arrays, create a new material array only for changed faces. Preserve dedicated texture-animation materials; their static source should be replaced/rebuilt through their own path rather than directly assigning `map`.
+
+**Regression test:** Create two meshes using one cached material, update texture only on one mesh, and assert the other mesh and the original cache entry retain their original map.
+
+## 7. Give every texture request an explicit state
+
+**Files:** `app.js`; consider extracting the queue into `assets/texture_request_queue.js`
+
+At the 1,500-item queue cap, `enqueueTextureFetch()` drops the farthest item but leaves the texture cached as `ready: false`. Future close-up calls only alter priority and never enqueue it.
+
+**Fix:** Store a request state such as `queued`, `inFlight`, `staged`, `ready`, `deferred`, or `failed` in texture metadata. On cap eviction, mark the texture `deferred`, remove its queue index, and leave waiters attached. A later `loadTexture()` must enqueue a deferred texture, especially when it becomes nearer.
+
+Do not rely solely on booleans such as `ready` and `upgrading`; they cannot distinguish dropped work from in-flight work. Deduplicate only queued and in-flight requests.
+
+**Queue CPU fix:** Only sort when at least one fetch slot is free. Mark priority ordering dirty on enqueue/priority changes, then sort once just before consuming an item. Better still, use a small number of priority buckets because priorities are integers 0–10.
+
+**Regression tests:**
+
+- Saturate all six slots, enqueue 1,501 unique textures, then request the evicted one at priority 0. Assert it is queued again.
+- Assert saturated enqueue operations do not repeatedly sort a queue that cannot consume work.
+- Confirm waiters execute exactly once after requeueing.
+
+## 8. Correct texture upload staging
+
+**Files:** `app.js`; ideally the same extracted texture module
+
+`stageTextureUpload()` searches all entries with `findIndex()`, including the consumed prefix before `drainTextureUploadHead`. Replacing a texture that has already been uploaded closes its current ImageBitmap and stores a replacement before the cursor, where it will never be drained.
+
+**Fix:** Maintain `pendingTextureUploadByTexture: Map<Texture, entry>` only for entries at or after the drain head. Delete the map entry immediately before applying/skipping each upload. Alternatively, search from `drainTextureUploadHead`, never replace a consumed entry, and compact promptly.
+
+Close a bitmap only when it is superseded before upload or when its texture is finally evicted. Never close `tex.image` until a new image has been applied successfully and no texture clone shares that source.
+
+**Regression test:** Stage ten images, drain eight, stage a higher-resolution replacement for one of the eight, drain again, and assert the replacement becomes `tex.image`.
+
+## 9. Fix texture and animated-material ownership
+
+**Files:** `app.js`
+
+`textureCache`, `primMaterialCache`, `sculptGeoCache`, and `meshAssetCache` are unbounded for the browser session. Animated material clones also inherit `userData.shared` from their source material, causing `disposePrimMaterial()` to skip their disposal.
+
+**Immediate correctness fix:** After `const mat = cur.clone()` in `ensureTexAnimMaterials()`, set `mat.userData.shared = false` and `mat.userData._texAnimOwn = true`. On stopping animation, changing a face, or killing an object, dispose the owned material and its owned texture clone. Remove that clone from `textureClones` or replace its array with a compacted live list.
+
+**Cache design:** Add byte-aware LRU budgets, not only entry counts. Track:
+
+- decoded texture bytes: width × height × 4, plus mipmap estimate;
+- geometry attribute and index buffer bytes;
+- serialized mesh-data bytes;
+- live consumer count for each cached texture/material/geometry.
+
+Evict only unused resources. For texture eviction: remove from `textureCache`, dispose clones, dispose the Three.js texture, then call `ImageBitmap.close()` for the final source image. `Texture.dispose()` does not close an ImageBitmap itself. Keep IndexedDB as the reload cache; it is separate from the live GPU/CPU cache.
+
+Start with observable limits behind query params or settings, e.g. 256 MiB texture GPU estimate and 128 MiB geometry estimate. Record hit, miss, eviction, estimated-byte, and failed-eviction counters in the HUD/diagnostics before tuning defaults.
+
+**Regression tests:** One test for owned animated material disposal; one for eviction only after all live consumers are released. Browser integration is best for confirming `renderer.info.memory` trends.
+
+## 10. Coalesce concurrent sculpt cache reads
+
+**Files:** `app.js`
+
+Two meshes requesting the same IndexedDB sculpt record can run concurrent `geoDbGet()` calls. The first callback fills `sculptGeoCache`; the second sees the cache filled and returns without applying geometry to its own mesh.
+
+**Fix:** Create `pendingSculptGeometryByKey: Map<cacheKey, Promise<BufferGeometry>>`. All meshes await the same promise, then each live mesh receives its own geometry clone or a safe shared immutable geometry. Validate the mesh is still the current object before attaching. Use the same key for IndexedDB hits, worker builds, and image fetch fan-out.
+
+**Regression test:** Start two requests for the same cached sculpt, resolve both reads, and assert both meshes leave their placeholders.
+
+## 11. Make instance groups dense and disposable
+
+**Files:** `app.js`
+
+Groups use `InstancedMesh.count = capacity`, initially 64, and clear removed instances with a zero matrix. Empty slots are still drawn and add an origin contribution to the group bounding sphere. Empty groups remain in the scene.
+
+**Fix:** Keep live instances packed in `[0, liveCount)`. On removal, move the final live instance into the freed index; update `instanceOf` and `idByIndex`; set `mesh.count = liveCount`. Capacity can still grow geometrically, but it is storage capacity only. After `liveCount === 0`, remove the mesh from the scene, dispose its instance buffer/material only if group-owned, and remove the group map entry.
+
+If dense compaction conflicts with transform updates, use an active-index list plus a compact rebuild during the budgeted sync pass. Do not use zero-matrix holes as persistent inactive instances.
+
+**Regression test:** One object should render with count 1 and a tight sphere; deleting it should remove the group from scene and `instanceGroups`.
+
+## 12. Correct BVH ray distance under small and nonuniform scale
+
+**Files:** `assets/bvh.js`, `tests/browser_flows.test.mjs`
+
+`raycastMeshBVH()` clamps the local range using a minimum scale of 0.125. Heavy meshes scaled below that can miss collisions and picks even when Three.js detects an intersection.
+
+**Fix:** Transform the ray direction with the inverse world matrix without normalizing it. Keep the resulting local-direction length `k`; normalize for traversal and set `localFar = worldFar * k`. World distances must still be checked after transforming hits back. Reject singular/nonfinite transforms explicitly.
+
+**Regression test:** A DoubleSide heavy sphere at uniform scale 0.05 must return the same nearest-hit result through accelerated and regular Three.js raycasts.
+
+## 13. Make asset workers fail all outstanding jobs cleanly
+
+**Files:** `app.js`
+
+When `meshBuildWorker` or a geometry worker fails, current pending promises remain unresolved and keep callbacks and meshes alive. A scene can retain placeholders and leak these references.
+
+**Fix:** Store pending jobs by worker as `{resolve, reject, payload}`. On worker error, remove all jobs assigned to that worker; either reject them so callers attach synchronous fallback, or retry once on a surviving worker. Never leave promises pending. Add queue depth and oldest-job age to diagnostics.
+
+**Regression test:** Simulate a worker error with a pending job; assert the caller settles and the pending map is empty.
+
+## 14. Move expensive BVH creation off the render path
+
+**Files:** `assets/bvh.js`, worker code, `app.js`
+
+The first query of a heavy mesh builds its BVH synchronously. An isolated 65,024-triangle build took roughly 225–280 ms, enough to cause a visible freeze.
+
+**Fix:** Queue BVH construction when heavy geometry is attached, build it in a worker, and use normal Three.js raycasts until the worker result arrives. Share BVHs for shared immutable geometry. Add cancellation when geometry is disposed or superseded.
+
+**Acceptance measure:** First collision/pick on a newly loaded heavy asset must not produce a long main-thread task. Record BVH build milliseconds, queue depth, and fallback-raycast count.
+
+## 15. Fix bridge transport/runtime parity before optimizing both paths
+
+**Files:** `package.json`, `bridge.py`, `bridge.js`, documentation/tests
+
+`npm start` runs `bridge.js`, while the reviewed Python path is `bridge.py`. They do not currently expose identical asset routes or texture-format behaviour. For example, the Node router does not pass edge/format texture parameters through in the reviewed version.
+
+**Decision required before major bridge work:** Either declare Python the supported runtime and remove/document the Node path as experimental, or create route/response parity tests and maintain both implementations. Do not claim a Python bridge optimization improves `npm start` until this is settled.
+
+## Security and reliability follow-ups
+
+- Select `HTTPSConnection` for `https` capability URLs in `bridge.py`; it currently chooses port 443 but uses `HTTPConnection` in texture and voice paths.
+- Preserve existing query parameters when adding `texture_id` or mesh IDs to capability URLs.
+- Replace global `LAST_LOGGED_IN_SESSION` asset selection with a per-client/session route. The global can use one user's capability URL to serve another user.
+- On a new browser login/reconnect, clear or explicitly revalidate old scene objects, terrain, and session state. Queue clearing alone does not remove already-rendered objects.
+- Make full-frame screenshots and multi-read `readPixels()` diagnostics explicit debug actions. GPU-to-CPU readbacks synchronize the pipeline and should not run during normal play.
+
+## Final validation checklist
+
+For each landed task:
+
+1. Add the focused regression test before or with the fix.
+2. Run the focused test, then `npm test` and `python3 -m unittest discover -s tests -v` as applicable.
+3. Run `graphify update .` after code changes to keep the project graph current.
+4. Perform a manual browser soak test: login, move across draw-distance boundaries, change textures, enable/disable voice, reconnect, and inspect HUD cache/queue counters.
+5. Capture before/after measurements on the same scene and camera route: p50/p95/p99 frame time, draw calls, triangles, texture/geometry estimated bytes, cache evictions, queue depths, worker queue age, and long-task count.
+
+Do not use a lower frame time alone as proof of correctness. Confirm that texture upgrades arrive, objects survive cache pressure, collision still hits small scaled heavy meshes, and voice rejoin produces a fresh connection.

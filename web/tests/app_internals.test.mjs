@@ -33,9 +33,11 @@ test('evicted texture requeues when requested close-up', () => {
     activeTextureFetches: 6, downloadsPaused: false, textureFetchQueue: queue,
     textureQueueIndex: index, texIssued: 0, texCacheHits: 0,
     cacheStats: { texHit: 0, texMiss: 0 },
+    appliedAnisotropy: 4,
+    activeTextureControllers: new Set(), activeTextureTex: new Map(),
     fetchTextureImage: () => {},
   });
-  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue'].map(fn).join('\n'), c);
+  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c);
   for (let i = 0; i < 6; i++) c.loadTexture(`texture-${i}`, () => {}, 9);
   const t0 = cache.get('texture-0');
   assert.equal(t0.userData.reqState, 'deferred');
@@ -49,7 +51,55 @@ test('evicted texture requeues when requested close-up', () => {
   assert.equal(t0.userData.waiters.length, 2);
 });
 
-// #7 CPU: saturated pumps must not sort a queue that cannot move.
+// #NPC-top: an avatar bake arriving on saturated slots preempts the farthest
+// in-flight object fetch instead of waiting out a full turnover.
+test('avatar bake preempts farthest in-flight object fetch', () => {
+  const queue = [];
+  const cache = new Map();
+  const index = new Map();
+  const ctrls = new Set();
+  const texByCtl = new Map();
+  const c = vm.createContext({
+    THREE, textureEdgeForPriority, textureCache: cache,
+    MAX_CONCURRENT_TEXTURE_FETCHES: 1, MAX_QUEUED_TEXTURE_FETCHES: 1500,
+    activeTextureFetches: 1, downloadsPaused: false, textureFetchQueue: queue,
+    textureQueueIndex: index, texIssued: 0, texCacheHits: 0,
+    cacheStats: { texHit: 0, texMiss: 0 },
+    appliedAnisotropy: 4,
+    activeTextureControllers: ctrls, activeTextureTex: texByCtl,
+    fetchTextureImage: () => {},
+  });
+  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c);
+  // One object fetch in flight (priority 9), slots saturated.
+  const victimCtl = { aborted: false, abort() { this.aborted = true; } };
+  const victimTex = { userData: { priority: 9, ready: false, preempted: false } };
+  ctrls.add(victimCtl);
+  texByCtl.set(victimCtl, victimTex);
+  // NPC bake arrives at priority 1.
+  const bake = c.loadTexture('npc-bake-uuid', () => {}, 1);
+  assert.equal(victimCtl.aborted, true);
+  assert.equal(victimTex.userData.preempted, true);
+  assert.equal(bake.userData.reqState, 'queued');
+  // Fellow avatar fetches are never victims.
+  const ctrls2 = new Set();
+  const texByCtl2 = new Map();
+  const c2 = vm.createContext({
+    THREE, textureEdgeForPriority, textureCache: new Map(),
+    MAX_CONCURRENT_TEXTURE_FETCHES: 1, MAX_QUEUED_TEXTURE_FETCHES: 1500,
+    activeTextureFetches: 1, downloadsPaused: false, textureFetchQueue: [],
+    textureQueueIndex: new Map(), texIssued: 0, texCacheHits: 0,
+    cacheStats: { texHit: 0, texMiss: 0 },
+    appliedAnisotropy: 4,
+    activeTextureControllers: ctrls2, activeTextureTex: texByCtl2,
+    fetchTextureImage: () => {},
+  });
+  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c2);
+  const avCtl = { aborted: false, abort() { this.aborted = true; } };
+  texByCtl2.set(avCtl, { userData: { priority: 1, ready: false, preempted: false } });
+  ctrls2.add(avCtl);
+  c2.loadTexture('another-bake', () => {}, 1);
+  assert.equal(avCtl.aborted, false);
+});
 test('saturated enqueue does not sort without a free slot', () => {
   const queue = [];
   let sorts = 0;
@@ -65,9 +115,11 @@ test('saturated enqueue does not sort without a free slot', () => {
     activeTextureFetches: 6, downloadsPaused: false, textureFetchQueue: queue,
     textureQueueIndex: index, texIssued: 0, texCacheHits: 0,
     cacheStats: { texHit: 0, texMiss: 0 },
+    appliedAnisotropy: 4,
+    activeTextureControllers: new Set(), activeTextureTex: new Map(),
     fetchTextureImage: () => {},
   });
-  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue'].map(fn).join('\n'), c);
+  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c);
   for (let i = 0; i < 100; i++) c.loadTexture(`q-${i}`, () => {}, 9);
   assert.equal(sorts, 0);
 });

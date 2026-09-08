@@ -232,6 +232,8 @@
   <button class="tbtn" id="stand-btn">Stand</button>
   <button class="tbtn" id="clear-cache-btn" title="Wipe all downloaded geometry and textures">Clear Cache</button>
   <button class="tbtn" id="dl-pause-btn" title="Pause/resume texture & mesh downloads. Pausing aborts in-flight fetches (they resume where they stopped) so the window stays responsive.">⏸ Downloads</button>
+  <button class="tbtn" id="dl-resume-btn" style="display:none" title="Resume texture & mesh downloads exactly where they stopped.">▶ Resume</button>
+  <button class="tbtn" id="diag-copy-btn" title="Copy all parameters and measures to the clipboard as JSON — paste it back for diagnosis.">📋 Diag</button>
   <!-- Browser speech, not OpenSim voice: dictation fills the chat box (you
        still press Enter), and the reader speaks incoming chat aloud. -->
   <button class="tbtn" id="dictate-btn" title="Detta un messaggio in italiano; poi premi Invio per inviarlo">🎤 Detta</button>
@@ -293,6 +295,6 @@
 <div id="version-badge" style="position: absolute; top: 10px; right: 10px; font-size: 11px; color: #9bb; background: rgba(10,15,20,0.7); border: 1px solid rgba(100,160,200,0.25); padding: 4px 8px; border-radius: 4px; pointer-events: none; z-index: 100; font-family: monospace;">
 </div>
 
-  <script type="module" src="app.js?v=200.0"></script>
+  <script type="module" src="app.js?v=2.0.2"></script>
 </body>
 </html>

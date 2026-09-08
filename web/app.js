@@ -6,7 +6,8 @@ import { createTextureBlobStore } from './assets/idb_texture_store.js';
 import { buildTextureUrl, detectWebPSupport } from './assets/texture_format.js';
 import { estimateScreenPx, tinyVisibility } from './assets/screen_lod.js';
 import { filterPickRoots } from './assets/raycast_budget.js';
-import { intersectObjectsAccelerated, queueGeometryBVH, cancelGeometryBVH } from './assets/bvh.js';
+import { intersectObjectsAccelerated, queueGeometryBVH, cancelGeometryBVH, bvhBuildStats } from './assets/bvh.js';
+import { createGPUTimer } from './assets/gpu_timer.js';
 import { BenchRecorder, formatBenchSummary, BENCH_DEFAULT_SECONDS } from './assets/benchmark.js';
 import { spinStep, isSpinning } from './assets/object_spin.js';
 import { texAnimFrame, isTexAnimActive, texAnimFaceIndices } from './assets/texture_anim.js';
@@ -27,7 +28,7 @@ import { buildVolumePositions, finishVolumePositions, estimateVolumeTris } from 
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v200.0 (2026-09-08) - handover robustness: transport, material, queue, BVH, budgets';
+const APP_BUILD = 'v2.0.2 (2026-09-08) - sit facing, alt camera, gpu timer, diag copy';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -73,7 +74,13 @@ const SAFE_MODE = /[?&]safe=1/.test(location.search);
 // default; severe auto-rescue never re-enables shadows by itself.
 const SHADOWS_DEFAULT = /[?&]shadows=1/.test(location.search);
 
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+const renderer = new THREE.WebGLRenderer({
+  // ?noaa: skip MSAA. At 0.5 render scale on a weak GPU, multisample resolve
+  // alone can cost more than the whole scene draw — restart-only by nature
+  // (the drawing buffer is fixed at context creation).
+  antialias: !/[?&]noaa\b/.test(location.search),
+  powerPreference: 'high-performance',
+});
 renderer.setSize(window.innerWidth, window.innerHeight);
 const MAX_PIXEL_RATIO = Math.min(window.devicePixelRatio, 1.5);
 const MIN_PIXEL_RATIO = 0.75;
@@ -86,6 +93,11 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
 wrap.appendChild(renderer.domElement);
+// GPU wall-time, disjoint from the CPU milliseconds around renderer.render
+// (see assets/gpu_timer.js): unsupported contexts degrade to nulls and cost
+// nothing. Created here so every later frame can bracket the draw.
+let gpuTimer = null;
+try { gpuTimer = createGPUTimer(renderer.getContext()); } catch { gpuTimer = null; }
 
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
@@ -1003,6 +1015,14 @@ let haveLastTerse = false;
 // True while the sim has us parented to a seat prim (see the isSelf branch
 // of upsertObject): prediction and gravity stay off, the sim owns us.
 let selfSitting = false;
+// Seat-relative quaternions arrive like seat-relative positions (see the
+// isSelf branch): compose them with the seat's world orientation. Temps +
+// the last resolved sit orientation, which the frame loop renders while
+// seated instead of the stale walk yaw (that stomp is the 90°-off sit).
+const _seatWorldQ = new THREE.Quaternion();
+const _sitRelQ = new THREE.Quaternion();
+const selfSitQuat = new THREE.Quaternion();
+let haveSelfSitQuat = false;
 // Only a gross desync (teleport, region cross) justifies yanking the camera.
 // Anything smaller is absorbed by the floor rule below: hard-snapping on every
 // update fought the gravity integration and produced a ~4Hz vertical sawtooth
@@ -1101,12 +1121,34 @@ const textureQueueIndex = new Map(); // tex -> queue entry
 // is marked failed, so resume continues exactly where it stopped.
 let downloadsPaused = false;
 const activeTextureControllers = new Set(); // AbortControllers of in-flight texture fetches
+const activeTextureTex = new Map(); // AbortController -> THREE.Texture (victim lookup for avatar preempt)
 const TEXTURE_FETCH_TIMEOUT_MS = 30000; // a stalled response must never hold one of the 6 slots forever
 const pausedMeshRetries = []; // {mesh, meshId, scale, textureIds} skipped while paused
+function paintDownloadsButton(paused) {
+  const btn = document.getElementById('dl-pause-btn');
+  if (btn) {
+    btn.textContent = paused ? '▶ Downloads' : '⏸ Downloads';
+    // Instant health signal on the button itself: green = flowing, amber = held.
+    btn.style.color = paused ? '#ffb020' : '#3ddc84';
+    btn.style.borderColor = paused ? 'rgba(255,176,32,0.5)' : 'rgba(61,220,132,0.5)';
+  }
+  // Dedicated resume button: visible only while held, so recovery is one
+  // obvious tap instead of re-reading a toggled label.
+  const resume = document.getElementById('dl-resume-btn');
+  if (resume) {
+    resume.style.display = paused ? '' : 'none';
+    if (paused) {
+      resume.style.color = '#3ddc84';
+      resume.style.borderColor = 'rgba(61,220,132,0.5)';
+    }
+  }
+}
+
 function setDownloadsPaused(v) {
   downloadsPaused = v;
-  const btn = document.getElementById('dl-pause-btn');
-  if (btn) btn.textContent = v ? '▶ Downloads' : '⏸ Downloads';
+  // Paint first, synchronously, so the click reads instantly even if the
+  // abort/retry work below takes a moment.
+  paintDownloadsButton(v);
   if (v) {
     // Abort in-flight texture fetches; each catch below re-queues its entry.
     for (const ctl of activeTextureControllers) { try { ctl.abort(); } catch {} }
@@ -1141,6 +1183,10 @@ function queryBudgetMiB(name, def) {
 }
 const TEX_BUDGET_BYTES = queryBudgetMiB('texBudgetMiB', 256) * 1048576;
 const GEO_BUDGET_BYTES = queryBudgetMiB('geoBudgetMiB', 128) * 1048576;
+// Live anisotropy target, driven by updateShedLevel (4x healthy, 1x shed).
+// New textures are born at the target; existing ones migrate via the
+// deferred queue so the transition never hitches.
+let appliedAnisotropy = 4;
 const cacheStats = { texBytes: 0, texHit: 0, texMiss: 0, texEvict: 0, texFailedEvict: 0,
                      geoBytes: 0, geoEvict: 0, geoFailedEvict: 0 };
 function textureEstBytes(tex, edge) {
@@ -1211,7 +1257,7 @@ function loadTexture(textureId, onReady, priority = 9) {
     tex = new THREE.Texture();
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-    tex.anisotropy = 4;
+    tex.anisotropy = appliedAnisotropy;
     // The image is an ImageBitmap, and WebGL ignores UNPACK_FLIP_Y for those
     // (three.js documents it: Texture.flipY has no effect on ImageBitmap).
     // Leaving the default `true` here meant the row order was decided by the
@@ -1259,7 +1305,42 @@ function loadTexture(textureId, onReady, priority = 9) {
     if (tex.userData.ready) onReady(tex);
     else tex.userData.waiters.push(onReady);
   }
+  // Avatar clothing at the very top: a bake (self 0, NPC/other 1) arriving
+  // while all six slots are busy with object fetches takes one slot by force
+  // instead of waiting out a full turnover behind the scenery.
+  if (priority <= 1 && !tex.userData.ready && !tex.userData.failed && !downloadsPaused) {
+    preemptTextureSlotFor(tex, priority);
+  }
   return tex;
+}
+
+// Abort the farthest in-flight OBJECT fetch to free a slot for an avatar
+// bake. Only unready, lower-priority (numerically larger) fetches are
+// eligible — upgrades (ready textures showing their old image meanwhile) and
+// fellow avatar fetches are never victims. The victim parks at the front of
+// the queue with its attempt intact, so nothing is lost or double-counted.
+function preemptTextureSlotFor(tex, priority) {
+  if (activeTextureFetches < MAX_CONCURRENT_TEXTURE_FETCHES) return;
+  let victimCtl = null, victimTex = null, victimPrio = -Infinity;
+  // Eligibility first: only preempt when a strictly worse fetch holds a slot.
+  for (const [ctl, t] of activeTextureTex) {
+    if (!t || t === tex) continue;
+    try {
+      if (t.userData.ready || t.userData.preempted) continue;
+      const p = t.userData.priority ?? 9;
+      if (p > priority && p > victimPrio) { victimPrio = p; victimCtl = ctl; victimTex = t; }
+    } catch {}
+  }
+  // Re-scan guard: the map may hold a controller whose fetch already settled
+  // (its catch/finally runs a microtask later). Abort is still safe — a
+  // settled fetch's abort is a no-op — but skip flagging twice.
+  if (!victimCtl || !victimTex || victimTex.userData.preempted) return;
+  try {
+    victimTex.userData.preempted = true;
+    victimCtl.abort();
+  } catch {
+    try { victimTex.userData.preempted = false; } catch {}
+  }
 }
 
 // Texture upgrade poke for the cull pass: re-asks a visible mesh's maps at
@@ -1502,6 +1583,9 @@ function applyTextureUpload(tex, bitmap, edge) {
 // Evict only UNUSED textures: still loading, awaited, upgrading, or referenced
 // by a live material never lose their pixels. IndexedDB stays the reload
 // cache; this bounds live GPU/CPU only. LRU via textureCache insertion order.
+// Time-boxed with exact resume (see the 50ms rule below): over budget with
+// thousands of entries the scan itself must not become the hitch.
+let textureBudgetCursor = null;
 function liveTextureIds() {
   const used = new Set();
   try {
@@ -1524,13 +1608,22 @@ function liveTextureIds() {
   return used;
 }
 
-function enforceTextureBudget() {
-  if (cacheStats.texBytes <= TEX_BUDGET_BYTES) return;
+function enforceTextureBudget(budgetMs = 4) {
+  if (cacheStats.texBytes <= TEX_BUDGET_BYTES) { textureBudgetCursor = null; return; }
+  const t0 = performance.now();
   const used = liveTextureIds();
-  for (const [tid, tex] of textureCache) {
-    if (cacheStats.texBytes <= TEX_BUDGET_BYTES) break;
+  // Snapshot the key order once per pass: deletions during eviction are safe
+  // under iteration, but the cursor resume needs a stable list so no entry
+  // is skipped or evicted twice after a yield.
+  if (!textureBudgetCursor) textureBudgetCursor = { keys: Array.from(textureCache.keys()), i: 0 };
+  const cursor = textureBudgetCursor;
+  for (; cursor.i < cursor.keys.length; cursor.i++) {
+    if (cacheStats.texBytes <= TEX_BUDGET_BYTES) { textureBudgetCursor = null; break; }
+    const tid = cursor.keys[cursor.i];
+    const tex = textureCache.get(tid);
+    if (!tex) continue;
     try {
-      if (!tex || !tex.userData || !tex.userData.ready) continue;
+      if (!tex.userData || !tex.userData.ready) continue;
       if ((tex.userData.waiters && tex.userData.waiters.length) || tex.userData.upgrading) continue;
       if (used.has(tid)) continue;
       // Free clones first, then the texture, then the source bitmap.
@@ -1543,21 +1636,36 @@ function enforceTextureBudget() {
       textureCache.delete(tid);
       cacheStats.texEvict++;
     } catch {}
+    if (performance.now() - t0 > budgetMs) {
+      // Yield: resume at the next key on a later frame, never from scratch.
+      cursor.i++;
+      try { deferFrameWork(() => enforceTextureBudget(budgetMs)); } catch {}
+      return;
+    }
   }
+  if (cursor.i >= cursor.keys.length) textureBudgetCursor = null;
   if (cacheStats.texBytes > TEX_BUDGET_BYTES) cacheStats.texFailedEvict++;
 }
 
 // Sculpt geometry budget: same LRU shape, keyed on estimated attribute bytes.
-// Only geometry no live mesh references is evicted.
-function enforceSculptBudget() {
-  if (cacheStats.geoBytes <= GEO_BUDGET_BYTES) return;
+// Only geometry no live mesh references is evicted. Same time-boxed exact
+// resume as the texture budget above.
+let sculptBudgetCursor = null;
+function enforceSculptBudget(budgetMs = 4) {
+  if (cacheStats.geoBytes <= GEO_BUDGET_BYTES) { sculptBudgetCursor = null; return; }
+  const t0 = performance.now();
   let live = null;
   try {
     live = new Set();
     for (const [, mesh] of objectMeshes) if (mesh && mesh.geometry) live.add(mesh.geometry);
   } catch {}
-  for (const [key, geo] of sculptGeoCache) {
-    if (cacheStats.geoBytes <= GEO_BUDGET_BYTES) break;
+  if (!sculptBudgetCursor) sculptBudgetCursor = { keys: Array.from(sculptGeoCache.keys()), i: 0 };
+  const cursor = sculptBudgetCursor;
+  for (; cursor.i < cursor.keys.length; cursor.i++) {
+    if (cacheStats.geoBytes <= GEO_BUDGET_BYTES) { sculptBudgetCursor = null; break; }
+    const key = cursor.keys[cursor.i];
+    const geo = sculptGeoCache.get(key);
+    if (!geo) continue;
     try {
       if (live && live.has(geo)) continue;
       // Cloned copies keep rendering; only the cached template is dropped.
@@ -1568,7 +1676,13 @@ function enforceSculptBudget() {
       cacheStats.geoBytes -= eb;
       cacheStats.geoEvict++;
     } catch {}
+    if (performance.now() - t0 > budgetMs) {
+      cursor.i++;
+      try { deferFrameWork(() => enforceSculptBudget(budgetMs)); } catch {}
+      return;
+    }
   }
+  if (cursor.i >= cursor.keys.length) sculptBudgetCursor = null;
   if (cacheStats.geoBytes > GEO_BUDGET_BYTES) cacheStats.geoFailedEvict++;
 }
 function drainTextureUploads() {
@@ -1620,6 +1734,7 @@ function finishTextureDecode(tex, bitmap, edge) {
 function fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, url) {
   const ctl = new AbortController();
   activeTextureControllers.add(ctl);
+  activeTextureTex.set(ctl, tex);
   const timer = setTimeout(() => { try { ctl.abort(); } catch {} }, TEXTURE_FETCH_TIMEOUT_MS);
   fetch(url, { signal: ctl.signal }).then((resp) => {
     if (!resp.ok) throw new Error(String(resp.status));
@@ -1630,6 +1745,7 @@ function fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, u
     // Fetch done: release the timeout + controller (decode runs async after).
     clearTimeout(timer);
     activeTextureControllers.delete(ctl);
+    activeTextureTex.delete(ctl);
     // Persist for reloads; fire-and-forget (quota errors resolve, not reject,
     // per the store contract).
     textureBlobStore.put(textureId, edge, format, { blob, contentType });
@@ -1637,8 +1753,21 @@ function fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, u
   }).catch((err) => {
     clearTimeout(timer);
     activeTextureControllers.delete(ctl);
+    activeTextureTex.delete(ctl);
     activeTextureFetches--;
     if (isUpgrade) tex.userData.upgrading = false;
+    // Preempted for an avatar bake (see preemptTextureSlotFor): not a failure
+    // and not a pause — park at the FRONT with the same attempt so it goes
+    // next, waiters and priority intact.
+    if (err && err.name === 'AbortError' && tex.userData.preempted) {
+      tex.userData.preempted = false;
+      const entry = { textureId, tex, attempt, priority: tex.userData.priority ?? 9, edge };
+      textureFetchQueue.unshift(entry);
+      textureQueueIndex.set(tex, entry);
+      try { tex.userData.reqState = 'queued'; } catch {}
+      pumpTextureFetchQueue();
+      return;
+    }
     // Pause-abort is not a failure: park the entry back at the FRONT of the
     // queue so resume continues with this texture first. Same texture object
     // and waiters, no retry counted, nothing marked failed.
@@ -2920,8 +3049,21 @@ function updateHudStats() {
     else if (peakMs >= 60 || avgMs >= 30) { loadColor = '#ffd166'; loadWord = 'busy'; }
     const loadDot = `<span title="frame ${avgMs.toFixed(0)}ms avg, ${peakMs.toFixed(0)}ms peak (${loadWord}, shed ${shedLevel})" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${loadColor};margin-right:4px;vertical-align:baseline;"></span>`;
     const fps = avgMs > 0 ? Math.round(1000 / avgMs) : 0;
+    // Top CPU consumer hint: the single phase eating the most frame time, so
+    // a yellowing light names its cause instead of just changing colour.
+    let topPhase = null;
+    try {
+      let topMs = -1;
+      for (const k of ['message', 'collision', 'pick', 'spin', 'texanim', 'anim', 'render', 'cull']) {
+        const v = perfStats[k];
+        if (typeof v === 'number' && v > topMs) { topMs = v; topPhase = { name: k, ms: v }; }
+      }
+    } catch {}
+    const topHint = topPhase && topPhase.ms >= 1
+      ? ` <span style="color:#ffd166;" title="hottest frame phase: msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms">top:${topPhase.name} ${topPhase.ms.toFixed(1)}ms</span>`
+      : '';
     const fetching = ` &nbsp;|&nbsp; <b>Load:</b> ${loadDot}${avgMs.toFixed(0)}ms` +
-      ` <span style="color:#8fb;" title="frames per second from the same average">(${fps}fps)</span>` +
+      ` <span style="color:#8fb;" title="frames per second from the same average">(${fps}fps)</span>` + topHint +
       ` &nbsp;|&nbsp; <b>Tex:</b> ${texSettled}/${texIssued}` +
       ` <span style="color:#8fb;" title="wire bytes + IndexedDB hits">(${(texBytes / 1048576).toFixed(1)}MB${texIdbHits ? `, idb:${texIdbHits}` : ''})</span>` +
       ` &nbsp;|&nbsp; <b>Mesh:</b> ${meshSettled}/${meshIssued}` +
@@ -2950,6 +3092,10 @@ function updateHudStats() {
                  texBytes: Math.round(cacheStats.texBytes), texEvict: cacheStats.texEvict,
                  texFailedEvict: cacheStats.texFailedEvict, geoBytes: Math.round(cacheStats.geoBytes),
                  geoEvict: cacheStats.geoEvict, mem,
+                 draws: renderer.info.render.calls, tris: renderer.info.render.triangles,
+                 pixelRatio: +renderPixelRatio.toFixed(2),
+                 gpuMs: (gpuTimer && typeof gpuTimer.state.gpuMs === 'number') ? +gpuTimer.state.gpuMs.toFixed(1) : null,
+                 gpuDisjoint: gpuTimer ? gpuTimer.state.disjoint : null,
                  phases },
       }) });
     }
@@ -2961,6 +3107,12 @@ function updateHudStats() {
     const cachePct = texReq > 0 ? Math.round(texCacheHits / texReq * 100) : 100;
     const renderInfo = { offPct, cachePct };
     const gpu = renderer.info.render;
+    let gpuPart = '';
+    try {
+      const gm = gpuTimer && gpuTimer.state.gpuMs;
+      if (typeof gm === 'number') gpuPart = ` <span style="color:#8fb;" title="GPU wall-time (disjoint timer, async); CPU submit time is the draw figure in the Load line">gpu ${gm.toFixed(1)}ms</span>`;
+      else if (gpuTimer && !gpuTimer.state.supported) gpuPart = ` <span style="color:#666;" title="GPU timing unsupported on this context (no disjoint-timer extension)">gpu n/a</span>`;
+    } catch {}
     const cpu = `msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / ` +
       `pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms`;
     const ri = document.getElementById('hud-render');
@@ -2970,7 +3122,7 @@ function updateHudStats() {
         ` &nbsp; <span style="color:#3ddc84;">+${lastTickIn} in</span>` +
         ` <span style="color:#ffb020;">−${lastTickOut} out</span>` +
         ` <span style="color:#8fb;" title="cumulative since login">tot +${renderEntered}/-${renderExited}</span>` +
-        ` <span title="${cpu}"> · ${gpu.calls} draws / ${(gpu.triangles / 1000).toFixed(0)}k tris / ${renderPixelRatio.toFixed(2)}×</span>`;
+        ` <span title="${cpu}"> · ${gpu.calls} draws / ${(gpu.triangles / 1000).toFixed(0)}k tris / ${renderPixelRatio.toFixed(2)}×</span>${gpuPart}`;
     }
     const simClock = formatSimClock();
     const clockPart = simClock ? ` &nbsp;|&nbsp; <b>Time:</b> <span style="color:#ffe08a;">${simClock}</span>` : '';
@@ -4981,7 +5133,20 @@ function upsertObject(msg) {
       if (seat) {
         seat.updateWorldMatrix(true, false);
         serverPos = seat.localToWorld(serverPos);
+        // Same frame problem as position had: the sit rotation is
+        // seat-relative too. Compose it now; the frame loop renders it while
+        // seated (see selfAvatarMesh facing below).
+        if (msg.rot) {
+          _sitRelQ.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
+          seat.getWorldQuaternion(_seatWorldQ);
+          selfSitQuat.copy(_seatWorldQ).multiply(_sitRelQ);
+          haveSelfSitQuat = true;
+        }
+      } else {
+        haveSelfSitQuat = false;
       }
+    } else {
+      haveSelfSitQuat = false;
     }
     if (!flying) {
       worldFloorY = serverPos.y - 0.8;
@@ -5229,13 +5394,26 @@ function upsertObject(msg) {
     pendingChildren.get(msg.parentId).add(msg.localId);
   }
 
+  // Seated avatars arrive seat-relative (position AND rotation): resolve
+  // both through the seat, mirroring the self branch in upsertObject. A raw
+  // seat-relative quaternion applied as world facing is off by the seat's own
+  // yaw — typically a chair turned 90° to its table.
+  const seatedParent = (isAvatar && msg.parentId) ? objectMeshes.get(msg.parentId) : null;
+  if (seatedParent) seatedParent.updateWorldMatrix(true, false);
   const pos = simToThree(msg.pos);
+  if (seatedParent) seatedParent.localToWorld(pos); // seat-relative -> world
   if (isAvatar) {
     pos.y -= 0.8;
   }
   mesh.position.copy(pos);
   if (msg.rot) {
-    mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
+    if (seatedParent) {
+      _sitRelQ.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
+      seatedParent.getWorldQuaternion(_seatWorldQ);
+      mesh.quaternion.copy(_seatWorldQ).multiply(_sitRelQ);
+    } else {
+      mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
+    }
   }
   updateInstancedPlacement(msg.localId, mesh, msg.pos);
 
@@ -7398,18 +7576,43 @@ renderer.domElement.addEventListener('contextmenu', (e) => {
   }
 });
 let mouseDragStartRot = null;
+// Alt focus point (world): Alt+mousedown focuses the pointed object and the
+// drag orbits around it instead of the avatar — SL-style. Null = avatar.
+// Cleared on release so the view always comes home by itself.
+let altFocus = null;
+function pickFocusPoint() {
+  try {
+    tpRaycaster.setFromCamera(mouseUV, camera);
+    tpRaycaster.far = Infinity;
+    const hits = intersectObjectsAccelerated(tpRaycaster, pickRoots, true);
+    for (const h of hits) {
+      let o = h.object;
+      while (o && !pickLocalId.has(o)) o = o.parent;
+      if (o && o.visible !== false) return h.point.clone();
+    }
+    if (hits.length) return hits[0].point.clone();
+  } catch {}
+  return null;
+}
 renderer.domElement.addEventListener('mousedown', (e) => {
   if (e.button === 0) { mouseState.left = true; e.preventDefault(); }
   else if (e.button === 2) { mouseState.right = true; e.preventDefault(); }
-  mouseDragStartRot = { yaw: yawEuler, pitch: pitchEuler };
-  if (loggedIn) renderer.domElement.requestPointerLock();
+  mouseDragStartRot = { yaw: yawEuler, pitch: pitchEuler, alt: e.altKey };
+  // Alt-drive is free camera (orbit/zoom below): it must not move the avatar,
+  // touch anything, or take pointer lock. Alt+press also focuses the pointed
+  // object so the drag orbits around it; empty sky = orbit the avatar.
+  if (e.altKey) altFocus = pickFocusPoint();
+  if (loggedIn && !e.altKey) renderer.domElement.requestPointerLock();
 });
 window.addEventListener('mouseup', (e) => {
   if (e.button === 0) mouseState.left = false;
   else if (e.button === 2) mouseState.right = false;
+  // Focus was only ever for the Alt-drive in progress: come home to the avatar.
+  altFocus = null;
 
   const rotDist = mouseDragStartRot ? Math.abs(yawEuler - mouseDragStartRot.yaw) + Math.abs(pitchEuler - mouseDragStartRot.pitch) : 100;
-  if (rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
+  const altDrive = (mouseDragStartRot && mouseDragStartRot.alt) || e.altKey;
+  if (!altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
     raycaster.setFromCamera(mouseUV, camera);
     raycaster.far = TOUCH_RANGE;
     const hits = raycaster.intersectObjects(pickRoots, true);
@@ -7426,6 +7629,14 @@ window.addEventListener('mouseup', (e) => {
 
 document.addEventListener('mousemove', (e) => {
   if (document.pointerLockElement !== renderer.domElement && !mouseState.left && !mouseState.right) return;
+  // SL-style free camera: Alt+Ctrl+drag dollies (vertical), Alt+drag orbits.
+  // Alt-drive never touches movement keys or touch state by construction.
+  if (e.altKey && e.ctrlKey && (mouseState.left || mouseState.right)) {
+    camDistance *= Math.exp(e.movementY * 0.003);
+    camDistance = Math.max(2.0, Math.min(30, camDistance));
+    pickDirty = true;
+    return;
+  }
   yawEuler -= e.movementX * 0.0025;
   pitchEuler -= e.movementY * 0.0025;
   pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler));
@@ -7474,6 +7685,7 @@ window.addEventListener('keydown', (e) => {
     case 'Space': setMoveKey('space', true); if (!flying) jumpRequested = true; e.preventDefault(); break;
     case 'PageUp': case 'Numpad9': setMoveKey('space', true); if (!flying) setFlying(true); e.preventDefault(); break;
     case 'ShiftLeft': case 'ShiftRight': setMoveKey('shift', true); e.preventDefault(); break;
+    case 'AltLeft': case 'AltRight': altFocus = null; break;
     case 'PageDown': case 'Numpad3': setMoveKey('pgdn', true); e.preventDefault(); break;
     case 'KeyF': setFlying(!flying); break;
     case 'KeyC': toggleWireframe(scene); e.preventDefault(); break;
@@ -7481,7 +7693,7 @@ window.addEventListener('keydown', (e) => {
     case 'KeyT': if (selectedLocalId != null) touchObject(selectedLocalId); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
     case 'KeyE': if (selectedLocalId != null) touchObject(selectedLocalId); break;
-    case 'Escape': send({ type: 'stand' }); document.exitPointerLock(); break;
+    case 'Escape': send({ type: 'stand' }); document.exitPointerLock(); resetCameraView(); break;
     case 'Home': case 'Numpad7': cameraMode = 'front'; break;
     case 'End': case 'Numpad1': cameraMode = 'rear'; break;
     case 'F9': toggleBenchmark(); e.preventDefault(); break;
@@ -7495,6 +7707,7 @@ window.addEventListener('keyup', (e) => {
     case 'KeyD': case 'ArrowRight': setMoveKey('d', false); break;
     case 'Space': case 'PageUp': case 'Numpad9': setMoveKey('space', false); break;
     case 'ShiftLeft': case 'ShiftRight': setMoveKey('shift', false); break;
+    case 'AltLeft': case 'AltRight': altFocus = null; break;
     case 'PageDown': case 'Numpad3': setMoveKey('pgdn', false); break;
   }
 });
@@ -7527,6 +7740,80 @@ document.addEventListener('pointerlockchange', () => {
 });
 document.getElementById('stand-btn').addEventListener('click', () => send({ type: 'stand' }));
 document.getElementById('dl-pause-btn')?.addEventListener('click', () => setDownloadsPaused(!downloadsPaused));
+document.getElementById('dl-resume-btn')?.addEventListener('click', () => setDownloadsPaused(false));
+// 📋 Diag: snapshot every parameter and measure into one JSON blob on the
+// clipboard, so a pasted report carries the full picture (build, load,
+// phases, GPU, caches, queues, scene, camera, settings) with no screenshots.
+function collectDiagJson() {
+  const q = (name) => { try { return new URLSearchParams(location.search).get(name); } catch { return null; } };
+  const phaseAvg = {};
+  try { for (const k of Object.keys(perfStats)) phaseAvg[k] = +Number(perfStats[k]).toFixed(2); } catch {}
+  const gpu = { ms: null, disjoint: 0, supported: false };
+  try {
+    if (gpuTimer) {
+      gpu.supported = !!gpuTimer.state.supported;
+      gpu.ms = typeof gpuTimer.state.gpuMs === 'number' ? +gpuTimer.state.gpuMs.toFixed(1) : null;
+      gpu.disjoint = gpuTimer.state.disjoint | 0;
+    }
+  } catch {}
+  let draws = 0, tris = 0;
+  try { draws = renderer.info.render.calls; tris = renderer.info.render.triangles; } catch {}
+  let workerQueues = {};
+  try {
+    const oldest = (m) => {
+      let o = 0;
+      const now = performance.now();
+      for (const [, job] of m) if (job && typeof job.enqueuedAt === 'number') o = Math.max(o, now - job.enqueuedAt);
+      return +o.toFixed(0);
+    };
+    workerQueues = {
+      mesh: { depth: meshWorkerPending.size, oldestMs: oldest(meshWorkerPending) },
+      sculpt: { depth: sculptWorkerPending.size, oldestMs: oldest(sculptWorkerPending) },
+      volume: { depth: volumeWorkerPending.size, oldestMs: oldest(volumeWorkerPending) },
+    };
+  } catch {}
+  return {
+    build: APP_BUILD,
+    url: String(location.href).split('?')[0],
+    query: { noaa: q('noaa'), texBudgetMiB: q('texBudgetMiB'), geoBudgetMiB: q('geoBudgetMiB'), safe: q('safe'), shadows: q('shadows'), noinstancing: q('noinstancing'), novolume: q('novolume') },
+    load: { avgMs: +loadAvgMs.toFixed(1), peakMs: +loadPeakMs.toFixed(0), fps: loadAvgMs > 0 ? Math.round(1000 / loadAvgMs) : 0, shedLevel, shadowsShed },
+    phases: phaseAvg,
+    render: { draws, tris, pixelRatio: +renderPixelRatio.toFixed(2), gpu },
+    tex: { issued: texIssued, settled: texSettled, cacheHits: texCacheHits, idbHits: texIdbHits, queue: textureFetchQueue.length, inFlight: activeTextureFetches, uploadsPending: pendingTextureUploads.length - drainTextureUploadHead, estBytes: Math.round(cacheStats.texBytes), budgetBytes: TEX_BUDGET_BYTES, evicted: cacheStats.texEvict, failedEvict: cacheStats.texFailedEvict, hit: cacheStats.texHit, miss: cacheStats.texMiss },
+    geo: { meshIssued, meshSettled, sculptPending: pendingSculptFetches.size, estBytes: Math.round(cacheStats.geoBytes), budgetBytes: GEO_BUDGET_BYTES, evicted: cacheStats.geoEvict, failedEvict: cacheStats.geoFailedEvict, bvhBuildMs: Math.round((bvhBuildStats && bvhBuildStats.buildMs) || 0), bvhFallback: (bvhBuildStats && bvhBuildStats.fallback) || 0 },
+    workers: workerQueues,
+    scene: { objects: objectMeshes.size, objCount: _objCount, avatars: _avatarCount, region: currentRegionName, drawDistance: DRAW_DISTANCE, particles: particleSystems.size },
+    player: { pos: playerPos.toArray().map((n) => +n.toFixed(2)), yaw: +yawEuler.toFixed(2), pitch: +pitchEuler.toFixed(2), flying, sitting: selfSitting, camDistance: +camDistance.toFixed(2), cameraMode, camPos: camera.position.toArray().map((n) => +n.toFixed(2)), drift: haveServerPos ? +playerPos.distanceTo(serverPlayerPos).toFixed(2) : null, exposure: +renderer.toneMappingExposure.toFixed(2) },
+    downloadsPaused,
+    // Backlogs and interaction state: a red frame with deep queues is a
+    // different animal from one with empty queues (download/CPU vs GPU).
+    queues: { msg: msgQueue.length, deferred: deferredFrameWork.length - deferredFrameHead, propReqs: requestedObjectProperties.size },
+    voice: (() => { try { return voiceClient ? { state: voiceClient.state, peers: voiceClient.getPeers().length } : null; } catch { return null; } })(),
+    selected: selectedLocalId,
+    collision: { disabled: collisionDisabled },
+  };
+}
+async function copyDiagToClipboard() {
+  const text = JSON.stringify(collectDiagJson(), null, 1);
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Clipboard API needs a secure context + permission: fall back to the
+    // classic hidden-textarea execCommand path.
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch {}
+    ta.remove();
+  }
+  try { addChatLine('System', 'Diag copied to clipboard — paste it back for analysis.'); } catch {}
+}
+document.getElementById('diag-copy-btn')?.addEventListener('click', copyDiagToClipboard);
+// Initial paint: green/flowing from the first frame, not after the first click.
+try { paintDownloadsButton(false); } catch {}
 document.getElementById('clear-cache-btn').addEventListener('click', async () => {
   if (confirm('Clear all downloaded geometry and reload the page?')) {
     try {
@@ -7767,6 +8054,17 @@ const EYE_HEIGHT = 1.62;
 // noticeably further back (4.8m), which alongside the too-wide FOV made the
 // world read as smaller/more distant than in the real client.
 let camDistance = 3.34;
+const CAM_DISTANCE_DEFAULT = 3.34;
+// Restore the default third-person view: rear boom, level pitch, default
+// distance. Yaw is deliberately kept — it's the direction of travel, and
+// resetting it would face the avatar somewhere arbitrary.
+function resetCameraView() {
+  cameraMode = 'rear';
+  pitchEuler = 0;
+  camDistance = CAM_DISTANCE_DEFAULT;
+  altFocus = null;
+  pickDirty = true;
+}
 document.addEventListener('wheel', (e) => {
   if (cameraMode !== 'rear') return;
   camDistance += e.deltaY * 0.005;
@@ -7899,6 +8197,28 @@ function updateShedLevel(dt) {
   } else {
     shadowRecoverT = 0;
   }
+  // Adaptive anisotropy: 4x filtering is pure GPU fill cost per textured
+  // pixel. Under shed the scene is fill-bound, so drop live textures to 1x
+  // (bilinear) and restore on recovery. Re-uploads are chunked through the
+  // deferred queue so the transition itself never hitches; new textures are
+  // created at the current target (see loadTexture).
+  try {
+    const wantAniso = shedLevel >= 2 ? 1 : 4;
+    if (wantAniso !== appliedAnisotropy) {
+      appliedAnisotropy = wantAniso;
+      for (const [, tex] of textureCache) {
+        if (!tex || tex.anisotropy === wantAniso) continue;
+        const t = tex;
+        deferFrameWork(() => {
+          try {
+            if (t.anisotropy === wantAniso) return;
+            t.anisotropy = wantAniso;
+            t.needsUpdate = true;
+          } catch {}
+        });
+      }
+    }
+  } catch {}
 }
 
 // Non-avatar prims aren't otherwise touched every frame (they just sit where
@@ -8126,13 +8446,20 @@ function sendSceneDiag() {
   for (const [lid, st] of objectState) {
     if (!st.isAvatar) continue;
     const m = objectMeshes.get(lid);
-    avatars.push(hot ? { lid, kids: m ? m.children.length : 0 } : {
+    // Mesh/visibility/readiness are map lookups only (no scene or vertex
+    // walks), so they report even when hot: an invisible or bodiless avatar
+    // must never hide behind the lightness gate. The geometry walks below
+    // (children sizes, worn skinning state) stay gated.
+    const base = {
       lid, name: `${st.firstName || ''} ${st.lastName || ''}`.trim() || null,
       mesh: !!m, vis: m ? m.visible : null, rdy: m ? !!m.userData.ready : null,
       kids: m ? m.children.length : 0,
+      err: m ? (m.userData.bodyError || null) : null,
+      inScene: m ? m.parent === scene : null,
+    };
+    avatars.push(hot ? base : Object.assign(base, {
       // Attachments hang off the avatar group; a giant one is the usual
       // culprit behind "there's a huge hair wrapped around everything".
-      err: m ? (m.userData.bodyError || null) : null,
       children: m ? m.children.map(c => ({
         t: c.type, ws: meshWorldScale(c), geo: c.geometry ? c.geometry.type : null,
         n: c.geometry && c.geometry.attributes.position ? c.geometry.attributes.position.count : 0,
@@ -8151,7 +8478,7 @@ function sendSceneDiag() {
       // which is the only view that says whether an attachment arrived at
       // all, and separately whether the viewer managed to skin it.
       worn: wornReport(lid),
-    });
+    }));
   }
   // Whatever is physically biggest -- the thing that would swallow the view.
   // Skipped when hot (full meshWorldScale walk over the scene).
@@ -8715,8 +9042,18 @@ function animate() {
       verticalVel -= GRAVITY * dt;
       playerPos.y += verticalVel * dt;
       if (playerPos.y <= groundY) {
-        playerPos.y = groundY;
-        verticalVel = 0;
+        if (!isMoving && !flying && !selfSitting && verticalVel <= 0
+            && groundY - playerPos.y < NEAR_FLOOR_EPS) {
+          // Standing rest: a sub-5cm ground lift is floor-probe/server-Y
+          // estimation hunting (5Hz probe flip-flop, 10Hz server steps), not
+          // motion. Snapping to it every frame is the standing bob — the
+          // display lerp can only soften it, not remove it. Hold position,
+          // stay grounded. Jumps (verticalVel > 0) and walking bypass this.
+          verticalVel = 0;
+        } else {
+          playerPos.y = groundY;
+          verticalVel = 0;
+        }
       }
     }
 
@@ -8731,7 +9068,10 @@ function animate() {
     } else {
       selfDisplayPos.lerp(playerPos, 1 - Math.exp(-dt * 12));
     }
-    selfAvatarMesh.rotation.y = yawEuler;
+    // While seated the sim owns our facing (sit rotation); rendering the
+    // stale walk yaw instead is the 90°-off sit. Standing/flying keep yaw.
+    if (selfSitting && haveSelfSitQuat) selfAvatarMesh.quaternion.copy(selfSitQuat);
+    else selfAvatarMesh.rotation.y = yawEuler;
     // The mesh and tag follow the smoothed position so 10Hz server steps
     // never read as bobbing.
     selfAvatarMesh.position.copy(selfDisplayPos);
@@ -8772,8 +9112,11 @@ function animate() {
       const faceOffset = _animCamOff.set(0, 0, -1).applyEuler(_animEulerYaw.set(0, yawEuler, 0)).multiplyScalar(FRONT_DISTANCE);
       camera.position.copy(smoothLook).add(faceOffset);
     } else {
+      // Alt focus: the boom hangs from the pointed object, not the avatar,
+      // so Alt+drag orbits around it. Otherwise the avatar anchor as usual.
+      const boomAnchor = altFocus || smoothLook;
       const camOffset = _animCamOff.set(0, 0, camDistance).applyEuler(_animEuler.set(pitchEuler, yawEuler, 0, 'YXZ'));
-      camera.position.copy(smoothLook).add(camOffset);
+      camera.position.copy(boomAnchor).add(camOffset);
       // Boom/ground collision: SHORTEN the boom (dolly in toward the eyes),
       // never lift the camera. Lifting changes the view angle, so every
       // steep up-look snapped back toward level ("bouncing") as soon as the
@@ -8782,9 +9125,9 @@ function animate() {
       const floorY = worldFloorY + 0.4;
       if (camera.position.y < floorY) {
         const MIN_BOOM = 0.6; // never pull inside the head
-        const t = camOffset.y < -1e-4 ? (floorY - smoothLook.y) / camOffset.y : -1;
+        const t = camOffset.y < -1e-4 ? (floorY - boomAnchor.y) / camOffset.y : -1;
         if (t > 0 && t < 1) {
-          camera.position.copy(smoothLook).addScaledVector(
+          camera.position.copy(boomAnchor).addScaledVector(
             camOffset, Math.max(t, Math.min(1, MIN_BOOM / camOffset.length())));
         } else {
           camera.position.y = floorY;
@@ -8792,7 +9135,7 @@ function animate() {
       }
     }
     if (cameraMode === 'front') camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
-    camera.lookAt(smoothLook);
+    camera.lookAt(altFocus && cameraMode !== 'front' ? altFocus : smoothLook);
     camera.updateMatrixWorld();
     _cullMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     _cullFrustum.setFromProjectionMatrix(_cullMatrix);
@@ -8902,10 +9245,16 @@ function animate() {
   perfStarted = performance.now();
   drainTextureUploads();
   recordPerf('upload', perfStarted);
+  // Bracket the draw for the disjoint timer: poll() collects a previous
+  // frame's result (async), begin/end stamp this one. GPU ms lands in the
+  // HUD/diag separately from the CPU ms below.
+  try { if (gpuTimer) gpuTimer.poll(); } catch {}
+  try { if (gpuTimer) gpuTimer.beginFrame(); } catch {}
   perfStarted = performance.now();
   renderer.render(scene, camera);
   lastDrawCalls = renderer.info.render.calls;
   recordPerf('render', perfStarted);
+  try { if (gpuTimer) gpuTimer.endFrame(); } catch {}
   // Both of these call gl.readPixels, which stalls the pipeline until the GPU
   // has drained. captureFrameShot reads the *whole* drawing buffer. They are
   // skipped while hot, but ran 232 times in one session before that gate

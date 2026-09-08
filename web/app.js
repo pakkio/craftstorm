@@ -31,7 +31,7 @@ import { restFromBind } from './assets/anim_rest.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.0.7 (2026-09-08) - animesh bind scale + root rotation + idle rigs, sim-measured fly speed';
+const APP_BUILD = 'v2.0.8 (2026-09-08) - animesh: root loss no longer freezes rig sampling/homing';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -6641,8 +6641,23 @@ function resolveAnimeshParts(target) {
 function stepAnimeshTargets(nowMs) {
   for (const target of animTargets.values()) {
     if (target.kind !== 'animesh' || target.lid == null) continue;
+    // A multi-part animesh's root is often a plain script prim (see
+    // resolveAnimeshParts): the sim can legitimately drop it from our
+    // interest list -- and killObject delete its objectState entry -- while
+    // the rigged CHILDREN, which are what actually render, stay live. That
+    // used to bail out of this whole target unconditionally, which did two
+    // things at once: stopped sampling the clip (bones froze mid-pose, the
+    // "wrong shape" symptom) AND left every part's rig mounted on the now-
+    // detached root object forever (its matrixWorld stops updating once
+    // three's traversal can no longer reach it from the scene, so the whole
+    // flock also stopped tracking the root's own movement -- "moves very
+    // slowly"). The re-home check below already handles a missing root by
+    // falling back to each part's own placeholder (animeshRigMount's
+    // documented behaviour for "not-yet-streamed root") -- it just never got
+    // to run. Only bail here on proof the lid was reused by something else;
+    // an absent st is silence, not evidence.
     const st = objectState.get(target.lid);
-    if (!st || st.fullId !== target.fullId || st.isAvatar) continue;
+    if (st && (st.fullId !== target.fullId || st.isAvatar)) continue;
     // Rig-capable parts, throttled: the script usually lives in a plain root
     // while the rigged mesh is a CHILD (tavern cats), so sampling only the
     // root leaves the pet frozen forever (see resolveAnimeshParts).

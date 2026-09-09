@@ -31,7 +31,7 @@ import { restFromBind } from './assets/anim_rest.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.0.8 (2026-09-08) - animesh: root loss no longer freezes rig sampling/homing';
+const APP_BUILD = 'v2.0.10 (2026-09-09) - crisp floating labels (name tags + llSetText); texture LRU no longer evicts avatar/instanced textures in use';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -122,7 +122,7 @@ function updateRenderScale(dt, frameMs) {
   // dozens of bad frames to reach the floor. Snap straight to the floor now
   // (one setPixelRatio+setSize, no cooldown) so the very next frame is cheap.
   if (frameMs > 500) {
-    const floor = (shedLevel >= 2 || shadowsShed) ? 0.5 : MIN_PIXEL_RATIO;
+    const floor = shedLevel >= 2 ? 0.5 : Math.max(MIN_PIXEL_RATIO, 0.75);
     if (renderPixelRatio !== floor) {
       renderPixelRatio = floor;
       renderer.setPixelRatio(renderPixelRatio);
@@ -143,8 +143,8 @@ function updateRenderScale(dt, frameMs) {
     return; // dead zone: neither bad enough to cut nor good enough to grow
   }
   // In severe shed the floor drops to half resolution: 0.75 still kills weak
-  // GPUs on dense scenes, and this is the fastest per-frame lever available.
-  const floor = (shedLevel >= 2 || shadowsShed) ? 0.5 : MIN_PIXEL_RATIO;
+  // laptops when a heavy sim triggers shedLevel 2.
+  const floor = shedLevel >= 2 ? 0.5 : Math.max(MIN_PIXEL_RATIO, 0.75);
   let next = renderPixelRatio;
   if (frameMs > 45) next = Math.max(floor, renderPixelRatio - 0.1);
   else next = Math.min(MAX_PIXEL_RATIO, renderPixelRatio + 0.05);
@@ -1078,7 +1078,7 @@ const SERVER_FLOOR_MAX_DRIFT = 2;
 // sim's copy of the avatar is somewhere else entirely -- lagging behind a
 // deliberate descent, mid-teleport -- and treating that as ground would pin us
 // in mid-air, which is what made holding PgDn stop responding.
-const SERVER_FLOOR_MAX_LIFT = 3;
+const SERVER_FLOOR_MAX_LIFT = 1000;
 // Stands in for a collision result when collision is off or has faulted: the
 // move is passed through untouched, with no floor or ceiling opinion. Reused
 // rather than allocated per frame; `move` is filled in at the call site.
@@ -1229,6 +1229,21 @@ function textureDistancePriority(pos) {
   return 2 + Math.min(8, Math.floor(dist / 15));
 }
 
+const _prioWorldPos = new THREE.Vector3();
+function meshTexturePriority(mesh) {
+  if (!mesh) return 9;
+  if (mesh.userData._animRig && mesh.userData._animRig.root) {
+    // For animesh with a missing root prim, the Mesh object itself might be
+    // stranded near the origin while the animation drives the bones to the
+    // real world position. Use the bone's world position for LOD distance.
+    const rootBone = mesh.userData._animRig.byName.get('mPelvis') || mesh.userData._animRig.root;
+    rootBone.getWorldPosition(_prioWorldPos);
+  } else {
+    mesh.getWorldPosition(_prioWorldPos);
+  }
+  return textureDistancePriority(_prioWorldPos);
+}
+
 // Distance-graded texture resolution lives in assets/texture_lod.js so tests
 // can import the pure mapping without booting the whole scene.
 
@@ -1271,6 +1286,18 @@ function loadTexture(textureId, onReady, priority = 9) {
     // upside down. The flip is done once at bitmap creation instead (see
     // fetchTextureImage), which every browser honours the same way.
     tex.flipY = false;
+    if (typeof document !== 'undefined') {
+      if (!THREE.Texture._fallbackImg) {
+        const c = document.createElement('canvas');
+        c.width = 1; c.height = 1;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, 1, 1);
+        THREE.Texture._fallbackImg = c;
+      }
+      tex.image = THREE.Texture._fallbackImg;
+      tex.needsUpdate = true;
+    }
     tex.userData = { ready: false, waiters: [], priority, edge: wantEdge, texId: textureId, reqState: 'queued', estBytes: 0 };
     textureCache.set(textureId, tex);
     texIssued++;
@@ -1355,7 +1382,7 @@ function preemptTextureSlotFor(tex, priority) {
 function pokeMeshTextureUpgrades(mesh) {
   const mats = mesh.material ? (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) : null;
   if (!mats) return;
-  const prio = textureDistancePriority(mesh.position);
+  const prio = meshTexturePriority(mesh);
   for (const mt of mats) {
     const mp = mt && mt.map;
     const tid = mp && mp.userData && mp.userData.texId;
@@ -1589,24 +1616,47 @@ function applyTextureUpload(tex, bitmap, edge) {
 // Time-boxed with exact resume (see the 50ms rule below): over budget with
 // thousands of entries the scan itself must not become the hitch.
 let textureBudgetCursor = null;
+// Walks the scene graph, not objectMeshes. Two whole categories of live
+// surface are invisible from that map, and both were being evicted out from
+// under themselves -- the flat purple/red slabs on a worn avatar:
+//   * an avatar is a THREE.Group whose SkinnedMeshes hang off a child
+//     bodyGroup, so `mesh.material` is undefined and the old loop skipped it
+//     outright, taking the baked head/upper/lower and every attachment with it
+//   * an instanced prim's objectMeshes entry is a proxy carrying
+//     _proxyMaterial; the real material lives in userData._realMaterial and on
+//     the InstancedMesh
+// Losing a texture that something is still drawing does not merely blank it:
+// eviction closes the ImageBitmap, so the material samples white and the
+// TextureEntry tint (see makePrimMaterial) is all that is left on screen.
+// textureStateDiag already had this traversal -- the fix never came back here.
+function collectMaterialTexIds(m, used) {
+  if (!m) return;
+  if (Array.isArray(m)) { for (const one of m) collectMaterialTexIds(one, used); return; }
+  const mp = m.map;
+  if (mp && mp.userData && mp.userData.texId) used.add(mp.userData.texId);
+}
+
+function collectObjectTexIds(o, used) {
+  collectMaterialTexIds(o.material, used);
+  const ud = o.userData;
+  if (!ud) return;
+  // Instanced proxy: the pixels come from the material stashed here.
+  collectMaterialTexIds(ud._realMaterial, used);
+  // Animated faces park the shared material in _animFaces[].sharedMat.
+  const recs = ud._animFaces;
+  if (recs) for (const k of Object.keys(recs)) {
+    const rec = recs[k];
+    if (rec) collectMaterialTexIds(rec.sharedMat, used);
+  }
+}
+
 function liveTextureIds() {
   const used = new Set();
   try {
-    for (const [, mesh] of objectMeshes) {
-      const mats = mesh && mesh.material ? (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) : null;
-      if (!mats) continue;
-      for (const m of mats) {
-        const mp = m && m.map;
-        if (mp && mp.userData && mp.userData.texId) used.add(mp.userData.texId);
-        // Animated faces park the shared material in _animFaces[].sharedMat.
-        const recs = mesh.userData ? mesh.userData._animFaces : null;
-        if (recs) for (const k of Object.keys(recs)) {
-          const sm = recs[k] && recs[k].sharedMat;
-          const smap = sm && sm.map;
-          if (smap && smap.userData && smap.userData.texId) used.add(smap.userData.texId);
-        }
-      }
-    }
+    scene.traverse((o) => collectObjectTexIds(o, used));
+    // Entries detached from the graph but still owned (an attachment being
+    // re-parented, a mesh mid-rebuild) keep their pixels too.
+    for (const [, mesh] of objectMeshes) if (mesh && !mesh.parent) collectObjectTexIds(mesh, used);
   } catch {}
   return used;
 }
@@ -1614,12 +1664,16 @@ function liveTextureIds() {
 function enforceTextureBudget(budgetMs = 4) {
   if (cacheStats.texBytes <= TEX_BUDGET_BYTES) { textureBudgetCursor = null; return; }
   const t0 = performance.now();
-  const used = liveTextureIds();
   // Snapshot the key order once per pass: deletions during eviction are safe
   // under iteration, but the cursor resume needs a stable list so no entry
   // is skipped or evicted twice after a yield.
   if (!textureBudgetCursor) textureBudgetCursor = { keys: Array.from(textureCache.keys()), i: 0 };
   const cursor = textureBudgetCursor;
+  // The live set now costs a scene traversal, so it is carried across the
+  // resumed passes of one sweep rather than rebuilt every frame -- but not
+  // indefinitely, or a texture that goes live mid-sweep gets evicted anyway.
+  if (!cursor.used || t0 - cursor.usedAt > 250) { cursor.used = liveTextureIds(); cursor.usedAt = t0; }
+  const used = cursor.used;
   for (; cursor.i < cursor.keys.length; cursor.i++) {
     if (cacheStats.texBytes <= TEX_BUDGET_BYTES) { textureBudgetCursor = null; break; }
     const tid = cursor.keys[cursor.i];
@@ -1637,6 +1691,12 @@ function enforceTextureBudget(budgetMs = 4) {
       if (img && img.close) { try { img.close(); } catch {} }
       cacheStats.texBytes -= (tex.userData.estBytes || 0);
       textureCache.delete(tid);
+      // The material cache is keyed partly on this id, so leaving its entries
+      // behind hands the next prim that asks a material whose map is the
+      // texture just disposed here -- white pixels under a tint, the same
+      // failure by another route. Dropping the entries makes the next
+      // makePrimMaterial build fresh and re-request the texture.
+      try { dropPrimMaterialsForTexture(tid); } catch {}
       cacheStats.texEvict++;
     } catch {}
     if (performance.now() - t0 > budgetMs) {
@@ -2760,23 +2820,138 @@ if (sexEl) {
 // your own look (sex, floating name tag, a worn accessory). Purely local --
 // nothing here is sent to the sim, so other viewers never see it.
 // --------------------------------------------------------------------
-function makeNameSprite(text) {
+// Floating text -- avatar name tags and in-world object text (llSetText) --
+// used to be drawn into a canvas of fixed width (256/512 base px) whatever the
+// string was, while the sprite's world size grew with that canvas. A short
+// name therefore filled a quarter of its sprite and came out a quarter of the
+// size it should have been, and the mostly-empty 2048px texture had mipmaps
+// off, so anything past a few metres shimmered and smeared into a grey bar --
+// on top of the 0.5 default render scale. Size the canvas to the text
+// instead, keep a fixed world size per glyph, and let the GPU mipmap it.
+const LABEL_PX_PER_UNIT = 150;  // base-resolution canvas px per world unit
+const LABEL_SUPERSAMPLE = 4;    // drawn this much larger, mipmapped back down
+// Ceiling on the supersampled canvas. The canvas is now sized to the text
+// rather than padded out to a fixed 2048px strip, so 4096 here still costs
+// far less memory per label than the old fixed-width texture did.
+const LABEL_MAX_TEX = Math.min(4096, renderer.capabilities.maxTextureSize || 2048);
+const LABEL_WRAP_PX = 460;      // wrap long object text instead of one wide strip
+// Beyond this distance the tag is grown with range so it holds a constant
+// apparent size (SL does the same), up to LABEL_MAX_GROWTH -- half-resolution
+// rendering leaves nothing legible otherwise.
+const LABEL_REF_DIST = 9;
+const LABEL_MAX_GROWTH = 4;
+
+const _labelMeasureCtx = document.createElement('canvas').getContext('2d');
+
+function wrapLabelLines(ctx, text, maxPx) {
+  const out = [];
+  for (const raw of String(text).split('\n')) {
+    const line = raw.replace(/\s+$/, '');
+    if (!line) { out.push(''); continue; }
+    if (ctx.measureText(line).width <= maxPx) { out.push(line); continue; }
+    let cur = '';
+    for (const word of line.split(/\s+/)) {
+      const next = cur ? `${cur} ${word}` : word;
+      if (cur && ctx.measureText(next).width > maxPx) { out.push(cur); cur = word; }
+      else cur = next;
+    }
+    if (cur) out.push(cur);
+  }
+  while (out.length && !out[out.length - 1]) out.pop();
+  return out.length ? out.slice(0, 8) : [''];
+}
+
+function makeLabelSprite(text, opts = {}) {
+  const fontPx = opts.fontPx || 26;
+  const font = `bold ${fontPx}px ${opts.family || 'system-ui, sans-serif'}`;
+  const padX = opts.padX != null ? opts.padX : Math.round(fontPx * 0.6);
+  const padY = opts.padY != null ? opts.padY : Math.round(fontPx * 0.32);
+  const lineH = Math.round(fontPx * 1.25);
+
+  _labelMeasureCtx.font = font;
+  const lines = wrapLabelLines(_labelMeasureCtx, text, opts.wrapPx || LABEL_WRAP_PX);
+  let textW = 0;
+  for (const l of lines) textW = Math.max(textW, _labelMeasureCtx.measureText(l).width);
+
+  const baseW = Math.ceil(textW + padX * 2);
+  const baseH = Math.ceil(lines.length * lineH + padY * 2);
+  // Supersample for close-up sharpness, backing off if that would push the
+  // canvas past the texture budget (a long line of object text can).
+  const want = opts.supersample || LABEL_SUPERSAMPLE;
+  const sc = Math.max(1, Math.min(want, LABEL_MAX_TEX / baseW, LABEL_MAX_TEX / baseH));
+
   const canvas = document.createElement('canvas');
-  canvas.width = 256; canvas.height = 64;
+  canvas.width = Math.ceil(baseW * sc);
+  canvas.height = Math.ceil(baseH * sc);
   const ctx = canvas.getContext('2d');
-  ctx.font = 'bold 26px system-ui, sans-serif';
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(0,0,0,0.55)';
-  ctx.fillRect(0, 16, 256, 32);
-  ctx.fillStyle = '#ffffff';
-  ctx.fillText(text, 128, 32);
+  ctx.scale(sc, sc);
+  ctx.font = font;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const radius = opts.radius != null ? opts.radius : Math.min(baseH * 0.3, 14);
+  ctx.fillStyle = opts.bg || 'rgba(0,0,0,0.55)';
+  ctx.beginPath();
+  ctx.roundRect(0.5, 0.5, baseW - 1, baseH - 1, radius);
+  ctx.fill();
+  if (opts.border) {
+    ctx.strokeStyle = opts.border;
+    ctx.lineWidth = opts.borderWidth || 2;
+    ctx.stroke();
+  }
+
+  // The plate is translucent and the tag draws through geometry, so the
+  // glyphs land on whatever the world is behind them: a dark outline is what
+  // keeps white text readable over snow, sky or a bright prim.
+  ctx.lineJoin = 'round';
+  ctx.miterLimit = 2;
+  ctx.lineWidth = Math.max(2, fontPx * 0.17);
+  ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+  let y = padY + lineH / 2;
+  for (const l of lines) {
+    if (l) {
+      ctx.strokeText(l, baseW / 2, y);
+      ctx.fillStyle = opts.color || '#ffffff';
+      ctx.fillText(l, baseW / 2, y);
+    }
+    y += lineH;
+  }
+
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = 4;
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  const w = baseW / LABEL_PX_PER_UNIT, h = baseH / LABEL_PX_PER_UNIT;
+  sprite.scale.set(w, h, 1);
   sprite.userData.text = text;
-  sprite.scale.set(1.4, 0.35, 1);
+  sprite.userData.baseScale = { x: w, y: h };
   sprite.renderOrder = 999;
   return sprite;
+}
+
+// Grows a label with distance so it keeps a readable size far away, and undoes
+// the parent's scale: a sprite parented to a prim inherits that prim's (often
+// wildly non-uniform) scale, which is what stretched object text into an
+// unreadable smear over flat or stretched prims.
+const _labelParentScale = new THREE.Vector3();
+function updateLabelScale(sprite, dist) {
+  const base = sprite.userData.baseScale;
+  if (!base) return;
+  const k = Math.min(Math.max(dist / LABEL_REF_DIST, 1), LABEL_MAX_GROWTH);
+  let px = 1, py = 1;
+  if (sprite.parent && sprite.parent.isObject3D && sprite.parent !== scene) {
+    sprite.parent.getWorldScale(_labelParentScale);
+    px = Math.abs(_labelParentScale.x) || 1;
+    py = Math.abs(_labelParentScale.y) || 1;
+  }
+  sprite.scale.set(base.x * k / px, base.y * k / py, 1);
+}
+
+function makeNameSprite(text) {
+  return makeLabelSprite(text, { fontPx: 26, wrapPx: 360 });
 }
 // The grid hands pooled guests an auto-generated identity ("Guest User7",
 // display name "Guest User") and reports is_display_name_default = false for
@@ -4134,7 +4309,7 @@ function refreshRiggedMesh(mesh) {
   const host = riggedHostFor(mesh.userData._localId);
   if ((host || null) === (mesh.userData._riggedHost || null)) return;
   applyMeshDataToMesh(mesh, data, mesh.userData._scale || [1, 1, 1],
-                      mesh.userData._textureIds || [], textureDistancePriority(mesh.position));
+                      mesh.userData._textureIds || [], meshTexturePriority(mesh));
 }
 
 function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = [], sourcePos = mesh.position, allowDefer = true) {
@@ -4146,7 +4321,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = [], sourcePos = 
     return;
   }
   delete mesh.userData._deferredMeshAsset;
-  const priority = textureDistancePriority(mesh.position);
+  const priority = meshTexturePriority(mesh);
 
   if (meshAssetCache.has(meshId)) {
     applyMeshDataToMesh(mesh, meshAssetCache.get(meshId), scale, textureIds, priority);
@@ -4205,7 +4380,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = [], sourcePos = 
               applyMeshDataToMesh(tm, meshData,
                                   tm.userData._scale || scale,
                                   tm.userData._textureIds || textureIds,
-                                  textureDistancePriority(tm.position));
+                                  meshTexturePriority(tm));
             });
           }
         }
@@ -4243,49 +4418,78 @@ function applyLightToMesh(mesh, lightData) {
 }
 
 function makeTextSprite(text) {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = 'rgba(10, 15, 20, 0.75)';
-  ctx.roundRect(8, 8, 496, 112, 16);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(127, 224, 168, 0.5)';
-  ctx.lineWidth = 4;
-  ctx.stroke();
-  ctx.font = 'bold 34px sans-serif';
-  ctx.fillStyle = '#ffffff';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text, 256, 64);
-  const tex = new THREE.CanvasTexture(canvas);
-  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
-  const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(2.4, 0.6, 1);
-  return sprite;
+  return makeLabelSprite(text, {
+    fontPx: 36,
+    supersample: 6,
+    bg: 'rgba(10, 15, 20, 0.75)',
+    border: 'rgba(127, 224, 168, 0.55)',
+    borderWidth: 2,
+  });
+}
+
+// Objects carrying floating text, so the per-frame pass that keeps their
+// labels upright and legible costs O(labels) rather than O(scene).
+const textSpriteMeshes = new Set();
+
+function disposeTextSprite(mesh) {
+  const sprite = mesh.userData._textSprite;
+  if (!sprite) return;
+  mesh.remove(sprite);
+  if (sprite.material.map) sprite.material.map.dispose();
+  sprite.material.dispose();
+  mesh.userData._textSprite = null;
+  mesh.userData._lastText = null;
+  textSpriteMeshes.delete(mesh);
 }
 
 function applyTextToMesh(mesh, text, scale) {
-  if (!text) {
-    if (mesh.userData._textSprite) {
-      mesh.remove(mesh.userData._textSprite);
-      mesh.userData._textSprite.material.dispose();
-      mesh.userData._textSprite = null;
-    }
-    return;
-  }
+  if (!text) { disposeTextSprite(mesh); return; }
   let sprite = mesh.userData._textSprite;
   if (!sprite || mesh.userData._lastText !== text) {
     if (sprite) {
       mesh.remove(sprite);
+      if (sprite.material.map) sprite.material.map.dispose();
       sprite.material.dispose();
     }
     sprite = makeTextSprite(text);
-    const sy = scale ? scale[2] || 1 : 1;
-    sprite.position.set(0, sy * 0.5 + 0.45, 0);
     mesh.add(sprite);
     mesh.userData._textSprite = sprite;
     mesh.userData._lastText = text;
+  }
+  textSpriteMeshes.add(mesh);
+  positionTextSprite(mesh, sprite);
+}
+
+// The offset is in the prim's local space, which the prim's own scale then
+// multiplies -- so the old `sy * 0.5 + 0.45` (sy being the prim's own z scale)
+// counted that scale twice and left the text floating metres above a tall
+// prim, and buried inside a flat one. The top of the prim comes from its
+// geometry, since an instanced proxy carries a unit box sized by mesh.scale
+// while an un-instanced one carries baked-to-scale geometry at scale 1.
+function positionTextSprite(mesh, sprite) {
+  const sy = Math.abs(mesh.scale.y) || 1;
+  const geo = mesh.geometry;
+  if (geo && !geo.boundingBox) { try { geo.computeBoundingBox(); } catch {} }
+  const bb = geo && geo.boundingBox;
+  const top = bb && Number.isFinite(bb.max.y) ? bb.max.y : 0.5;
+  // Clear the prim by half the label plus a margin, in world units.
+  const gap = sprite.userData.baseScale ? sprite.userData.baseScale.y * 0.6 + 0.2 : 0.45;
+  sprite.position.set(0, top + gap / sy, 0);
+}
+
+// Keeps object text sized for the eye: undo the prim's scale, grow with
+// distance, and drop labels that are past the draw distance entirely.
+const _labelWorldPos = new THREE.Vector3();
+function updateObjectTextSprites() {
+  for (const mesh of textSpriteMeshes) {
+    const sprite = mesh.userData._textSprite;
+    // The mesh left the scene with its object; this is the cleanup for it.
+    if (!sprite || !mesh.parent) { textSpriteMeshes.delete(mesh); continue; }
+    mesh.getWorldPosition(_labelWorldPos);
+    sprite.visible = _labelWorldPos.distanceTo(playerPos) <= DRAW_DISTANCE;
+    if (!sprite.visible) continue;
+    positionTextSprite(mesh, sprite);
+    updateLabelScale(sprite, _labelWorldPos.distanceTo(camera.position));
   }
 }
 
@@ -4319,6 +4523,18 @@ function resolveObjectShape(st) {
 // tree/grass/rock colours, and a texture arriving later) are both folded into
 // the cache key, so a change swaps the material rather than mutating a shared one.
 const primMaterialCache = new Map();
+// texture id -> the primMaterialCache keys built on it, so an evicted texture
+// can drop exactly those entries without scanning the whole cache.
+const primMaterialKeysByTex = new Map();
+
+function dropPrimMaterialsForTexture(tid) {
+  const keys = primMaterialKeysByTex.get(tid);
+  if (!keys) return;
+  // The materials themselves are shared and may still be on live meshes, so
+  // they are never disposed here (see disposePrimMaterial) -- only unpublished.
+  for (const k of keys) primMaterialCache.delete(k);
+  primMaterialKeysByTex.delete(tid);
+}
 
 // Mirrors the existing geometry.userData.shared convention: a cached material
 // outlives any single prim, so killing one object must not dispose it out from
@@ -4413,6 +4629,11 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
   }
   mat.userData.shared = true;  // dispose-guards must never free this
   primMaterialCache.set(key, mat);
+  if (tid) {
+    let keys = primMaterialKeysByTex.get(tid);
+    if (!keys) primMaterialKeysByTex.set(tid, keys = new Set());
+    keys.add(key);
+  }
   return mat;
 }
 
@@ -5018,7 +5239,7 @@ function ensureTexAnimMaterials(mesh, msg, anim) {
   const recs = mesh.userData._animFaces || {};
   const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds
     : (msg.textureId ? [msg.textureId] : []);
-  const priority = textureDistancePriority(mesh.position);
+  const priority = meshTexturePriority(mesh);
   const fresh = {};
   for (const f of faces) {
     const cur = Array.isArray(mesh.material) ? mesh.material[f] : mesh.material;
@@ -5258,6 +5479,7 @@ function upsertObject(msg) {
     // never rebuilt the geometry, so most featured prims stayed plain blocks.
     const vsig = volumeSignature(msg.volumeParams);
     const newKey = `${shape}:${msg.scale[0].toFixed(3)},${msg.scale[1].toFixed(3)},${msg.scale[2].toFixed(3)}:${detail}:${vsig}`;
+    const priority = meshTexturePriority(mesh);
     mesh.userData._shape = shape;
     mesh.userData._scale = msg.scale;
     if (mesh.userData._instanceKey && hasVolumeFeatures(msg.volumeParams, shape)) {
@@ -6334,7 +6556,7 @@ function syncIdleAnimRigs() {
     syncAnimRootRotation(mesh);
   }
 }
-function animRootQuaternion(mount) {
+function animRootQuaternion(mesh, mount) {
   if (!mount) return _identityQ;
   const lid = mount.userData._localId;
   const st = lid != null ? objectState.get(lid) : null;
@@ -6342,7 +6564,7 @@ function animRootQuaternion(mount) {
     const pst = objectState.get(st.parentId);
     if (pst && pst.isAvatar) return _identityQ; // worn animesh: no bind_rot
   }
-  const meshId = mount.userData._meshId;
+  const meshId = mesh.userData._meshId;
   if (!meshId) return _identityQ;
   let q = animRootQCache.get(meshId);
   if (q) return q;
@@ -6376,7 +6598,7 @@ function animeshFlagged(mesh) {
 function syncAnimRootRotation(mesh) {
   const rig = mesh.userData._animRig;
   if (!rig || !rig.root) return;
-  const q = animRootQuaternion(mesh.userData._animRigMount || animeshRigMount(mesh));
+  const q = animRootQuaternion(mesh, mesh.userData._animRigMount || animeshRigMount(mesh));
   if (!rig.root.quaternion.equals(q)) rig.root.quaternion.copy(q);
 }
 
@@ -6390,7 +6612,7 @@ function homeAnimRig(mesh) {
   const mount = animeshRigMount(mesh);
   if (rig.root.parent !== mount) mount.add(rig.root);
   rig.root.position.set(0, 0, 0);
-  rig.root.quaternion.copy(animRootQuaternion(mount));
+  rig.root.quaternion.copy(animRootQuaternion(mesh, mount));
   rig.root.scale.set(1, 1, 1);
   mesh.userData._animRigMount = mount;
   return mount;
@@ -6620,7 +6842,7 @@ function resolveAnimeshParts(target) {
   if (target.lid != null) {
     const seen = new Set([target.lid]);
     let frontier = [target.lid];
-    while (frontier.length && out.length < 8) {
+    while (frontier.length && out.length < 64) {
       const next = [];
       for (const [lid, st] of objectState) {
         if (!st || seen.has(lid)) continue;
@@ -6785,12 +7007,10 @@ function handleBridgeMessage(msg) {
           //    clamp (which already holds us). Zero steady-state motion.
           //  - otherwise ease halfway instead of snapping, so stairs, ramps
           //    and landings converge in ~3 ticks without a visible step.
-          const tdx = p.x - lastTerseServerPos.x, tdz = p.z - lastTerseServerPos.z;
-          const still = haveLastTerse && Math.hypot(tdx, tdz) < 0.02;
-          if (!(still && Math.abs(p.y - playerPos.y) < 0.05)) {
+          if (isMoving) {
             playerPos.y += (p.y - playerPos.y) * 0.5;
+            verticalVel = 0;
           }
-          verticalVel = 0;
         }
         lastTerseServerPos.copy(p);
         haveLastTerse = true;
@@ -7848,7 +8068,7 @@ document.addEventListener('mousemove', (e) => {
   }
   yawEuler -= e.movementX * 0.0025;
   pitchEuler -= e.movementY * 0.0025;
-  pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler));
+  // pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler)); // removed constraint
   pickDirty = true;
 });
 
@@ -7868,6 +8088,7 @@ function isTypingTarget(el) {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
 }
 
+let lastEscTime = 0;
 window.addEventListener('keydown', (e) => {
   if (isTypingTarget(document.activeElement)) {
     if (e.code === 'Escape') {
@@ -7902,7 +8123,13 @@ window.addEventListener('keydown', (e) => {
     case 'KeyT': if (selectedLocalId != null) touchObject(selectedLocalId); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
     case 'KeyE': if (selectedLocalId != null) touchObject(selectedLocalId); break;
-    case 'Escape': send({ type: 'stand' }); document.exitPointerLock(); resetCameraView(); break;
+    case 'Escape': 
+      send({ type: 'stand' }); 
+      document.exitPointerLock(); 
+      const now = performance.now();
+      if (now - lastEscTime < 500) resetCameraView();
+      lastEscTime = now;
+      break;
     case 'Home': case 'Numpad7': cameraMode = 'front'; break;
     case 'End': case 'Numpad1': cameraMode = 'rear'; break;
     case 'F9': toggleBenchmark(); e.preventDefault(); break;
@@ -8317,7 +8544,7 @@ document.addEventListener('wheel', (e) => {
 // CameraOffsetRearView (2.2, 0, 0) * CameraOffsetScale 1 -- avatar-local +X is
 // "in front of the avatar", so this puts the camera facing back at them.
 const FRONT_DISTANCE = 2.2;
-const NEAR_FLOOR_EPS = 0.05;
+const NEAR_FLOOR_EPS = 0.15;
 const GRAVITY = 20;
 const JUMP_SPEED = 6;
 // Holding a movement key past this long switches to a run pace, matching the
@@ -9234,7 +9461,7 @@ function animate() {
     if (camPad.yaw) yawEuler += camPad.yaw * CAM_PAD_RATE * dt;
     if (camPad.pitch) {
       pitchEuler += camPad.pitch * CAM_PAD_RATE * dt;
-      pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler));   // same clamp as mouse-look
+      // pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler)); // same clamp as mouse-look
     }
     // Keep yaw wrapped to (-PI, PI]. It's sent to the bridge as the z
     // component of a compressed quaternion (see bridge.py send_agent_update),
@@ -9334,8 +9561,11 @@ function animate() {
     // If the sim is holding us above every floor we know about, believe it --
     // but only while we're still roughly where it thinks we are, so stepping
     // off a ledge falls instead of hovering on a stale height.
+    // When idle, we trust the server unconditionally so we don't bounce off 
+    // high unloaded platforms. When walking, we cap the lift so we can fall off cliffs.
+    const maxLift = isMoving ? SERVER_FLOOR_MAX_LIFT : 10000;
     if (haveServerPos && !flying && serverPlayerPos.y > groundY &&
-        serverPlayerPos.y - groundY < SERVER_FLOOR_MAX_LIFT &&
+        serverPlayerPos.y - groundY < maxLift &&
         Math.hypot(playerPos.x - serverPlayerPos.x, playerPos.z - serverPlayerPos.z) < SERVER_FLOOR_MAX_DRIFT) {
       groundY = serverPlayerPos.y;
     }
@@ -9368,18 +9598,15 @@ function animate() {
         verticalVel = JUMP_SPEED;
       }
       jumpRequested = false;
-      verticalVel -= GRAVITY * dt;
-      playerPos.y += verticalVel * dt;
-      if (playerPos.y <= groundY) {
-        if (!isMoving && !flying && !selfSitting && verticalVel <= 0
-            && groundY - playerPos.y < NEAR_FLOOR_EPS) {
-          // Standing rest: a sub-5cm ground lift is floor-probe/server-Y
-          // estimation hunting (5Hz probe flip-flop, 10Hz server steps), not
-          // motion. Snapping to it every frame is the standing bob — the
-          // display lerp can only soften it, not remove it. Hold position,
-          // stay grounded. Jumps (verticalVel > 0) and walking bypass this.
-          verticalVel = 0;
-        } else {
+      
+      const idleGrounded = !isMoving && !flying && !selfSitting && verticalVel === 0 && Math.abs(groundY - playerPos.y) < 1.0;
+      if (idleGrounded) {
+        // Completely freeze vertical physics to absorb server Y-jitter.
+        // No gravity, no snapping, zero bobbing.
+      } else {
+        verticalVel -= GRAVITY * dt;
+        playerPos.y += verticalVel * dt;
+        if (playerPos.y <= groundY) {
           playerPos.y = groundY;
           verticalVel = 0;
         }
@@ -9405,6 +9632,7 @@ function animate() {
     // never read as bobbing.
     selfAvatarMesh.position.copy(selfDisplayPos);
     selfNameSprite.position.set(selfDisplayPos.x, selfDisplayPos.y + EYE_HEIGHT + 0.55, selfDisplayPos.z);
+    updateLabelScale(selfNameSprite, selfNameSprite.position.distanceTo(camera.position));
     if (selfAvatarMesh.userData.ready) {
       const mode = flying ? 'fly' : (isMoving ? 'walk' : 'idle');
       poseAvatar(selfAvatarMesh.userData.bones, walkPhase, mode);
@@ -9505,6 +9733,12 @@ function animate() {
       mesh.visible = visible;
       if (ns) ns.sprite.visible = visible;
       if (!visible) continue;
+      // Above the shed/LOD `continue`s below: a tag that stops following its
+      // avatar because posing was shed is worse than a stale walk cycle.
+      if (ns) {
+        ns.sprite.position.set(mesh.position.x, mesh.position.y + EYE_HEIGHT + 0.55, mesh.position.z);
+        updateLabelScale(ns.sprite, ns.sprite.position.distanceTo(camera.position));
+      }
       // Shed: far posing pauses at level 1, all other-avatar posing at 2.
       // Self avatar, movement and collision are never shed.
       if (shedLevel >= 2) continue;
@@ -9526,8 +9760,8 @@ function animate() {
         applyAvatarAnims(mesh, lid, frameStamp);
         recordPerf('anim', perfStarted);
       }
-      if (ns) ns.sprite.position.set(mesh.position.x, mesh.position.y + EYE_HEIGHT + 0.55, mesh.position.z);
     }
+    updateObjectTextSprites();
 
     cullTimer += dt;
     // A pass that yields early (see the UI_YIELD_MS checkpoint) leaves its

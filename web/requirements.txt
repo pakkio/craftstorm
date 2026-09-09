@@ -13,3 +13,9 @@ Pillow>=11.3.0
 # directly and returns every decoded component, so the extra one can just
 # be sliced off -- see the decode notes in bridge.py's module docstring.
 imagecodecs>=2026.8.16
+
+# Vectorizes the terrain LayerData inverse DCT (_idct_patch) as matmuls
+# instead of a pure-Python triple-nested loop. Already pulled in
+# transitively by Pillow/imagecodecs; pinned here explicitly since bridge.py
+# now imports it directly.
+numpy>=2.0

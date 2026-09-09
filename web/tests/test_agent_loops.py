@@ -40,7 +40,7 @@ class FakeSession:
         if self.sent >= self.stop_after:
             self.alive = False
 
-    def _handle_packet(self, data):
+    async def _handle_packet(self, data):
         self.handled.append(data)
         if len(self.handled) >= self.stop_after:
             self.alive = False

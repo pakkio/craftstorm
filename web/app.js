@@ -31,7 +31,7 @@ import { restFromBind } from './assets/anim_rest.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.0.10 (2026-09-09) - crisp floating labels (name tags + llSetText); texture LRU no longer evicts avatar/instanced textures in use';
+const APP_BUILD = 'v2.0.11 (2026-09-09) - bridge.py: cooperative chunking in packet parsers, numpy-vectorized terrain IDCT and mesh vertex decode';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin

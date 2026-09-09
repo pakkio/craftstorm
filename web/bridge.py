@@ -57,6 +57,7 @@ import tempfile
 
 from PIL import Image
 import imagecodecs
+import numpy as np
 import time
 import datetime
 import gzip
@@ -679,9 +680,25 @@ def _build_icos(size):
 
 
 def _get_patch_tables(size):
+    """Per-patch-size tables for _idct_patch, as numpy arrays.
+
+    decopy_idx: (size,size) int array -- decopy_idx[row,col] is the zigzag
+        scan-order slot holding the coefficient for spatial position
+        (row,col), so coeffs_arr[decopy_idx] gathers a de-zigzagged block in
+        one shot.
+    dequant: (size,size) float array, same layout.
+    idct_matrix: (size,size) float array with row 0 held at OO_SQRT2 instead
+        of _build_icos's cos(0)=1 -- the standard DCT-III orthonormal
+        weighting for the DC term. The 2D inverse transform is then the
+        matrix product idct_matrix.T @ block @ idct_matrix (see _idct_patch).
+    """
     tables = _PATCH_TABLE_CACHE.get(size)
     if tables is None:
-        tables = (_build_zigzag(size), _build_dequantize(size), _build_icos(size))
+        decopy_idx = np.array(_build_zigzag(size), dtype=np.int64).reshape(size, size)
+        dequant = np.array(_build_dequantize(size), dtype=np.float64).reshape(size, size)
+        idct_matrix = np.array(_build_icos(size), dtype=np.float64).reshape(size, size)
+        idct_matrix[0, :] = OO_SQRT2
+        tables = (decopy_idx, dequant, idct_matrix)
         _PATCH_TABLE_CACHE[size] = tables
     return tables
 
@@ -719,27 +736,22 @@ def _decode_patch_coeffs(reader, size, wbits):
     return coeffs
 
 
-def _idct_patch(coeffs, size, decopy, dequant, icos):
-    block = [coeffs[decopy[n]] * dequant[n] for n in range(size * size)]
-    temp = [0.0] * (size * size)
-    for col in range(size):
-        base = block[col]
-        for n in range(size):
-            total = OO_SQRT2 * base
-            for u in range(1, size):
-                total += block[u * size + col] * icos[u * size + n]
-            temp[n * size + col] = total
+def _idct_patch(coeffs, size, decopy_idx, dequant, idct_matrix):
+    """2D inverse DCT-III of one terrain patch, via numpy matmul.
+
+    This is the same separable transform the pure-Python triple-nested-loop
+    version used to compute by hand (one 1D IDCT along columns, then along
+    rows) -- reformulated as two matrix products so OpenBLAS does the O(n^3)
+    work in C instead of the interpreter doing it one float at a time. At
+    size=32 that was ~65k Python-level float ops per patch, all synchronous
+    inline work on the one asyncio thread handling every session; here it's
+    two 32x32 matmuls.
+    """
+    coeffs_arr = np.asarray(coeffs, dtype=np.float64)
+    block = coeffs_arr[decopy_idx] * dequant
     oosob = 2.0 / size
-    out = [0.0] * (size * size)
-    for line in range(size):
-        row = line * size
-        base = temp[row]
-        for n in range(size):
-            total = OO_SQRT2 * base
-            for u in range(1, size):
-                total += temp[row + u] * icos[u * size + n]
-            out[row + n] = total * oosob
-    return out
+    out = oosob * (idct_matrix.T @ block @ idct_matrix)
+    return out.ravel().tolist()
 
 
 def _finalize_heights(block, ph):
@@ -835,8 +847,7 @@ class Session:
         # Region cells turn the 4Hz visibility pass from a full-region scan
         # into a lookup of only the cells intersecting the draw radius.
         self._visibility_cells = {}
-        self._visibility_cells_dirty = True
-        # Object bursts are batched for one browser frame. The client expands
+        self._visibility_cells_dirty = True        # Object bursts are batched for one browser frame. The client expands
         # the batch back into budgeted messages, avoiding JSON/WebSocket task
         # overhead without reintroducing a long main-thread upsert burst.
         self._browser_objects = {}
@@ -1728,9 +1739,9 @@ class Session:
                 await asyncio.sleep(0.05)
                 continue
             fails = 0
-            self._handle_packet(data)
+            await self._handle_packet(data)
 
-    def _handle_packet(self, raw):
+    async def _handle_packet(self, raw):
         if len(raw) < 6:
             return
         if raw[0] & FLAG_ACK:
@@ -1771,13 +1782,13 @@ class Session:
             elif name == "ImprovedInstantMessage":
                 self._handle_im(data, pos)
             elif name == "ObjectUpdateCompressed":
-                self._handle_object_update_compressed(data, pos)
+                await self._handle_object_update_compressed(data, pos)
             elif name == "ObjectUpdateCached":
-                self._handle_object_update_cached(data, pos)
+                await self._handle_object_update_cached(data, pos)
             elif name == "ImprovedTerseObjectUpdate":
-                self._handle_terse_update(data, pos)
+                await self._handle_terse_update(data, pos)
             elif name == "ObjectUpdate":
-                self._handle_object_update_full(data, pos)
+                await self._handle_object_update_full(data, pos)
             elif name == "KillObject":
                 self._handle_kill_object(data, pos)
             elif name == "AgentMovementComplete":
@@ -1789,7 +1800,7 @@ class Session:
             elif name == "AvatarAppearance":
                 self._handle_avatar_appearance(data, pos)
             elif name == "LayerData":
-                self._handle_layer_data(data, pos)
+                await self._handle_layer_data(data, pos)
             elif name == "ObjectPropertiesFamily":
                 self._handle_object_properties_family(data, pos)
             elif name == "ObjectProperties":
@@ -1857,7 +1868,7 @@ class Session:
         # browser needs the handle too, not just the local position.
         asyncio.ensure_future(self.to_browser({"type": "region_handle", "handle": self.region_handle}))
 
-    def _handle_layer_data(self, data, pos):
+    async def _handle_layer_data(self, data, pos):
         layer_type = data[pos]; pos += 1
         blob, pos = self._read_variable(data, pos, 2)
         if layer_type not in (LAND_LAYER_CODE, AURORA_LAND_LAYER_CODE):
@@ -1870,14 +1881,20 @@ class Session:
         if patch_size not in (16, 32):
             _log(f"terrain: unsupported patch_size {patch_size}, skipping")
             return
-        decopy, dequant, icos = _get_patch_tables(patch_size)
+        decopy_idx, dequant, idct_matrix = _get_patch_tables(patch_size)
         n_patches = 0
         while True:
             ph = _decode_patch_header(reader, b_large)
             if ph is None:
                 break
+            # _idct_patch is now two numpy matmuls (see its docstring), but a
+            # packet can still bundle several patches back to back with no
+            # await point between them, so this stays chunked for headroom
+            # under very dense terrain traffic.
+            if n_patches:
+                await asyncio.sleep(0)
             coeffs = _decode_patch_coeffs(reader, patch_size, ph["wbits"])
-            block = _idct_patch(coeffs, patch_size, decopy, dequant, icos)
+            block = _idct_patch(coeffs, patch_size, decopy_idx, dequant, idct_matrix)
             heights = _finalize_heights(block, ph)
             n_patches += 1
             asyncio.ensure_future(self.to_browser({
@@ -2457,11 +2474,13 @@ class Session:
             out.pop()
         return out
 
-    def _handle_object_update_compressed(self, data, pos):
+    async def _handle_object_update_compressed(self, data, pos):
         pos += 8 + 2  # RegionHandle(U64) + TimeDilation(U16)
         num_objects = data[pos]; pos += 1
         _log(f"ObjectUpdateCompressed {num_objects} objs")
-        for _ in range(num_objects):
+        for obj_index in range(num_objects):
+            if obj_index and obj_index % self.PACKET_YIELD_EVERY == 0:
+                await asyncio.sleep(0)
             update_flags = struct.unpack_from("<I", data, pos)[0]; pos += 4  # UpdateFlags
             blob, pos = self._read_variable(data, pos, 2)
             try:
@@ -2487,7 +2506,7 @@ class Session:
     CACHE_MISS_INTERVAL = 0.05
     CACHE_MISS_RETRY = 15.0
 
-    def _handle_object_update_cached(self, data, pos):
+    async def _handle_object_update_cached(self, data, pos):
         """Turn the sim's "you already have these" announcements into requests.
 
         A real viewer keeps an on-disk object cache per region and answers
@@ -2510,7 +2529,9 @@ class Session:
         num_objects = data[pos]; pos += 1
         queued = 0
         from_disk = 0
-        for _ in range(num_objects):
+        for obj_index in range(num_objects):
+            if obj_index and obj_index % self.PACKET_YIELD_EVERY == 0:
+                await asyncio.sleep(0)
             local_id, crc, _flags = struct.unpack_from("<III", data, pos); pos += 12
             # Already have the object at this CRC -> nothing to ask for. A
             # changed CRC means the sim edited it since, so re-request.
@@ -3144,11 +3165,24 @@ class Session:
             return b[p:], len(b)
         return b[p:end], end + 1
 
-    def _handle_object_update_full(self, data, pos):
+    # A single UDP datagram can carry up to 255 objects (Variable U8 count),
+    # each needing a dozen-plus struct.unpack calls plus sub-parsers (sculpt/
+    # light/flexible extra params, particle systems, texture entries...). At
+    # full occupancy that is milliseconds of pure-Python work with no await
+    # point in it, during which this one asyncio thread cannot service any
+    # other session's packets, acks, or the browser flush. Yielding every
+    # PACKET_YIELD_EVERY objects lets the loop interleave that other work
+    # without reordering anything *within* this packet -- the loop below
+    # still runs start-to-finish in this coroutine, just with checkpoints.
+    PACKET_YIELD_EVERY = int(os.environ.get("CRAFTSTORM_PACKET_YIELD_EVERY", "8"))
+
+    async def _handle_object_update_full(self, data, pos):
         pos += 8 + 2
         num_objects = data[pos]; pos += 1
         _log(f"ObjectUpdate full {num_objects} objs")
-        for _ in range(num_objects):
+        for obj_index in range(num_objects):
+            if obj_index and obj_index % self.PACKET_YIELD_EVERY == 0:
+                await asyncio.sleep(0)
             local_id = struct.unpack_from("<I", data, pos)[0]; pos += 4
             state = data[pos]; pos += 1
             full_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
@@ -3360,10 +3394,12 @@ class Session:
             self.objects[local_id] = obj
             self._publish_object(obj)
 
-    def _handle_terse_update(self, data, pos):
+    async def _handle_terse_update(self, data, pos):
         pos += 8 + 2
         num_objects = data[pos]; pos += 1
-        for _ in range(num_objects):
+        for obj_index in range(num_objects):
+            if obj_index and obj_index % self.PACKET_YIELD_EVERY == 0:
+                await asyncio.sleep(0)
             blob, pos = self._read_variable(data, pos, 1)
             _te, pos = self._read_variable(data, pos, 2)  # TextureEntry (unused)
             try:
@@ -3806,16 +3842,19 @@ def _decode_mesh_asset(raw_bytes):
         ru = float(max_tc[0] - min_tc[0])
         rv = float(max_tc[1] - min_tc[1])
 
+        # Vertex/normal/UV are fixed-stride u16-quantized buffers -- the same
+        # "scale + offset over a known-length array" shape as the terrain
+        # patches, so the same fix applies: decode the whole buffer as one
+        # numpy array instead of a per-vertex Python loop. A mesh can carry
+        # thousands of vertices per face, and this runs on every distinct
+        # mesh fetched (MESH_EXECUTOR threads, so it never blocked the main
+        # loop, but it did gate how fast a busy pool works through a burst
+        # of GetMesh fetches on region entry).
         num_verts = len(pos_bytes) // 6
-        u16_pos = struct.unpack(f"<{num_verts * 3}H", pos_bytes[:num_verts * 6])
-
+        u16_pos = np.frombuffer(pos_bytes[:num_verts * 6], dtype="<u2").reshape(num_verts, 3).astype(np.float64)
+        xyz = u16_pos / 65535.0 * np.array([rx, ry, rz]) + np.array(min_pos[:3])
         # Three.js coordinates: SL (x, y, z) -> Three.js (x, z, -y)
-        positions = []
-        for i in range(num_verts):
-            vx = (u16_pos[i * 3 + 0] / 65535.0) * rx + min_pos[0]
-            vy = (u16_pos[i * 3 + 1] / 65535.0) * ry + min_pos[1]
-            vz = (u16_pos[i * 3 + 2] / 65535.0) * rz + min_pos[2]
-            positions.extend([round(vx, 5), round(vz, 5), round(-vy, 5)])
+        positions = np.round(np.column_stack([xyz[:, 0], xyz[:, 2], -xyz[:, 1]]), 5).ravel().tolist()
 
         num_indices = len(idx_bytes) // 2
         indices = list(struct.unpack(f"<{num_indices}H", idx_bytes[:num_indices * 2]))
@@ -3824,24 +3863,21 @@ def _decode_mesh_asset(raw_bytes):
         norm_raw = face.get("Normal")
         if norm_raw:
             norm_bytes = bytes(norm_raw)
-            num_norms = len(norm_bytes) // 6
-            u16_norm = struct.unpack(f"<{num_norms * 3}H", norm_bytes[:num_norms * 6])
-            for i in range(min(num_norms, num_verts)):
-                nx = (u16_norm[i * 3 + 0] / 65535.0) * 2.0 - 1.0
-                ny = (u16_norm[i * 3 + 1] / 65535.0) * 2.0 - 1.0
-                nz = (u16_norm[i * 3 + 2] / 65535.0) * 2.0 - 1.0
-                normals.extend([round(nx, 4), round(nz, 4), round(-ny, 4)])
+            num_norms = min(len(norm_bytes) // 6, num_verts)
+            if num_norms:
+                u16_norm = np.frombuffer(norm_bytes[:num_norms * 6], dtype="<u2").reshape(num_norms, 3).astype(np.float64)
+                nxyz = u16_norm / 65535.0 * 2.0 - 1.0
+                normals = np.round(np.column_stack([nxyz[:, 0], nxyz[:, 2], -nxyz[:, 1]]), 4).ravel().tolist()
 
         uvs = []
         tc_raw = face.get("TexCoord0")
         if tc_raw:
             tc_bytes = bytes(tc_raw)
-            num_tcs = len(tc_bytes) // 4
-            u16_tc = struct.unpack(f"<{num_tcs * 2}H", tc_bytes[:num_tcs * 4])
-            for i in range(min(num_tcs, num_verts)):
-                u = (u16_tc[i * 2 + 0] / 65535.0) * ru + min_tc[0]
-                v = (u16_tc[i * 2 + 1] / 65535.0) * rv + min_tc[1]
-                uvs.extend([round(u, 5), round(v, 5)])
+            num_tcs = min(len(tc_bytes) // 4, num_verts)
+            if num_tcs:
+                u16_tc = np.frombuffer(tc_bytes[:num_tcs * 4], dtype="<u2").reshape(num_tcs, 2).astype(np.float64)
+                uv = u16_tc / 65535.0 * np.array([ru, rv]) + np.array(min_tc[:2])
+                uvs = np.round(uv, 5).ravel().tolist()
 
         face_out = {
             "positions": positions,

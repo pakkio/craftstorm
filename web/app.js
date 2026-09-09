@@ -32,7 +32,7 @@ import { slAffineToThree } from './assets/anim_frame.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.0.12 (2026-09-09) - animesh rest pose: fix rigid 90deg tip (cow standing) via full SL->three frame conjugation in buildAnimRig';
+const APP_BUILD = 'v2.1.0 (2026-09-09) - animesh stands upright and is drawn with a skinned silhouette; ground no longer turns black; GPU timer actually measures; HUD rebuilt as labelled rows in a framed view';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -95,7 +95,7 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.0;
+renderer.toneMappingExposure = 1.0;   // replaced by SCENE_EXPOSURE once the HUD block below runs
 wrap.appendChild(renderer.domElement);
 // GPU wall-time, disjoint from the CPU milliseconds around renderer.render
 // (see assets/gpu_timer.js): unsupported contexts degrade to nulls and cost
@@ -772,6 +772,10 @@ float terrainNoise(vec2 p) {
   diffuseColor.rgb *= mix(detail, macro, 0.35 + 0.3 * patchMask);
 }`);
   };
+  // Declare the blend slots to the texture budget: three of the four live
+  // only in shader uniforms, and evicting them turns the ground black (see
+  // collectMaterialTexIds).
+  mat.userData.extraTextures = [tex0, tex1, tex2, tex3];
   watchTerrainTextureLoads(mat, [tex0, tex1, tex2, tex3]);
   return mat;
 }
@@ -1630,11 +1634,43 @@ let textureBudgetCursor = null;
 // eviction closes the ImageBitmap, so the material samples white and the
 // TextureEntry tint (see makePrimMaterial) is all that is left on screen.
 // textureStateDiag already had this traversal -- the fix never came back here.
+//   * a material built with onBeforeCompile can bind textures straight to
+//     SHADER UNIFORMS, where `.map` cannot see them: the terrain blend
+//     material samples four ground textures (tTerrain0..3) but only slot 0
+//     doubles as mat.map, so slots 1-3 were invisible here and evicted out
+//     from under a shader still sampling them every frame. A disposed
+//     texture is worse than an unloaded one -- there is no image left to
+//     upload, so the sampler reads black rather than white, and
+//     diffuseColor.rgb *= detail turns the ground BLACK across every
+//     elevation band above the lowest. It needs enough textures to stream in
+//     to blow the budget first, which is why the ground goes black partway
+//     into a session rather than at login, and why the region's own terrain
+//     never comes back: watchTerrainTextureLoads has long since stopped
+//     polling.
 function collectMaterialTexIds(m, used) {
   if (!m) return;
   if (Array.isArray(m)) { for (const one of m) collectMaterialTexIds(one, used); return; }
   const mp = m.map;
   if (mp && mp.userData && mp.userData.texId) used.add(mp.userData.texId);
+  const ud = m.userData;
+  if (!ud) return;
+  // Slots the material declared for itself. Recorded at build time, so this
+  // holds even before onBeforeCompile has run (a material that has not been
+  // rendered yet has no .shader, and its textures can already be ready).
+  const extra = ud.extraTextures;
+  if (Array.isArray(extra)) {
+    for (const t of extra) if (t && t.userData && t.userData.texId) used.add(t.userData.texId);
+  }
+  // Generic backstop: any texture-valued uniform on a compiled custom shader,
+  // so the next onBeforeCompile material does not have to remember the line
+  // above to keep its pixels.
+  const uniforms = ud.shader && ud.shader.uniforms;
+  if (uniforms) {
+    for (const name of Object.keys(uniforms)) {
+      const v = uniforms[name] && uniforms[name].value;
+      if (v && v.isTexture && v.userData && v.userData.texId) used.add(v.userData.texId);
+    }
+  }
 }
 
 function collectObjectTexIds(o, used) {
@@ -3197,7 +3233,8 @@ function workerHud() {
     parts.push(`<span style="color:#ffb020;" title="geometry jobs waiting for a worker thread${ageTxt}">WQ:${queued}</span>`);
   }
   if (!parts.length) return '';
-  return ` &nbsp;|&nbsp; <b>W:</b> ` + parts.join(' · ');
+  // Bare parts: the HUD's NOTE row labels and places them (see updateHudStats).
+  return parts.join(' · ');
 }
 // Current worker %s without consuming the accumulators (for the hitch diag).
 function workerPctSnapshot() {
@@ -3206,6 +3243,17 @@ function workerPctSnapshot() {
   if (geoWorkers.length) out.geo = geoWorkers.map((w) => Math.round(w._stat.pct));
   return out;
 }
+// One HUD row: text into its own .val span, tooltip onto the row. Never
+// innerHTML on #hud-stats itself -- that would rebuild the labels (and, when
+// the clock canvas lived inside, its 2D context) ten times a second.
+function setHudRow(id, html, title) {
+  const val = document.getElementById(id);
+  if (!val) return;
+  val.innerHTML = html;
+  const row = val.parentElement;
+  if (row && title) row.title = title;
+}
+
 function updateHudStats() {
   if (_hudUpdateScheduled) return;
   _hudUpdateScheduled = true;
@@ -3241,20 +3289,6 @@ function updateHudStats() {
     const topHint = topPhase && topPhase.ms >= 1
       ? ` <span style="color:#ffd166;" title="hottest frame phase: msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms">top:${topPhase.name} ${topPhase.ms.toFixed(1)}ms</span>`
       : '';
-    const fetching = ` &nbsp;|&nbsp; <b>Load:</b> ${loadDot}${avgMs.toFixed(0)}ms` +
-      ` <span style="color:#8fb;" title="frames per second from the same average">(${fps}fps)</span>` + topHint +
-      ` &nbsp;|&nbsp; <b>Tex:</b> ${texSettled}/${texIssued}` +
-      ` <span style="color:#8fb;" title="wire bytes + IndexedDB hits">(${(texBytes / 1048576).toFixed(1)}MB${texIdbHits ? `, idb:${texIdbHits}` : ''})</span>` +
-      ` &nbsp;|&nbsp; <b>Mesh:</b> ${meshSettled}/${meshIssued}` +
-      (pendingMeshes > 0 ? ` <span style="color:#8fb;">(active)</span>` : '') +
-      (downloadsPaused ? ` <span style="color:#ffb020;" title="texture & mesh downloads paused — press Downloads to resume">⏸paused</span>` : '') +
-      (shadowsShed ? ` <span style="color:#ffb020;" title="severe auto-rescue: shadow pass off${SAFE_MODE ? ' (safe mode)' : ''}; recovers after 10s of healthy frames">noshadow</span>` : '') +
-      (textureFetchQueue.length > 0 ? ` <span style="color:#8fb;" title="textures waiting for a fetch slot">TQ:${textureFetchQueue.length}</span>` : '') +
-      (deferredFrameWork.length > 0 ? ` <span style="color:#8fb;" title="dress/refresh jobs spread over frames so input stays live">D:${deferredFrameWork.length}</span>` : '') +
-      (msgQueue.length > 0 ? ` <span style="color:#ffb020;" title="bridge messages waiting for a frame budget">Q:${msgQueue.length}</span>` : '') +
-      (cacheStats.texBytes > 0 || cacheStats.texEvict > 0 ? ` <span style="color:#8fb;" title="live texture est. bytes (hit ${cacheStats.texHit}/miss ${cacheStats.texMiss}, evicted ${cacheStats.texEvict}, failed ${cacheStats.texFailedEvict}, budget ${(TEX_BUDGET_BYTES / 1048576).toFixed(0)}MiB)">T:${(cacheStats.texBytes / 1048576).toFixed(1)}MB</span>` : '') +
-      (cacheStats.geoBytes > 0 || cacheStats.geoEvict > 0 ? ` <span style="color:#8fb;" title="live sculpt-geometry est. bytes (evicted ${cacheStats.geoEvict}, failed ${cacheStats.geoFailedEvict}, budget ${(GEO_BUDGET_BYTES / 1048576).toFixed(0)}MiB)">G:${(cacheStats.geoBytes / 1048576).toFixed(1)}MB</span>` : '') +
-      workerHud();
     if (loadColor === '#ff5252') {
       // Red frame: report the scene so the cause can be found and fixed --
       // the light must stay out of the red, not get used to it.
@@ -3299,18 +3333,56 @@ function updateHudStats() {
     } catch {}
     const cpu = `msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / ` +
       `pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms`;
-    const ri = document.getElementById('hud-render');
-    if (ri) {
-      ri.innerHTML = `<b>RENDER</b> ${renderVisible}/${renderManaged}` +
-        ` <span style="color:#7fe0a8;">(${offPct}% off${tinyCulledLastTick ? `, tiny:${tinyCulledLastTick}` : ''})</span>` +
-        ` &nbsp; <span style="color:#3ddc84;">+${lastTickIn} in</span>` +
-        ` <span style="color:#ffb020;">−${lastTickOut} out</span>` +
-        ` <span style="color:#8fb;" title="cumulative since login">tot +${renderEntered}/-${renderExited}</span>` +
-        ` <span title="${cpu}"> · ${gpu.calls} draws / ${(gpu.triangles / 1000).toFixed(0)}k tris / ${renderPixelRatio.toFixed(2)}×</span>${gpuPart}`;
-    }
+    // Four fixed rows, plus a fifth that appears only when something is off.
+    // Same figures as before, grouped by the question they answer instead of
+    // run together on one line; the detail each used to spell out inline is
+    // now the row's tooltip, so nothing is lost, it is just one hover away.
+    const sep = ' <span class="sep">·</span> ';
     const simClock = formatSimClock();
-    const clockPart = simClock ? ` &nbsp;|&nbsp; <b>Time:</b> <span style="color:#ffe08a;">${simClock}</span>` : '';
-    el.innerHTML = `<b>Region:</b> <span style="color:#7fe0a8;">${currentRegionName}</span>${clockPart} &nbsp;|&nbsp; <b>Pos:</b> <span style="color:#ffd166;">${simX}, ${simY}, ${simZ}</span> &nbsp;|&nbsp; <b>Objs:</b> ${_objCount}${fetching} &nbsp;|&nbsp; <b>Cache:</b> ${renderInfo.cachePct}% &nbsp;|&nbsp; <b>Avatars:</b> ${_avatarCount} &nbsp;|&nbsp; <b>Particles:</b> ${particleSystems.size} &nbsp;|&nbsp; <b>Sex:</b> ${selectedSex}`;
+
+    setHudRow('hs-where',
+      `<b style="color:#7fe0a8;">${currentRegionName}</b>${sep}` +
+      `<span style="color:#ffd166;" title="position in the region, metres (x, y, z)">${simX} ${simY} ${simZ}</span>${sep}` +
+      `<span style="color:#cde;">${compassHeading()}</span>` +
+      (simClock ? `${sep}<span style="color:#ffe08a;">${simClock}</span>` : ''),
+      `${currentRegionName} — sim coordinates and heading`);
+
+    const animeshCount = animRigMeshes.size;
+    setHudRow('hs-world',
+      `<b>${_objCount}</b> obj${sep}<b>${_avatarCount}</b> av` +
+      (animeshCount ? `${sep}<b style="color:#c9a0ff;">${animeshCount}</b> animesh` : '') +
+      (particleSystems.size ? `${sep}<b>${particleSystems.size}</b> fx` : '') +
+      `${sep}<span style="color:#7fe0a8;" title="roots drawn / managed: ${renderVisible}/${renderManaged}${tinyCulledLastTick ? `, tiny-culled ${tinyCulledLastTick}` : ''}. Churn this tick +${lastTickIn}/-${lastTickOut}, since login +${renderEntered}/-${renderExited}.">${renderVisible} drawn (${offPct}% off)</span>`,
+      'what is in the scene right now');
+
+    setHudRow('hs-frame',
+      `${loadDot}<b>${avgMs.toFixed(0)}ms</b> <span style="color:#8fb;">${fps}fps</span>${sep}` +
+      `<span title="${cpu}">${gpu.calls} draws${sep}${(gpu.triangles / 1000).toFixed(0)}k tris</span>` +
+      `${gpuPart ? sep + gpuPart.trim() : ''}${topHint ? sep + topHint.trim() : ''}`,
+      `frame ${avgMs.toFixed(0)}ms avg / ${peakMs.toFixed(0)}ms peak — ${loadWord} (shed ${shedLevel}, ${renderPixelRatio.toFixed(2)}x pixel ratio)`);
+
+    setHudRow('hs-stream',
+      `<span title="textures settled/issued, wire bytes${texIdbHits ? `, ${texIdbHits} from IndexedDB` : ''}">tex <b>${texSettled}</b>/${texIssued} (${(texBytes / 1048576).toFixed(1)}MB)</span>${sep}` +
+      `<span title="meshes settled/issued${pendingMeshes > 0 ? `, ${pendingMeshes} decoding` : ''}">mesh <b>${meshSettled}</b>/${meshIssued}${pendingMeshes > 0 ? '…' : ''}</span>${sep}` +
+      `<span title="share of texture requests served from cache">cache <b>${renderInfo.cachePct}%</b></span>` +
+      (cacheStats.texBytes > 0 || cacheStats.geoBytes > 0
+        ? `${sep}<span style="color:#8fb;" title="live texture ${(cacheStats.texBytes / 1048576).toFixed(1)}MiB of ${(TEX_BUDGET_BYTES / 1048576).toFixed(0)}MiB (hit ${cacheStats.texHit}/miss ${cacheStats.texMiss}, evicted ${cacheStats.texEvict}, failed ${cacheStats.texFailedEvict}); sculpt geometry ${(cacheStats.geoBytes / 1048576).toFixed(1)}MiB of ${(GEO_BUDGET_BYTES / 1048576).toFixed(0)}MiB (evicted ${cacheStats.geoEvict}, failed ${cacheStats.geoFailedEvict})">held ${((cacheStats.texBytes + cacheStats.geoBytes) / 1048576).toFixed(0)}MB</span>`
+        : ''),
+      'asset streaming and what the caches are holding');
+
+    // Only the abnormal: an empty NOTE row hides itself, so a quiet HUD is
+    // four lines and anything on the fifth is worth reading.
+    const notes = [];
+    if (downloadsPaused) notes.push(`<span style="color:#ffb020;" title="press Downloads to resume">⏸ downloads paused</span>`);
+    if (shadowsShed) notes.push(`<span style="color:#ffb020;" title="severe auto-rescue: shadow pass off${SAFE_MODE ? ' (safe mode)' : ''}; recovers after 10s of healthy frames">shadows off</span>`);
+    if (textureFetchQueue.length) notes.push(`<span title="textures waiting for a fetch slot">texQ ${textureFetchQueue.length}</span>`);
+    if (msgQueue.length) notes.push(`<span style="color:#ffb020;" title="bridge messages waiting for a frame budget">msgQ ${msgQueue.length}</span>`);
+    if (deferredFrameWork.length) notes.push(`<span title="dress/refresh jobs spread over frames so input stays live">defer ${deferredFrameWork.length}</span>`);
+    const workers = workerHud();
+    if (workers) notes.push(workers);
+    const notesRow = document.getElementById('hs-notes-row');
+    if (notesRow) notesRow.hidden = notes.length === 0;
+    setHudRow('hs-notes', notes.join(sep), 'conditions worth knowing about');
     drawAnalogClock();
     const compass = document.getElementById('hud-hdg');
     if (compass) compass.textContent = compassHeading();
@@ -4248,6 +4320,15 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
     disposeGeometry(old.geometry);
     if (old.skeleton) old.skeleton.dispose();
     targetMesh.userData._riggedMesh = null;
+  }
+  // An animesh part re-dressed through here (new asset, relink) leaves its
+  // silhouette behind otherwise, drawing a rig-shaped shell around geometry
+  // that has just been disposed. remountAnimRig builds a fresh one.
+  const oldShell = targetMesh.userData._animSilhouette;
+  if (oldShell) {
+    targetMesh.remove(oldShell);
+    try { oldShell.material.dispose(); } catch {}
+    targetMesh.userData._animSilhouette = null;
   }
   disposeGeometry(targetMesh.geometry);
   disposePrimMaterial(targetMesh.material);
@@ -6530,9 +6611,11 @@ function animeshRigMount(mesh) {
 // matchVolumeTransform (MAINT-8671) composes the ROOT part's bind_shape_matrix
 // rotation -- rows unscaled, inverted -- in front of it (bind_rot * obj_rot).
 // Mounting the rig with an identity local instead left every animesh whose
-// mesh was exported with a rotated bind pose lying on its side (the cow),
-// while assets exported in SL's frame (horses, cats) have an identity bind
-// rotation and never showed it. Identity for attachments (indra composes
+// mesh was exported with a rotated bind pose lying on its side, while assets
+// exported in SL's frame have an identity bind rotation and never showed it.
+// (Do not trust the asset names earlier revisions attached to those two
+// cases -- see assets/anim_root.js. A rig can also tip for a reason that has
+// nothing to do with bind_rot: see buildAnimRig on the boneInverse pairing.) Identity for attachments (indra composes
 // obj_rot * joint_rot there, no bind_rot), for a plain-prim root with no skin
 // block (script root + mesh child), and until the root's asset is cached --
 // syncAnimRootRotation picks it up per frame once it arrives. Math lives in
@@ -6620,16 +6703,27 @@ function homeAnimRig(mesh) {
 }
 
 // Build an object-local skeleton for an animesh mesh. Rest pose is derived
-// from the asset's own inverse bind matrices (exact by construction:
-// boneWorld * inverse == identity at rest, the same identity the worn-mesh
-// path verifies), with the avatar-skeleton hierarchy supplying parents.
-// Joints the avatar skeleton never heard of hang off the rig root.
+// from the asset's own inverse bind matrices (exact by construction: at rest
+// the rig reproduces riggedBindBake, the same bind pose the static fallback
+// of a rigged asset draws), with the avatar-skeleton hierarchy supplying
+// parents. Joints the avatar skeleton never heard of hang off the rig root.
 //
-// Uses slAffineToThree, NOT slInverseBindToThree/slBindShapeToThree: this
-// function derives the whole rest pose -- position and rotation -- from
-// these matrices, with no live avatar skeleton to borrow a position from
-// (unlike the worn-attachment path those two are tuned for), so translation
-// needs the full C*M*C^-1 frame conversion too. See assets/anim_frame.js.
+// Two DIFFERENT conversions of the same inverse-bind matrices, and they are
+// not interchangeable -- getting this wrong is what laid every animesh on
+// its side through v2.0.12:
+//
+//   rest pose (threeBind)  slAffineToThree, the full C*M*C^-1. This is the
+//       bone's world transform, read on its own with no live avatar skeleton
+//       to borrow a position from, so its translation must be relabelled
+//       into three's axes as well as its rotation.
+//   boneInverse (Skeleton) slInverseBindToThree, the asymmetric C*M. Its
+//       partner is the geometry, which buildMeshAssetGeometry baked with
+//       slBindShapeToThree (M*C^-1); the two halves supply the C and the
+//       C^-1 that the conjugation needs and cancel in the middle, exactly as
+//       on the worn path. Conjugating this one too inserts a spare C^-1
+//       between the joint and the bind shape, and the rig renders its bind
+//       pose in SL's frame -- a rigid 90-degree tip, cancelling the fix
+//       above. See assets/anim_frame.js and tests/anim_frame.test.mjs.
 function buildAnimRig(meshData, skelData) {
   const names = meshData.skin.jointNames;
   const invs = meshData.skin.inverseBindMatrix;
@@ -6727,7 +6821,10 @@ function buildAnimRig(meshData, skelData) {
   names.forEach((n, i) => {
     boneList.push(byName.get(n) || root);
     const a = invs && invs[i];
-    inverses.push(a && a.length === 16 ? slAffineToThree(THREE, a) : new THREE.Matrix4());
+    // NOT slAffineToThree: boneInverse's partner is the geometry, which
+    // buildMeshAssetGeometry baked with slBindShapeToThree (M*C^-1). The two
+    // asymmetric halves compose to the full conjugation -- see above.
+    inverses.push(a && a.length === 16 ? slInverseBindToThree(a) : new THREE.Matrix4());
   });
   const rig = { root, byName, skeleton: new THREE.Skeleton(boneList, inverses), rest: new Map() };
   for (const [name, bone] of byName) {
@@ -6750,6 +6847,49 @@ function resetAnimRig(rig) {
   }
 }
 
+// Animesh silhouette: a rim of colour that reads as "this thing is animated"
+// at a glance, so a rig can be picked out of a crowded scene (and told from
+// the static fallback of the same asset) without clicking anything.
+//
+// Inverted hull, not a post-process outline: a second SkinnedMesh sharing the
+// rig's geometry AND skeleton, expanded along the vertex normal and drawn
+// back-faces-only, so the front faces of the real body cover everything but
+// the fringe. Sharing the skeleton is what keeps the outline glued to the
+// body through every animation -- it is skinned by the same bones, in the
+// same pass, with no per-frame work here at all.
+//
+// The expansion has to happen BEFORE skinning. three's basic vertex shader
+// runs <skinnormal_vertex> ahead of <begin_vertex>, so `objectNormal` is
+// already in skinned space by then and adding it to the raw `transformed`
+// would offset the shell along a direction the skin transform then applies a
+// second time -- the outline would swim away from the body as the rig moves.
+// The raw `normal` attribute (always declared by three) is the pre-skin
+// direction, and <skinning_vertex> below carries the widened position through
+// exactly like any other vertex.
+const ANIMESH_SILHOUETTE_COLOR = 0xc9a0ff;
+function makeAnimeshSilhouetteMaterial() {
+  const mat = new THREE.MeshBasicMaterial({
+    color: ANIMESH_SILHOUETTE_COLOR,
+    side: THREE.BackSide,
+    transparent: true,
+    opacity: 0.55,
+    // Never write depth: the shell sits slightly proud of the body, and a
+    // depth-writing hull would z-fight the real surface and occlude whatever
+    // stands behind it by its full width.
+    depthWrite: false,
+    fog: true,
+  });
+  mat.onBeforeCompile = (shader) => {
+    // Metres, in the asset's own bind space (bind_shape_matrix is already
+    // baked into the geometry, so this is real-world scale, not normalised).
+    shader.uniforms.uOutline = { value: 0.025 };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float uOutline;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed += normalize(normal) * uOutline;');
+  };
+  return mat;
+}
+
 // Mount (or re-mount after an asset rebuild) the rig's skinned body,
 // mirroring the worn-attachment path: static placeholder geometry out,
 // skinned child in, same materials so face/texture updates keep working.
@@ -6768,6 +6908,15 @@ function remountAnimRig(mesh, meshData) {
     mesh.remove(old);
     disposeGeometry(old.geometry);
     mesh.userData._riggedMesh = null;
+  }
+  // The silhouette borrows the body's geometry (disposed just above) and the
+  // rig's skeleton, so there is nothing of its own to free but the material,
+  // which is per-rig and would otherwise leak on every asset rebuild.
+  const oldShell = mesh.userData._animSilhouette;
+  if (oldShell) {
+    mesh.remove(oldShell);
+    try { oldShell.material.dispose(); } catch {}
+    mesh.userData._animSilhouette = null;
   }
   const scale = mesh.userData._scale || [1, 1, 1];
   const geo = buildMeshAssetGeometry(meshData, scale, true);
@@ -6788,6 +6937,21 @@ function remountAnimRig(mesh, meshData) {
   mesh.geometry = emptyGeometry();
   mesh.add(sm);
   mesh.userData._riggedMesh = sm;
+  // Same geometry, same skeleton, drawn as a back-face shell behind the body.
+  const shell = new THREE.SkinnedMesh(geo, makeAnimeshSilhouetteMaterial());
+  shell.bind(rig.skeleton, new THREE.Matrix4());
+  shell.frustumCulled = false;
+  shell.boundingSphere = sm.boundingSphere;
+  shell.boundingBox = null;
+  // Decoration only: it must not cast shadows (it would fatten every one),
+  // and must be invisible to picking, or every click on an animesh would hit
+  // the shell instead of the body it is drawn around.
+  shell.castShadow = false;
+  shell.receiveShadow = false;
+  shell.raycast = () => {};
+  shell.renderOrder = (sm.renderOrder || 0) - 1;
+  mesh.add(shell);
+  mesh.userData._animSilhouette = shell;
   return true;
 }
 
@@ -7277,7 +7441,7 @@ loginForm.addEventListener('submit', async (e) => {
 // Remember-last-location (opt-in): while logged in, the sim's own position
 // for us is saved every few seconds; with the checkbox on, the next login
 // starts from that saved spot as a web-side "custom" start. Same localStorage
-// pattern as sex/draw-distance/brightness. URL ?start=/region params still
+// pattern as sex/draw-distance. URL ?start=/region params still
 // win (they apply after this prefill).
 const LAST_LOC_KEY = 'craftstorm-last-location';
 const REMEMBER_LOC_KEY = 'craftstorm-remember-loc';
@@ -7328,8 +7492,8 @@ prefillLastLocation();
 const drawDistanceInput = document.getElementById('draw-distance');
 const drawDistanceValue = document.getElementById('draw-distance-value');
 const DRAW_DISTANCE_STORAGE_KEY = 'craftstorm-draw-distance';
-// Remember the slider across reloads (same pattern as brightness below);
-// default 20m for heavy regions (see the slider element default).
+// Remember the slider across reloads; default 20m for heavy regions (see the
+// slider element's own default).
 try {
   const saved = Number(localStorage.getItem(DRAW_DISTANCE_STORAGE_KEY));
   if (Number.isFinite(saved) && saved >= 10 && saved <= 256) drawDistanceInput.value = String(saved);
@@ -7358,34 +7522,16 @@ drawDistanceInput.addEventListener('input', () => {
 // each pixel of drag would queue hundreds of full rebuilds.
 drawDistanceInput.addEventListener('change', sendDrawDistance);
 
-// Exposure control ("make it brighter"): a client-only render setting, no
-// bridge round-trip needed, so it applies live on every drag tick rather
-// than waiting for release like draw distance above. Requested after a
-// region with no usable terrain textures (see applyRealTerrainTextures)
-// left the ground looking flat and hard to read under the fixed lighting
-// this scene falls back to -- a manual override for exactly that case,
-// independent of whether real sun data (see applySunUpdate) ever arrives.
-const BRIGHTNESS_STORAGE_KEY = 'craftstorm-brightness';
-const brightnessInput = document.getElementById('brightness');
-const brightnessValue = document.getElementById('brightness-value');
-function applyBrightness(exposure) {
-  renderer.toneMappingExposure = exposure;
-  brightnessValue.textContent = `${exposure.toFixed(1)}×`;
-}
-if (brightnessInput) {
-  let savedBrightness = null;
-  try { savedBrightness = localStorage.getItem(BRIGHTNESS_STORAGE_KEY); } catch {}
-  const initial = savedBrightness ? Number(savedBrightness) : Number(brightnessInput.value);
-  if (Number.isFinite(initial) && initial > 0) {
-    brightnessInput.value = String(initial);
-    applyBrightness(initial);
-  }
-  brightnessInput.addEventListener('input', () => {
-    const exposure = Number(brightnessInput.value);
-    applyBrightness(exposure);
-    try { localStorage.setItem(BRIGHTNESS_STORAGE_KEY, String(exposure)); } catch {}
-  });
-}
+// Scene brightness is fixed at the top of the range the old slider offered.
+// That control existed because a region with no usable terrain textures (see
+// applyRealTerrainTextures) left the ground flat and hard to read under the
+// fallback lighting -- but in practice it was dragged straight to maximum and
+// left there, so the slider was a step between every user and the only
+// setting they wanted. Pinned here instead, with the storage key dropped so a
+// dimmer value remembered from an earlier session cannot resurrect itself
+// with no control left to undo it.
+const SCENE_EXPOSURE = 2.5;
+renderer.toneMappingExposure = SCENE_EXPOSURE;
 
 // Manual time of day. This grid's OpenSim build has no sun module (its
 // binaries carry ISunModule but no class implementing it), so
@@ -8088,7 +8234,7 @@ function isTypingTarget(el) {
   if (!el) return false;
   const tag = el.tagName;
   // A range slider is an INPUT but not a text field. Leaving one focused
-  // after dragging the draw-distance or brightness control sent every
+  // after dragging the draw-distance control sent every
   // subsequent arrow key to the slider instead of to the avatar, which reads
   // as "the arrows stopped working" until you click back on the view.
   if (tag === 'INPUT' && (el.type === 'range' || el.type === 'checkbox' || el.type === 'radio')) return false;
@@ -9201,7 +9347,7 @@ function runPixelProbe() {
       bg: scene.background && scene.background.getHexString ? scene.background.getHexString() : null,
       fog: scene.fog ? scene.fog.color.getHexString() : null,
       // Both are toneMapped:false, so if either were wrongly visible it
-      // would show as a bright patch the brightness slider cannot touch --
+      // would show as a bright patch scene exposure cannot touch --
       // worth confirming rather than assuming the visibility gate holds.
       sky: { sun: sunSprite.visible, moon: moonSprite.visible,
              sunDir: sunDirThree ? sunDirThree.toArray().map(n => +n.toFixed(2)) : null,

@@ -208,3 +208,104 @@ test('instance groups stay dense and disappear when empty', () => {
   assert.equal(groups.size, 0);
   assert.equal(scene.children.length, 0);
 });
+
+// The ground turning black partway into a session: the terrain blend material
+// samples four textures, but only slot 0 doubles as mat.map. Slots 1-3 live in
+// shader uniforms, so the texture budget's live set could not see them and
+// evicted them out from under a shader still sampling them -- and a disposed
+// texture reads BLACK, not the white an unloaded one gives.
+function texWithId(id) {
+  const t = new THREE.Texture();
+  t.userData = { texId: id, ready: true };
+  return t;
+}
+
+test('terrain blend slots survive the texture budget sweep', () => {
+  const scene = new THREE.Scene();
+  const c = vm.createContext({ THREE, scene, objectMeshes: new Map() });
+  vm.runInContext(['collectMaterialTexIds', 'collectObjectTexIds', 'liveTextureIds'].map(fn).join('\n'), c);
+
+  // Shaped like buildTerrainBlendMaterial's output: slot 0 is also mat.map,
+  // slots 1-3 reachable only through the recorded slots / compiled uniforms.
+  const [t0, t1, t2, t3] = ['g0', 'g1', 'g2', 'g3'].map(texWithId);
+  const mat = new THREE.MeshStandardMaterial({ map: t0 });
+  mat.userData.extraTextures = [t0, t1, t2, t3];
+  mat.userData.shader = {
+    uniforms: {
+      tTerrain0: { value: t0 }, tTerrain1: { value: t1 },
+      tTerrain2: { value: t2 }, tTerrain3: { value: t3 },
+      uRegionSize: { value: new THREE.Vector2(256, 256) }, // non-texture uniform
+    },
+  };
+  scene.add(new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat));
+
+  const used = c.liveTextureIds();
+  for (const id of ['g0', 'g1', 'g2', 'g3']) {
+    assert.ok(used.has(id), `slot ${id} must count as live or the sweep disposes it and the ground goes black`);
+  }
+});
+
+test('a custom shader uniform alone keeps a texture live', () => {
+  // The backstop path: a material that binds a texture only through
+  // onBeforeCompile, with no map and no recorded slot list.
+  const scene = new THREE.Scene();
+  const c = vm.createContext({ THREE, scene, objectMeshes: new Map() });
+  vm.runInContext(['collectMaterialTexIds', 'collectObjectTexIds', 'liveTextureIds'].map(fn).join('\n'), c);
+  const mat = new THREE.MeshStandardMaterial();
+  mat.userData.shader = { uniforms: { tCustom: { value: texWithId('custom') } } };
+  scene.add(new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat));
+  assert.ok(c.liveTextureIds().has('custom'));
+});
+
+test('an unreferenced texture is still evictable', () => {
+  // The guard must not turn into "nothing is ever evicted": a material that
+  // does not reference a texture keeps it out of the live set.
+  const scene = new THREE.Scene();
+  const c = vm.createContext({ THREE, scene, objectMeshes: new Map() });
+  vm.runInContext(['collectMaterialTexIds', 'collectObjectTexIds', 'liveTextureIds'].map(fn).join('\n'), c);
+  scene.add(new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshStandardMaterial({ map: texWithId('kept') })));
+  const used = c.liveTextureIds();
+  assert.ok(used.has('kept'));
+  assert.ok(!used.has('orphan'));
+});
+
+// The animesh silhouette is an inverted hull skinned by the rig's own
+// skeleton. Its one subtle requirement is WHERE the widening happens: before
+// <skinning_vertex>, and off the raw `normal` attribute rather than
+// `objectNormal`, which three has already pushed into skinned space by then.
+// Get it wrong and the outline drifts off the body as the rig animates --
+// invisible in a still frame, obvious in motion, and nothing throws.
+function compiledSilhouetteVertexShader() {
+  const c = vm.createContext({ THREE });
+  vm.runInContext(fn('makeAnimeshSilhouetteMaterial') +
+    '\nconst ANIMESH_SILHOUETTE_COLOR = 0xc9a0ff;', c);
+  const mat = c.makeAnimeshSilhouetteMaterial();
+  // three calls onBeforeCompile with the real chunk-laden source.
+  const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.basic.vertexShader, fragmentShader: '' };
+  mat.onBeforeCompile(shader);
+  return { mat, shader };
+}
+
+test('animesh silhouette widens before skinning, off the raw normal', () => {
+  const { shader } = compiledSilhouetteVertexShader();
+  const src = shader.vertexShader;
+  const widen = src.indexOf('transformed += normalize(normal) * uOutline;');
+  const skinning = src.indexOf('#include <skinning_vertex>');
+  const begin = src.indexOf('#include <begin_vertex>');
+  assert.ok(widen > 0, 'the widening line must be injected');
+  assert.ok(skinning > 0, 'three basic vertex shader should still have <skinning_vertex>');
+  assert.ok(widen > begin, 'widening needs `transformed`, declared by <begin_vertex>');
+  assert.ok(widen < skinning,
+    'widening must precede <skinning_vertex>, or the shell is skinned off an already-skinned normal');
+  assert.ok(!/transformed \+= .*objectNormal/.test(src),
+    'must not use objectNormal: <skinnormal_vertex> has already skinned it');
+  assert.equal(shader.uniforms.uOutline.value > 0, true, 'outline width must be positive');
+});
+
+test('animesh silhouette draws as a back-face shell that never writes depth', () => {
+  const { mat } = compiledSilhouetteVertexShader();
+  assert.equal(mat.side, THREE.BackSide, 'front faces of the body must cover all but the rim');
+  assert.equal(mat.depthWrite, false, 'a depth-writing hull z-fights the body and occludes what is behind it');
+  assert.equal(mat.transparent, true);
+});

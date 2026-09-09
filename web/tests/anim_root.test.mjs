@@ -77,8 +77,8 @@ test('rotated bind shape yields the INVERSE rotation, in three frame', () => {
   }
 });
 
-test('the root rotation undoes the bind shape rotation (cow stands up)', () => {
-  // A cow exported Y-up: its bind_shape_matrix rotates the model a quarter
+test('the root rotation undoes the bind shape rotation (asset stands up)', () => {
+  // An asset exported Y-up: its bind_shape_matrix rotates the model a quarter
   // turn about SL X. Composing the returned root rotation with that bind
   // rotation must be identity -- that is what makes indra render it upright.
   const Rc = rotX(deg(90));

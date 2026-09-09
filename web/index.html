@@ -8,6 +8,24 @@
   #canvas-wrap { position: absolute; inset: 0; }
   canvas { display: block; width: 100%; height: 100%; }
 
+  /* A frame around the 3D view. Overlay only, never a layout box: the
+     renderer sizes itself to window.innerWidth/innerHeight in four places
+     (see app.js's setSize calls and the pixel-ratio shedding that hangs off
+     them), so insetting the canvas would mean changing every one of them and
+     keeping the camera aspect in step. Drawn on top instead, it costs one
+     compositor layer and cannot desync the render size from the camera.
+     No z-index: it sits after #canvas-wrap and before the crosshair, HUD and
+     login in document order, which already stacks it exactly right. */
+  #view-frame {
+    position: absolute; inset: 6px; pointer-events: none; border-radius: 8px;
+    border: 1px solid rgba(150, 195, 235, .28);
+    /* Just a dark hairline inside the light one, so the edge reads against
+       both a bright sky and dark ground. No inner glow: a soft falloff wide
+       enough to see is also wide enough to dim the view, which would undo
+       the exposure this build just pinned to maximum. */
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .45);
+  }
+
   #login {
     position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
     background: radial-gradient(circle at 50% 40%, #22303c, #0a0e12);
@@ -26,27 +44,35 @@
 
   #hud { position: absolute; top: 10px; left: 10px; font-size: 12px; color: #cde; background: rgba(0,0,0,.35); padding: 8px 10px; border-radius: 6px; pointer-events: none; display: none; min-width: 320px; }
   #hud b { color: #fff; }
-  #hud-stats { font-size: 11px; color: #8fb; margin-top: 4px; }
+  /* Five fixed rows, each answering one question, so a glance finds the
+     figure it wants instead of scanning one long run-on line. Monospace and
+     a fixed label column keep the numbers in a stable place as they change;
+     the detail that used to be inline lives in each row's tooltip. */
+  #hud-stats { font-size: 11px; color: #8fb; margin-top: 4px; font-family: monospace; line-height: 1.5; }
+  #hud-stats .row { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+  #hud-stats .key { color: #8fa8bb; width: 4.6em; flex: none; letter-spacing: 1px; }
+  #hud-stats .row[hidden] { display: none; }
+  #hud-stats b { color: #cde; font-weight: 600; }
+  #hud-stats .sep { color: #46596a; }
   /* Hidden until real sun data exists to draw (see applySunUpdate) -- this
      server may never send any, same as the digital Time: readout beside it
-     in #hud-stats, so both default to absent rather than a fake/frozen face. */
+     in #hud-stats's WHEN field, so both default to absent rather than a
+     fake/frozen face. */
   /* Global canvas{width:100%;height:100%} (above) targets the main WebGL
      canvas filling its container -- it also stretched this one's 34x34
      pixel buffer to fill the whole HUD panel width. Pin its display size
      back to its actual resolution. */
   #hud-clock { width: 34px; height: 34px; margin-top: 4px; background: rgba(10,15,20,0.55); border: 1px solid rgba(255,224,138,0.35); border-radius: 50%; }
   #hud-clock[hidden] { display: none; }
-  #hud-render { font-size: 13px; color: #cde; margin-top: 3px; font-family: monospace; letter-spacing: 0.5px; }
   #hud-compass { position: relative; width: max-content; margin-top: 2px; font-family: monospace; }
   #compass-tape { display: block; background: rgba(10,15,20,0.55); border: 1px solid rgba(100,160,200,0.25); border-radius: 4px; }
   #hud-hdg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); font-size: 10px; color: #ffd166; letter-spacing: 1px; background: rgba(10,15,20,.65); padding: 0 4px; border-radius: 3px; white-space: nowrap; }
   /* #hud is pointer-events:none so it never eats clicks meant for the world;
      the slider has to opt back in or it cannot be dragged. */
-  #hud-draw, #hud-brightness, #hud-time { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
-  #hud-draw label, #hud-brightness label, #hud-time label { font-size: 11px; color: #cde; }
+  #hud-draw, #hud-time { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
+  #hud-draw label, #hud-time label { font-size: 11px; color: #cde; }
   #hud-time .tbtn { padding: 3px 8px; font-size: 11px; }
-  #hud-draw input[type=range], #hud-brightness input[type=range] { flex: 1; max-width: 160px; accent-color: #6cf; cursor: pointer; }
-  #brightness-value { font-size: 11px; color: #8fb; min-width: 32px; font-family: monospace; }
+  #hud-draw input[type=range] { flex: 1; max-width: 160px; accent-color: #6cf; cursor: pointer; }
   #draw-distance-value { font-size: 11px; color: #8fb; min-width: 38px; font-family: monospace; }
 
   #chatlog {
@@ -165,6 +191,7 @@
 <body>
 
 <div id="canvas-wrap"></div>
+<div id="view-frame"></div>
 <div id="crosshair"></div>
 <div id="target-hint"></div>
 
@@ -185,11 +212,6 @@
     <input id="draw-distance" type="range" min="10" max="256" step="1" value="20">
     <span id="draw-distance-value">20m</span>
   </div>
-  <div id="hud-brightness">
-    <label for="brightness">Brightness</label>
-    <input id="brightness" type="range" min="0.4" max="2.5" step="0.1" value="1.0">
-    <span id="brightness-value">1.0×</span>
-  </div>
   <!-- This grid's OpenSim build ships no sun module, so the day/night sync
        never receives a clock to follow. This drives the exact same path a
        real sun update would, so the lighting, sun/moon and clock all work
@@ -200,13 +222,17 @@
     <button id="set-noon" class="tbtn" type="button">Noon</button>
     <button id="set-night" class="tbtn" type="button">Night</button>
   </div>
-  <div id="hud-stats">Objs: 0 | Avatars: 0</div>
-  <!-- Own element, not nested in #hud-stats: that div's content is replaced
-       wholesale via innerHTML on every stats refresh (see updateHudStats),
-       which would tear down and recreate this canvas (and its 2D context)
-       every tick for no reason. -->
+  <!-- Each row's text is set on its own .val span (never innerHTML on the
+       block), so the rows, their labels and the clock canvas below survive
+       every refresh instead of being torn down and rebuilt 10x a second. -->
+  <div id="hud-stats">
+    <div class="row"><span class="key">WHERE</span><span class="val" id="hs-where">—</span></div>
+    <div class="row"><span class="key">WORLD</span><span class="val" id="hs-world">—</span></div>
+    <div class="row"><span class="key">FRAME</span><span class="val" id="hs-frame">—</span></div>
+    <div class="row"><span class="key">STREAM</span><span class="val" id="hs-stream">—</span></div>
+    <div class="row" id="hs-notes-row" hidden><span class="key">NOTE</span><span class="val" id="hs-notes"></span></div>
+  </div>
   <canvas id="hud-clock" width="34" height="34" hidden></canvas>
-  <div id="hud-render">RENDER —</div>
   <div id="hud-compass"><canvas id="compass-tape" width="110" height="20"></canvas><span id="hud-hdg">—</span></div>
 </div>
 
@@ -298,6 +324,16 @@
 <div id="version-badge" style="position: absolute; top: 10px; right: 10px; font-size: 11px; color: #9bb; background: rgba(10,15,20,0.7); border: 1px solid rgba(100,160,200,0.25); padding: 4px 8px; border-radius: 4px; pointer-events: none; z-index: 100; font-family: monospace;">
 </div>
 
-  <script type="module" src="app.js?v=2.0.10"></script>
+  <!-- Bump ?v= with APP_BUILD in app.js on every release. Freshness itself
+       does not depend on it: bridge.py's serve_static re-reads the file per
+       request and sends Cache-Control: no-store, so a plain reload already
+       gets the new module and the bridge never needs restarting for a
+       client-side change. What the query string buys is that it appears in
+       every console line and stack trace, so it is what a log claims the
+       build is -- and it sat at 2.0.10 while 2.0.11, 2.0.12 and 2.0.13
+       shipped, which is exactly how a v2.0.13 banner came to be read off
+       lines all labelled app.js?v=2.0.10. It is also the only defence left
+       if a caching proxy is ever put in front of the bridge. -->
+  <script type="module" src="app.js?v=2.1.0"></script>
 </body>
 </html>

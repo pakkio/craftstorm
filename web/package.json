@@ -1,6 +1,6 @@
 {
   "name": "craftstorm-web-bridge",
-  "version": "2.0.12",
+  "version": "2.1.0",
   "description": "OpenSim/CraftSim <-> browser bridge (Node.js EXPERIMENTAL port; supported runtime is bridge.py — see HANDOVER_TODO.md #15)",
   "main": "bridge.js",
   "scripts": {

@@ -1,27 +1,39 @@
 // Full similarity-transform (C * M * C^-1) conversion of an SL-frame affine
 // matrix into three's frame, preserving BOTH rotation and translation.
 //
-// app.js's slInverseBindToThree/slBindShapeToThree are deliberately
-// asymmetric (C*M and M*C^-1, not the full conjugation) -- correct for the
-// worn-attachment skinning path, where bone.matrixWorld comes from the live
-// avatar skeleton (already three-frame, built independently of these
-// matrices from skeleton.json) and only the ROTATION half of boneInverse
-// needs to line up with it. See the comment above slBindShapeToThree in
-// app.js: that asymmetric form is deliberate and was verified there against
-// 52 real joints of a worn attachment -- do not "fix" it to match this file.
+// ONE caller: the rest-pose half of buildAnimRig. Nothing that feeds
+// THREE.Skeleton or three's skinning should use it -- see below.
 //
-// buildAnimRig has no such live skeleton to borrow a position from: it
-// derives the ENTIRE rest pose -- position and rotation both -- from these
-// same asset matrices via restFromBind. The asymmetric conversion leaves
-// translation in SL's axis labeling, because a one-sided rotation multiply
-// cannot move a translation vector (C itself carries no translation, and
-// the missing trailing C^-1 is exactly the term that was supposed to
-// relabel the translation's axes). So every joint's rest position lands
-// with its "up" component on three's Z instead of Y -- not a rotation bug,
-// a full-body 90-degree tip. Confirmed against a real animesh asset: a cow
-// bind pose whose raw joint data is a normal upright quadruped (feet low,
-// spine/head high along SL Z), which the asymmetric conversion mislabels
-// onto three's Z and renders lying on its side.
+// app.js's slInverseBindToThree/slBindShapeToThree are deliberately
+// asymmetric (C*M and M*C^-1, not the full conjugation), and that is not a
+// bug to fix: they are two halves of one conjugation. Skinning evaluates
+//
+//     boneWorld * boneInverse * bindShape * v
+//              =  ... * (C*M_inv) * (M_bind*C^-1) * v
+//
+// so the leading C comes from boneInverse, the trailing C^-1 from the
+// geometry bake, and the frames cancel in the middle. Split that way the
+// composite is a proper conjugation while each half stays in the frame its
+// own consumer wants. Verified against 52 real joints of a worn attachment.
+//
+// buildAnimRig's REST POSE is the one thing on that path with no partner to
+// cancel against: it reads each joint's world transform straight off the
+// inverse bind matrix, with no live avatar skeleton to borrow a position
+// from, and hands it to a THREE.Bone whose axes are three's. A one-sided
+// rotation multiply cannot move a translation vector (C carries no
+// translation, and the missing trailing C^-1 is exactly the term that
+// relabels the translation's axes), so the asymmetric form leaves every
+// joint's rest position with its "up" component on three's Z instead of Y --
+// not a rotation bug, a rigid full-skeleton 90-degree tip.
+//
+// v2.0.12 diagnosed that correctly and then over-applied the cure to
+// buildAnimRig's boneInverse as well. That put a spare C^-1 between the
+// joint and the bind shape, which cancelled the rest-pose fix exactly: the
+// rig kept drawing its bind pose in SL's frame and every animesh stayed on
+// its side. The pairing is the invariant, and tests/anim_frame.test.mjs
+// pins it against the real app.js converters: at rest the rig must reproduce
+// riggedBindBake, the bake the static (un-rigged) fallback already draws
+// upright.
 //
 // Takes THREE as a parameter (like restFromBind) so this stays testable
 // without a DOM, against the real three.js build.

@@ -12,10 +12,14 @@
 // row-vector, rows are the basis images, so this strips scale), INVERTS the
 // result and takes its quaternion. Without that extra rotation an animesh
 // whose mesh was exported with a rotated bind pose renders lying on its side
-// even though the same asset is upright in the native viewer -- the exact
-// cow-vs-horse difference: a horse exported in SL's frame has an identity
-// bind rotation and never notices, a cow exported Y-up carries a quarter
-// turn. Attachments do not get bind_rot (indra uses obj_rot * joint_rot).
+// even though the same asset is upright in the native viewer. An asset
+// exported in SL's own frame has an identity bind rotation and never
+// notices; one exported Y-up carries a quarter turn and does. (Earlier
+// revisions of this comment named a specific in-world cow as the Y-up case.
+// That attribution is wrong -- that cow is not an animesh at all -- so the
+// asset that actually motivated this is unrecorded; the indra citation
+// above, not the anecdote, is what this code rests on.)
+// Attachments do not get bind_rot (indra uses obj_rot * joint_rot).
 //
 // Pure math, no three.js: returns the quaternion as [x, y, z, w] in THREE's
 // frame (SL Z-up -> three Y-up is (x, y, z) -> (x, z, -y), which for a

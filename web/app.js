@@ -24,6 +24,7 @@ import { buildVolumePositions, finishVolumePositions, estimateVolumeTris } from 
 import { bindShapeRootQuaternion } from './assets/anim_root.js';
 import { createFlySpeedEstimator, observeFlySample, resetFlySpeed } from './assets/fly_speed.js';
 import { restFromBind } from './assets/anim_rest.js';
+import { slAffineToThree } from './assets/anim_frame.js';
 
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
@@ -31,7 +32,7 @@ import { restFromBind } from './assets/anim_rest.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.0.11 (2026-09-09) - bridge.py: cooperative chunking in packet parsers, numpy-vectorized terrain IDCT and mesh vertex decode';
+const APP_BUILD = 'v2.0.12 (2026-09-09) - animesh rest pose: fix rigid 90deg tip (cow standing) via full SL->three frame conjugation in buildAnimRig';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -6623,6 +6624,12 @@ function homeAnimRig(mesh) {
 // boneWorld * inverse == identity at rest, the same identity the worn-mesh
 // path verifies), with the avatar-skeleton hierarchy supplying parents.
 // Joints the avatar skeleton never heard of hang off the rig root.
+//
+// Uses slAffineToThree, NOT slInverseBindToThree/slBindShapeToThree: this
+// function derives the whole rest pose -- position and rotation -- from
+// these matrices, with no live avatar skeleton to borrow a position from
+// (unlike the worn-attachment path those two are tuned for), so translation
+// needs the full C*M*C^-1 frame conversion too. See assets/anim_frame.js.
 function buildAnimRig(meshData, skelData) {
   const names = meshData.skin.jointNames;
   const invs = meshData.skin.inverseBindMatrix;
@@ -6632,7 +6639,7 @@ function buildAnimRig(meshData, skelData) {
     const a = invs && invs[i];
     if (!a || a.length !== 16 || !a.every(Number.isFinite)) return null;
     try {
-      return new THREE.Matrix4().copy(slInverseBindToThree(a)).invert();
+      return new THREE.Matrix4().copy(slAffineToThree(THREE, a)).invert();
     } catch {
       return null;
     }
@@ -6720,7 +6727,7 @@ function buildAnimRig(meshData, skelData) {
   names.forEach((n, i) => {
     boneList.push(byName.get(n) || root);
     const a = invs && invs[i];
-    inverses.push(a && a.length === 16 ? slInverseBindToThree(a) : new THREE.Matrix4());
+    inverses.push(a && a.length === 16 ? slAffineToThree(THREE, a) : new THREE.Matrix4());
   });
   const rig = { root, byName, skeleton: new THREE.Skeleton(boneList, inverses), rest: new Map() };
   for (const [name, bone] of byName) {

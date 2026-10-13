@@ -44,6 +44,7 @@
 #include "llagentlanguage.h"
 #include "llagentui.h"
 #include "llagentwearables.h"
+#include "llimage.h" // <FS:Beq/> [FIRE-36494] Image allocation failure telemetry
 #include "lldirpicker.h"
 #include "llfloaterimcontainer.h"
 #include "llimprocessing.h"
@@ -168,6 +169,7 @@
 #include <boost/algorithm/string.hpp>
 #include <boost/regex.hpp>
 #include <boost/throw_exception.hpp>
+#include <chrono>
 
 #if LL_WINDOWS
 #   include <share.h> // For _SH_DENYWR in processMarkerFiles
@@ -1551,7 +1553,11 @@ bool LLAppViewer::frame()
     {
         try
         {
+            const auto start = std::chrono::steady_clock::now();
             ret = doFrame();
+            const auto end = std::chrono::steady_clock::now();
+            const U64 doframe_time_us = (U64)std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+            LLTrace::sample(LLStatViewer::DOFRAME_TIME_US, doframe_time_us);
         }
         catch (const LLContinueError&)
         {
@@ -2576,6 +2582,8 @@ bool LLAppViewer::cleanup()
     // deleteSingleton() methods.
     LLSingletonBase::deleteAll();
 
+    LLUICtrlFactory::deleteSingleton();
+
     LLSplashScreen::hide();
 
     LL_INFOS() << "Goodbye!" << LL_ENDL;
@@ -3581,14 +3589,21 @@ bool LLAppViewer::initConfiguration()
     // <FS:Ansariel> Voice in multiple instances
     //if (mSecondInstance)
     //{
-    //  // This is the second instance of SL. Mute voice,
-    //  // but make sure the setting is *not* persisted.
-    //  LLControlVariable* enable_voice = gSavedSettings.getControl("EnableVoiceChat");
-    //  if (enable_voice)
-    //  {
-    //      const bool DO_NOT_PERSIST = false;
-    //      enable_voice->setValue(LLSD(false), DO_NOT_PERSIST);
-    //  }
+    //    // This is the second concurrent instance of SL.
+    //    // Disable voice for this session only, user should
+    //    // be able to enable voice manually, after that it
+    //    // works the same way as on primary instance.
+    //    LLControlVariable* enable_voice = gSavedSettings.getControl("EnableVoiceChat");
+    //    if (enable_voice && enable_voice->getValue().asBoolean())
+    //    {
+    //        LL_DEBUGS("AppInit") << "Disabling voice for this session only" << LL_ENDL;
+    //        // Will be saved as mValues[2] which does not get written to the file.
+    //        // This feels like a hack, but otherwise way too many controls have to
+    //        // be tracked manually instead of using xmls' control_name.
+    //        const bool DO_NOT_PERSIST = false;
+    //        LLSD::Boolean new_value = false;
+    //        enable_voice->setValue(new_value, DO_NOT_PERSIST);
+    //    }
     //}
     // </FS:Ansariel>
 
@@ -5284,6 +5299,7 @@ bool LLAppViewer::initCache()
     const uintmax_t disk_cache_size = disk_cache_mb * 1024ULL * 1024ULL;
     // </FS:Ansariel>
     const bool enable_cache_debug_info = gSavedSettings.getBOOL("EnableDiskCacheDebugInfo");
+    std::string cache_purge_path; // <FS:TJ/> Background cache purge the correct path
 
     bool texture_cache_mismatch = false;
     bool remove_vfs_files = false;
@@ -5338,6 +5354,7 @@ bool LLAppViewer::initCache()
         {
             LL_INFOS("AppCache") << "Cache location changed, cache needs purging" << LL_ENDL;
             gDirUtilp->setCacheDir(gSavedSettings.getString("CacheLocation"));
+            cache_purge_path = gDirUtilp->getExpandedFilename(LL_PATH_CACHE, ""); // <FS:TJ/> Background cache purge the correct path
             purgeCache(); // purge old cache
             gDirUtilp->deleteDirAndContents(gDirUtilp->getExpandedFilename(LL_PATH_CACHE, cache_dir_name));
             gSavedSettings.setString("CacheLocation", new_cache_location);
@@ -5353,6 +5370,13 @@ bool LLAppViewer::initCache()
         gSavedSettings.setString("NewCacheLocation", "");
         gSavedSettings.setString("NewCacheLocationTopFolder", "");
     }
+
+    // <FS:TJ> Background cache purge the correct path
+    if (cache_purge_path.empty())
+    {
+        cache_purge_path = gDirUtilp->getExpandedFilename(LL_PATH_CACHE, "");
+    }
+    // </FS:TJ>
 
     // <FS:Ansariel> Sound cache
     if (!gDirUtilp->setSoundCacheDir(gSavedSettings.getString("FSSoundCacheLocation")))
@@ -5423,7 +5447,7 @@ bool LLAppViewer::initCache()
     // </FS:Ansariel>
 
     // <FS:ND> For Windows, purging the cache can take an extraordinary amount of time. Rename the cache dir and purge it using another thread.
-    startCachePurge();
+    startCachePurge(cache_purge_path);
     // </FS:ND>
 
     LLSplashScreen::update(LLTrans::getString("StartupInitializingTextureCache"));
@@ -6889,6 +6913,16 @@ void LLAppViewer::forceErrorBadMemoryAccess()
     *crash = 0xDEADBEEF;
     return;
 }
+
+// <FS:Beq> [FIRE-36494] Force a deliberate LLImageBase allocation failure
+void LLAppViewer::forceErrorImageAllocationFailure()
+{
+    LL_WARNS() << "Forcing a deliberate LLImageBase allocation failure" << LL_ENDL;
+    LLImageBase::forceNextAllocationFailureForTesting();
+    LLPointer<LLImageRaw> image_raw = new LLImageRaw(127, 127, 4);
+    llassert(!image_raw->getData());
+}
+// </FS:Beq>
 
 void LLAppViewer::forceErrorInfiniteLoop()
 {

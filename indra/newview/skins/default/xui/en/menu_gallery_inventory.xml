@@ -205,10 +205,6 @@
          function="Inventory.DoToSelected"
          parameter="paste" />
     </menu_item_call>
-    <menu
-     label="Links"
-     layout="topleft"
-     name="Links">
     <menu_item_call
      label="Paste As Link"
      layout="topleft"
@@ -225,7 +221,6 @@
          function="Inventory.DoToSelected"
          parameter="replace_links" />
     </menu_item_call>
-    </menu>
     <menu_item_separator
      layout="topleft" 
      name="Paste Separator" />

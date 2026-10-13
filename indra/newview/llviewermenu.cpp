@@ -132,7 +132,6 @@
 #include "llviewertexturelist.h"
 #include "llvlcomposition.h"
 #include "llvoavatarself.h"
-#include "llvoicevivox.h"
 #include "llworld.h"
 #include "llworldmap.h"
 #include "pipeline.h"
@@ -348,6 +347,7 @@ void force_error_breakpoint();
 void force_error_llerror();
 void force_error_llerror_msg();
 void force_error_bad_memory_access();
+void force_error_image_allocation_failure(); // <FS:Beq/> [FIRE-36494] Image allocation failure telemetry
 void force_error_infinite_loop();
 void force_error_software_exception();
 void force_error_os_exception();
@@ -2973,6 +2973,17 @@ class LLAdvancedForceErrorBadMemoryAccessCoro : public view_listener_t
         return true;
     }
 };
+
+// <FS:Beq> [FIRE-36494] Image allocation failure telemetry
+class LLAdvancedForceErrorImageAllocationFailure : public view_listener_t
+{
+    bool handleEvent(const LLSD& userdata) override
+    {
+        force_error_image_allocation_failure();
+        return true;
+    }
+};
+// </FS:Beq>
 
 class LLAdvancedForceErrorInfiniteLoop : public view_listener_t
 {
@@ -11408,6 +11419,13 @@ void force_error_bad_memory_access()
     LLAppViewer::instance()->forceErrorBadMemoryAccess();
 }
 
+// <FS:Beq> [FIRE-36494] Image allocation failure telemetry
+void force_error_image_allocation_failure()
+{
+    LLAppViewer::instance()->forceErrorImageAllocationFailure();
+}
+// </FS:Beq>
+
 void force_error_infinite_loop()
 {
     LLAppViewer::instance()->forceErrorInfiniteLoop();
@@ -12129,7 +12147,9 @@ class LLWorldEnvSettings : public view_listener_t
     void defocusEnvFloaters()
     {
         //currently there is only one instance of each floater
-        std::vector<std::string> env_floaters_names = { "env_edit_extdaycycle", "env_fixed_environmentent_water", "env_fixed_environmentent_sky" };
+        // <FS:Ansariel> Compact environment edit floater option
+        //std::vector<std::string> env_floaters_names = { "env_edit_extdaycycle", "env_fixed_environmentent_water", "env_fixed_environmentent_sky" };
+        std::vector<std::string> env_floaters_names = { "env_edit_extdaycycle", "env_fixed_environmentent_water", "env_fixed_environmentent_sky", "fs_env_fixed_environmentent_water", "fs_env_fixed_environmentent_sky"};
         for (std::vector<std::string>::const_iterator it = env_floaters_names.begin(); it != env_floaters_names.end(); ++it)
         {
             LLFloater* env_floater = LLFloaterReg::findTypedInstance<LLFloater>(*it);
@@ -12333,19 +12353,27 @@ class LLWorldEnvPreset : public view_listener_t
 
         if (item == "new_water")
         {
-            LLFloaterReg::showInstance("env_fixed_environmentent_water", "new");
+            // <FS:Ansariel> Compact environment edit floater option
+            //LLFloaterReg::showInstance("env_fixed_environmentent_water", "new");
+            LLFloaterReg::showInstance(gSavedSettings.getBOOL("FSUseCompactEnvironmentFloaters") ? "fs_env_fixed_environmentent_water" : "env_fixed_environmentent_water", "new");
         }
         else if (item == "edit_water")
         {
-            LLFloaterReg::showInstance("env_fixed_environmentent_water", "edit");
+            // <FS:Ansariel> Compact environment edit floater option
+            //LLFloaterReg::showInstance("env_fixed_environmentent_water", "edit");
+            LLFloaterReg::showInstance(gSavedSettings.getBOOL("FSUseCompactEnvironmentFloaters") ? "fs_env_fixed_environmentent_water" : "env_fixed_environmentent_water", "edit");
         }
         else if (item == "new_sky")
         {
-            LLFloaterReg::showInstance("env_fixed_environmentent_sky", "new");
+            // <FS:Ansariel> Compact environment edit floater option
+            //LLFloaterReg::showInstance("env_fixed_environmentent_sky", "new");
+            LLFloaterReg::showInstance(gSavedSettings.getBOOL("FSUseCompactEnvironmentFloaters") ? "fs_env_fixed_environmentent_sky" : "env_fixed_environmentent_sky", "new");
         }
         else if (item == "edit_sky")
         {
-            LLFloaterReg::showInstance("env_fixed_environmentent_sky", "edit");
+            // <FS:Ansariel> Compact environment edit floater option
+            //LLFloaterReg::showInstance("env_fixed_environmentent_sky", "edit");
+            LLFloaterReg::showInstance(gSavedSettings.getBOOL("FSUseCompactEnvironmentFloaters") ? "fs_env_fixed_environmentent_sky" : "env_fixed_environmentent_sky", "edit");
         }
         else if (item == "new_day_cycle")
         {
@@ -13200,6 +13228,7 @@ void initialize_menus()
     view_listener_t::addMenu(new LLAdvancedForceErrorLlerrorMsg(), "Advanced.ForceErrorLlerrorMsg");
     view_listener_t::addMenu(new LLAdvancedForceErrorBadMemoryAccess(), "Advanced.ForceErrorBadMemoryAccess");
     view_listener_t::addMenu(new LLAdvancedForceErrorBadMemoryAccessCoro(), "Advanced.ForceErrorBadMemoryAccessCoro");
+    view_listener_t::addMenu(new LLAdvancedForceErrorImageAllocationFailure(), "Advanced.ForceErrorImageAllocationFailure"); // <FS:Beq/> [FIRE-36494] Image allocation failure telemetry
     view_listener_t::addMenu(new LLAdvancedForceErrorInfiniteLoop(), "Advanced.ForceErrorInfiniteLoop");
     view_listener_t::addMenu(new LLAdvancedForceErrorSoftwareException(), "Advanced.ForceErrorSoftwareException");
     view_listener_t::addMenu(new LLAdvancedForceOSException(), "Advanced.ForceErrorOSException");

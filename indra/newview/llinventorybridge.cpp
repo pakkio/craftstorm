@@ -147,7 +147,7 @@ namespace
 {
     constexpr bool is_context_submenu_branch(std::string_view name)
     {
-        return (name == "More") || (name == "create_new") || (name == INVENTORY_SUBMENU_MARKETPLACE) || (name == INVENTORY_SUBMENU_LINKS);
+        return (name == "More") || (name == "create_new") || (name == INVENTORY_SUBMENU_MARKETPLACE);
     }
 }
 
@@ -972,10 +972,7 @@ void LLInvFVBridge::getClipboardEntries(bool show_asset_id,
         {
             if (LLAssetType::lookupCanLink(obj->getType()))
             {
-                // <FS:PP> Submenus grouping
-                // items.push_back(std::string("Find Links"));
-                add_context_submenu_entry(items, INVENTORY_SUBMENU_LINKS, "Find Links");
-                // </FS:PP>
+                items.push_back(std::string("Find Links"));
             }
 
             if (!is_inbox && !single_folder_root)
@@ -1085,10 +1082,7 @@ void LLInvFVBridge::getClipboardEntries(bool show_asset_id,
         // </FS:TT>
         )
     {
-        // <FS:PP> Submenus grouping
-        // items.push_back(std::string("Paste As Link"));
-        add_context_submenu_entry(items, INVENTORY_SUBMENU_LINKS, "Paste As Link");
-        // </FS:PP>
+        items.push_back(std::string("Paste As Link"));
         if (!isClipboardPasteableAsLink() || (flags & FIRST_SELECTED_ITEM) == 0)
         {
             disabled_items.push_back(std::string("Paste As Link"));
@@ -1368,10 +1362,7 @@ void LLInvFVBridge::addLinkReplaceMenuOption(menuentry_vec_t& items, menuentry_v
 
     if (isAgentInventory() && obj && obj->getType() != LLAssetType::AT_CATEGORY && obj->getType() != LLAssetType::AT_LINK_FOLDER)
     {
-        // <FS:PP> Submenus grouping
-        // items.push_back(std::string("Replace Links"));
-        add_context_submenu_entry(items, INVENTORY_SUBMENU_LINKS, "Replace Links");
-        // </FS:PP>
+        items.push_back(std::string("Replace Links"));
 
         if (mRoot->getSelectedCount() != 1)
         {
@@ -2158,14 +2149,11 @@ void LLItemBridge::doShowOnMap(LLLandmark* landmark)
 
 void copy_slurl_to_clipboard_callback_inv(const std::string& slurl)
 {
-    // <FS:Zi> FIRE-31645 - Copy SLURL can fail, let the user know
     if (slurl.empty())
     {
         LLNotificationsUtil::add("LandmarkLocationUnknown");
         return;
     }
-    // </FS:Zi>
-
     gViewerWindow->getWindow()->copyTextToClipboard(utf8str_to_wstring(slurl));
     LLSD args;
     args["SLURL"] = slurl;
@@ -5004,7 +4992,7 @@ void LLFolderBridge::buildContextMenuOptions(U32 flags, menuentry_vec_t&   items
     // <FS:Ansariel> FIRE-11628: Option to delete broken links from AO folder
     if (mUUID == AOEngine::instance().getAOFolder())
     {
-        add_context_submenu_entry(items, INVENTORY_SUBMENU_LINKS, "Cleanup broken Links");
+        items.push_back(std::string("Cleanup broken Links"));
     }
     // </FS:Ansariel>
 
@@ -5149,7 +5137,7 @@ void LLFolderBridge::buildContextMenuOptions(U32 flags, menuentry_vec_t&   items
                 }
 
                 // <FS:Ansariel> FIRE-4595: Paste as Link missing for outfit folders
-                add_context_submenu_entry(items, INVENTORY_SUBMENU_LINKS, "Paste As Link");
+                items.push_back(std::string("Paste As Link"));
                 if (!isClipboardPasteableAsLink() || (flags & FIRST_SELECTED_ITEM) == 0)
                 {
                     disabled_items.push_back(std::string("Paste As Link"));
@@ -9436,10 +9424,14 @@ public:
             switch (type)
             {
             case LLSettingsType::ST_SKY:
-                LLFloaterReg::showInstance("env_fixed_environmentent_sky", LLSDMap("inventory_id", item->getUUID()), TAKE_FOCUS_YES);
+                // <FS:Ansariel> Compact environment edit floater option
+                //LLFloaterReg::showInstance("env_fixed_environmentent_sky", LLSDMap("inventory_id", item->getUUID()), TAKE_FOCUS_YES);
+                LLFloaterReg::showInstance(gSavedSettings.getBOOL("FSUseCompactEnvironmentFloaters") ? "fs_env_fixed_environmentent_sky" : "env_fixed_environmentent_sky", LLSDMap("inventory_id", item->getUUID()), TAKE_FOCUS_YES);
                 break;
             case LLSettingsType::ST_WATER:
-                LLFloaterReg::showInstance("env_fixed_environmentent_water", LLSDMap("inventory_id", item->getUUID()), TAKE_FOCUS_YES);
+                // <FS:Ansariel> Compact environment edit floater option
+                //LLFloaterReg::showInstance("env_fixed_environmentent_water", LLSDMap("inventory_id", item->getUUID()), TAKE_FOCUS_YES);
+                LLFloaterReg::showInstance(gSavedSettings.getBOOL("FSUseCompactEnvironmentFloaters") ? "fs_env_fixed_environmentent_water" : "env_fixed_environmentent_water", LLSDMap("inventory_id", item->getUUID()), TAKE_FOCUS_YES);
                 break;
             case LLSettingsType::ST_DAYCYCLE:
                 LLFloaterReg::showInstance("env_edit_extdaycycle", LLSDMap("inventory_id", item->getUUID())("edit_context", "inventory"), TAKE_FOCUS_YES);

@@ -695,6 +695,8 @@ public:
     void cleanup();
 
     void updateSilhouettes();
+    // CraftStorm: thin blue contour around clickable (touch-handler) root objects
+    void setClickableOutlines(const std::vector<LLViewerObject*>& roots);
     void renderSilhouettes(bool for_hud);
     void enableSilhouette(bool enable) { mRenderSilhouettes = enable; }
 
@@ -992,6 +994,7 @@ private:
     LLObjectSelectionHandle                 mSelectedObjects;
     LLObjectSelectionHandle                 mHoverObjects;
     LLObjectSelectionHandle                 mHighlightedObjects;
+    LLObjectSelectionHandle                 mClickableObjects;  // CraftStorm: outline-only, never selected
     std::set<LLPointer<LLViewerObject> >    mRectSelectedObjects;
 
     LLObjectSelection       mGridObjects;

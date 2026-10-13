@@ -258,6 +258,7 @@ LLSelectMgr::LLSelectMgr()
     mSelectedObjects = new LLObjectSelection();
     mHoverObjects = new LLObjectSelection();
     mHighlightedObjects = new LLObjectSelection();
+    mClickableObjects = new LLObjectSelection();
 
     mForceSelection = false;
     mShowSelection = false;
@@ -6527,6 +6528,42 @@ void LLSelectMgr::processForceObjectSelect(LLMessageSystem* msg, void**)
 
 extern F32  gGLModelView[16];
 
+// CraftStorm: keep one outline-only node per visible clickable root object.
+void LLSelectMgr::setClickableOutlines(const std::vector<LLViewerObject*>& roots)
+{
+    std::set<LLViewerObject*> wanted(roots.begin(), roots.end());
+    std::set<LLViewerObject*> have;
+
+    std::vector<LLSelectNode*> stale;
+    for (LLObjectSelection::iterator iter = mClickableObjects->begin();
+         iter != mClickableObjects->end(); ++iter)
+    {
+        LLSelectNode* node = *iter;
+        LLViewerObject* objectp = node->getObject();
+        if (objectp && wanted.count(objectp))
+        {
+            have.insert(objectp);
+        }
+        else
+        {
+            stale.push_back(node);
+        }
+    }
+    for (LLSelectNode* node : stale)
+    {
+        mClickableObjects->removeNode(node);
+    }
+    for (LLViewerObject* objectp : wanted)
+    {
+        if (!have.count(objectp))
+        {
+            LLSelectNode* node = new LLSelectNode(objectp, true);
+            node->selectAllTEs(true);
+            mClickableObjects->addNodeAtEnd(node);
+        }
+    }
+}
+
 void LLSelectMgr::updateSilhouettes()
 {
     S32 num_sils_genned = 0;
@@ -6540,6 +6577,7 @@ void LLSelectMgr::updateSilhouettes()
     }
 
     mHighlightedObjects->cleanupNodes();
+    mClickableObjects->cleanupNodes();
 
     if((cameraPos - mLastCameraPos).magVecSquared() > SILHOUETTE_UPDATE_THRESHOLD_SQUARED * currentCameraZoom * currentCameraZoom)
     {
@@ -6552,6 +6590,7 @@ void LLSelectMgr::updateSilhouettes()
             }
         } func;
         getSelection()->applyToObjects(&func);
+        mClickableObjects->applyToObjects(&func);
 
         mLastCameraPos = gAgentCamera.getCameraPositionGlobal();
     }
@@ -6559,6 +6598,7 @@ void LLSelectMgr::updateSilhouettes()
     std::vector<LLViewerObject*> changed_objects;
 
     updateSelectionSilhouette(mSelectedObjects, num_sils_genned, changed_objects);
+    updateSelectionSilhouette(mClickableObjects, num_sils_genned, changed_objects);
     if (mRectSelectedObjects.size() > 0)
     {
         //gGLSPipelineSelection.set();
@@ -7034,6 +7074,32 @@ void LLSelectMgr::renderSilhouettes(bool for_hud)
                 {
                     node->renderOneSilhouette(highlight_color);
                 }
+            }
+        }
+    }
+
+    // CraftStorm: thin blue contour on clickable objects (no face paint)
+    if (mClickableObjects->getNumNodes())
+    {
+        static const LLColor4 clickable_color(0.25f, 0.6f, 1.f, 1.f);
+        for (LLObjectSelection::iterator iter = mClickableObjects->begin();
+             iter != mClickableObjects->end(); iter++)
+        {
+            LLSelectNode* node = *iter;
+            LLViewerObject* objectp = node->getObject();
+            if (!objectp || objectp->isSelected() || objectp->isHUDAttachment() != for_hud)
+            {
+                continue;
+            }
+            if (objectp->mDrawable
+                && objectp->mDrawable->getVOVolume()
+                && objectp->mDrawable->getVOVolume()->isMesh())
+            {
+                renderMeshSelection_f(node, objectp, clickable_color);
+            }
+            else
+            {
+                node->renderOneSilhouette(clickable_color);
             }
         }
     }

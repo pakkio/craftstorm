@@ -309,3 +309,43 @@ test('animesh silhouette draws as a back-face shell that never writes depth', ()
   assert.equal(mat.depthWrite, false, 'a depth-writing hull z-fights the body and occludes what is behind it');
   assert.equal(mat.transparent, true);
 });
+
+test('clickable silhouette draws as a thin cyan back-face shell', () => {
+  const c = vm.createContext({ THREE });
+  vm.runInContext(
+    'const CLICKABLE_SILHOUETTE_COLOR = 0x00e5ff;\nconst CLICKABLE_SILHOUETTE_WIDTH = 0.008;\n' +
+    fn('makeClickableSilhouetteMaterial'), c);
+  const mat = c.makeClickableSilhouetteMaterial();
+  assert.equal(mat.side, THREE.BackSide);
+  assert.equal(mat.depthWrite, false);
+  assert.equal(mat.transparent, true);
+  assert.equal(mat.color.getHex(), 0x00e5ff, 'silhouette color must be electric cyan');
+
+  const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.basic.vertexShader, fragmentShader: '' };
+  mat.onBeforeCompile(shader);
+  assert.equal(shader.uniforms.uOutline.value, 0.008, 'outline must be thin (8mm)');
+  assert.ok(shader.vertexShader.includes('transformed += normalize(normal) * uOutline;'));
+});
+
+test('isClickableObject identifies clickAction, touchName, handleTouch and linkset root inheritance', () => {
+  const objectState = new Map();
+  const c = vm.createContext({
+    objectState,
+    _linksetRootOf: (id) => objectState.get(id)?.parentId || id,
+  });
+  vm.runInContext(fn('isClickableObject'), c);
+  const isClickable = c.isClickableObject;
+
+  assert.equal(isClickable({ isAvatar: true, clickAction: 1 }, 1), false, 'avatars are not clickable objects');
+  assert.equal(isClickable({ isAvatar: false, clickAction: 0 }, 2), false, 'plain object with clickAction 0 is not clickable');
+  assert.equal(isClickable({ isAvatar: false, clickAction: 1 }, 3), true, 'sit action is clickable');
+  assert.equal(isClickable({ isAvatar: false, clickAction: 2 }, 4), true, 'buy action is clickable');
+  assert.equal(isClickable({ isAvatar: false, touchName: 'Open Door' }, 5), true, 'custom touchName is clickable');
+  assert.equal(isClickable({ isAvatar: false, handleTouch: true }, 6), true, 'handleTouch flag is clickable');
+
+  // Linkset inheritance
+  objectState.set(100, { localId: 100, isAvatar: false, clickAction: 0, handleTouch: true });
+  objectState.set(101, { localId: 101, isAvatar: false, clickAction: 0, parentId: 100 });
+  assert.equal(isClickable(objectState.get(101), 101), true, 'child of touch-handled root inherits clickability');
+});
+

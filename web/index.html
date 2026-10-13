@@ -187,6 +187,261 @@
   #name-prompt .cancel:hover { background: rgba(30,40,48,.9); }
   #name-prompt .confirm { background: #3b8a5e; color: white; font-weight: 600; border-color: #3b8a5e; }
   #name-prompt .confirm:hover { background: #46a06d; }
+
+  /* HUD help is collapsed by default: two full lines of key bindings used to
+     take half the screen. Click the summary (or press H) to open it. */
+  #hud-help { pointer-events: auto; margin-bottom: 4px; }
+  #hud-help summary { cursor: pointer; list-style-position: inside; }
+  #hud-help[open] > div { margin-top: 4px; max-width: 520px; }
+  #hud-res { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
+
+  /* ---- Modern theme ------------------------------------------------------
+     One set of tokens, applied to every panel: dark translucent cards with a
+     hairline border, 12px radius, system font stack, a single blue accent
+     (the Craft-World blue), clear focus rings. Deliberately NO backdrop-filter
+     on the in-game panels: the 3D view redraws every frame, and blurring what
+     is behind a panel would re-run per frame on a page that is already
+     GPU-bound. The login card sits over a static backdrop, so it may blur. */
+  :root {
+    --text: #e8eef5; --muted: #93a4b5; --faint: #66788a;
+    --accent: #4aa8ff; --accent-strong: #2f8fe8; --ok: #5fd39a; --warn: #f2b84b; --bad: #f06a6a;
+    --card: rgba(13, 19, 27, .80); --card-solid: #0d131b;
+    --line: rgba(255, 255, 255, .09); --line-strong: rgba(255, 255, 255, .16);
+    --radius: 12px; --radius-sm: 8px;
+    --shadow: 0 8px 28px rgba(0, 0, 0, .45), 0 1px 0 rgba(255, 255, 255, .04) inset;
+    --font: Inter, "Segoe UI Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
+  }
+  body { font-family: var(--font); -webkit-font-smoothing: antialiased; }
+
+  #hud, #chatlog, #implog, #imtoast, #voice-roster, #name-prompt, #target-hint {
+    background: var(--card); color: var(--text);
+    border: 1px solid var(--line); border-radius: var(--radius);
+    box-shadow: var(--shadow); font-family: var(--font);
+  }
+  #hud { padding: 10px 12px; min-width: 300px; }
+  #hud b { color: var(--text); font-weight: 600; }
+  #hud-help summary { color: var(--text); font-weight: 600; font-size: 12px; letter-spacing: .2px; }
+  #hud-help summary .hint-key { color: var(--faint); font-weight: 500; }
+  #hud-help[open] > div { color: var(--muted); line-height: 1.5; font-size: 11.5px; }
+  #hud-help b { color: var(--accent); font-weight: 600; }
+  #hud-draw label, #hud-time label, #hud-res label { color: var(--muted); font-size: 11.5px; }
+  #draw-distance-value { color: var(--text); font-family: var(--mono); }
+  #hud-stats { font-family: var(--mono); font-size: 11px; line-height: 1.6; color: var(--muted); }
+  #hud-stats .key { color: var(--faint); letter-spacing: .8px; font-size: 10px; }
+  #hud-stats b { color: var(--text); }
+  #hud-stats .sep { color: var(--faint); }
+  #hud-clock, #compass-tape { background: rgba(255,255,255,.04); border-color: var(--line); }
+  #hud-hdg { color: var(--warn); background: rgba(13,19,27,.8); }
+
+  input[type=range] { -webkit-appearance: none; appearance: none; height: 4px; border-radius: 4px; background: var(--line-strong); outline: none; }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%; background: var(--accent); border: 2px solid var(--card-solid); box-shadow: 0 0 0 1px var(--accent); cursor: pointer; }
+  input[type=range]::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: var(--accent); border: 2px solid var(--card-solid); cursor: pointer; }
+  select, #hud-res select {
+    font: 12px var(--font); color: var(--text); background: rgba(255,255,255,.06);
+    border: 1px solid var(--line-strong); border-radius: 6px; padding: 4px 8px;
+  }
+  select option { background: var(--card-solid); color: var(--text); }
+
+  .tbtn, .cam-btn, #name-prompt button {
+    font: 500 12px var(--font); color: var(--text); background: rgba(13,19,27,.74);
+    border: 1px solid var(--line); border-radius: var(--radius-sm);
+    transition: background .12s, border-color .12s, transform .06s;
+  }
+  .tbtn { padding: 8px 12px; }
+  .tbtn:hover, .cam-btn:hover, #name-prompt .cancel:hover { background: rgba(30,42,56,.94); border-color: var(--line-strong); }
+  .tbtn:active, .cam-btn:active { background: var(--accent-strong); border-color: var(--accent); color: #fff; transform: translateY(1px); }
+  .tbtn:focus-visible, .cam-btn:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .tbtn[disabled] { opacity: .4; }
+  #name-prompt .confirm { background: var(--accent-strong); border-color: var(--accent); color: #fff; font-weight: 600; }
+  #name-prompt .confirm:hover { background: var(--accent); }
+
+  #chatlog, #implog { padding: 8px 12px; line-height: 1.45; }
+  #chatlog .name { color: var(--ok); }
+  #implog { border-color: rgba(167,139,250,.35); }
+  #implog .im-name { color: #b79cff; }
+  #implog .im-out { color: var(--accent); }
+  #implog .im-head { color: var(--muted); border-bottom-color: var(--line); }
+  #imtoast { border-color: rgba(167,139,250,.5); }
+  #imtoast b { color: #b79cff; }
+  #chatbar input, #name-prompt input {
+    background: var(--card); color: var(--text); border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm); padding: 9px 12px; font: 13px var(--font);
+  }
+  #chatbar input::placeholder { color: var(--faint); }
+  #chatbar input:focus { border-color: var(--accent); }
+
+  #voice-roster { padding: 10px 12px; }
+  .voice-roster-title { color: var(--muted); opacity: 1; font-weight: 600; letter-spacing: .4px; }
+  .voice-peer:hover { background: rgba(255,255,255,.08); }
+  .voice-peer .voice-dot { color: var(--faint); }
+  .voice-peer.speaking .voice-dot, .voice-peer .voice-level { color: var(--ok); }
+
+  #target-hint { padding: 8px 12px; border-color: rgba(74,168,255,.35); }
+  #target-hint .obj-name { color: var(--text); font-size: 13px; font-weight: 600; }
+  #target-hint .obj-dist { color: var(--muted); }
+  #target-hint .obj-li { font-size: 11px; color: var(--warn); margin-top: 3px; font-family: var(--mono); }
+  #target-hint .obj-info { font-size: 11px; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
+  #target-hint .obj-actions { color: var(--muted); }
+
+  #version-badge { background: var(--card) !important; color: var(--muted) !important; border: 1px solid var(--line) !important; border-radius: 999px !important; padding: 3px 10px !important; font-family: var(--mono) !important; }
+
+  #login { background: radial-gradient(1200px 700px at 50% 30%, #1d3144 0%, #0b1118 70%); }
+  #login form { background: rgba(16, 24, 33, .88); backdrop-filter: blur(16px); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 24px 60px rgba(0,0,0,.55); padding: 28px 32px; width: 320px; max-height: calc(100vh - 24px); overflow-y: auto; }
+  #login h1 { font-size: 20px; font-weight: 650; letter-spacing: -.2px; color: var(--text); }
+  #login p.hint, #login label { color: var(--muted); }
+  #login input, #login select { background: rgba(255,255,255,.05); color: var(--text); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 9px 10px; font: 13px var(--font); }
+  #login input:focus, #login select:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px rgba(74,168,255,.2); }
+  #login button { background: linear-gradient(180deg, var(--accent), var(--accent-strong)); border-radius: 10px; padding: 11px; font: 600 14px var(--font); box-shadow: 0 6px 16px rgba(47,143,232,.35); }
+  #login button:hover { filter: brightness(1.08); background: linear-gradient(180deg, var(--accent), var(--accent-strong)); }
+  #login-status { color: var(--bad); }
+  #login-build { color: var(--faint) !important; }
+  #login form, #chatlog, #implog, #voice-roster { scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.22) transparent; }
+  #fps-chip {
+    position: absolute; top: 10px; right: 10px; margin-top: 30px; z-index: 100; pointer-events: none;
+    font: 600 12px var(--mono); padding: 3px 10px; border-radius: 999px;
+    background: var(--card); border: 1px solid var(--line); color: var(--ok);
+  }
+  #fps-chip[data-level="ok"]  { color: var(--warn); }
+  #fps-chip[data-level="bad"] { color: var(--bad); }
+  #flash-notice {
+    position: absolute; left: 50%; bottom: 70px; transform: translateX(-50%) translateY(8px);
+    z-index: 120; pointer-events: none; opacity: 0; transition: opacity .15s, transform .15s;
+    font: 500 12px var(--font); color: var(--text); background: var(--card);
+    border: 1px solid var(--line-strong); border-radius: 999px; padding: 7px 14px; box-shadow: var(--shadow);
+  }
+  #flash-notice.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  /* ---- Inventory window (ui/inventory.js) ---- */
+  #inventory {
+    position: absolute; right: 16px; top: 64px; width: 380px; max-width: calc(100vw - 32px);
+    height: min(70vh, 560px); display: none; flex-direction: column; z-index: 45;
+    background: var(--card); color: var(--text); border: 1px solid var(--line);
+    border-radius: var(--radius); box-shadow: var(--shadow); padding: 8px 12px 10px; --win-pt: 8px;
+  }
+  .inv-toolbar { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+  .inv-toolbar .tbtn { padding: 6px 10px; }
+  .inv-toolbar .tbtn[disabled] { opacity: .35; cursor: default; }
+  .inv-filter { flex: 1; min-width: 0; font: 13px var(--font); color: var(--text); background: rgba(255,255,255,.06);
+    border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 6px 10px; }
+  .inv-filter:focus { outline: none; border-color: var(--accent); }
+  .inv-tree { flex: 1; overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.22) transparent; }
+  .inv-row { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 6px; cursor: pointer;
+    font-size: 12.5px; white-space: nowrap; user-select: none; }
+  .inv-row:hover { background: rgba(255,255,255,.07); }
+  .inv-row.sel { background: var(--accent-strong); color: #fff; }
+  .inv-caret { width: 10px; color: var(--muted); }
+  .inv-ico { width: 18px; text-align: center; }
+  .inv-name { overflow: hidden; text-overflow: ellipsis; }
+  .inv-path { margin-left: auto; padding-left: 8px; color: var(--faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+  .inv-row.sel .inv-path { color: rgba(255,255,255,.75); }
+  .inv-empty { color: var(--muted); padding: 12px 8px; font-size: 12px; }
+  .inv-status { margin-top: 6px; color: var(--muted); font-size: 11px; font-family: var(--mono); }
+  .inv-overlay { position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center;
+    background: rgba(5, 8, 12, .6); }
+  .inv-card { position: relative; max-width: min(720px, 92vw); max-height: 88vh; overflow: auto; padding: 18px 20px;
+    background: var(--card-solid); color: var(--text); border: 1px solid var(--line-strong); border-radius: 14px; box-shadow: var(--shadow); }
+  .inv-title { margin: 0 32px 12px 0; font-size: 16px; }
+  .inv-close { position: absolute; top: 12px; right: 12px; padding: 4px 9px; }
+  .inv-image { display: block; max-width: 100%; max-height: 60vh; margin: 0 auto 12px; border-radius: 8px; background: #000; }
+  .inv-text { margin: 0 0 12px; padding: 10px 12px; max-height: 55vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
+    font: 12.5px/1.5 var(--mono); color: var(--text); background: rgba(0,0,0,.35); border: 1px solid var(--line); border-radius: 8px;
+    user-select: text; tab-size: 4; min-width: min(560px, 80vw); }
+  .inv-text-note { color: var(--warn); font-family: var(--font); }
+  .inv-props { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; font-size: 12.5px; }
+  .inv-props dt { color: var(--muted); }
+  .inv-props dd { margin: 0; word-break: break-all; font-family: var(--mono); font-size: 12px; }
+  /* ---- Object editor (ui/editor.js) ---- */
+  #editor {
+    position: absolute; left: 16px; top: 64px; width: 360px; max-width: calc(100vw - 32px); display: none;
+    flex-direction: column; z-index: 45; background: var(--card); color: var(--text);
+    border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 8px 12px 10px; --win-pt: 8px;
+  }
+  .ed-title { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ed-sub { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  .ed-perm { font-size: 11.5px; margin: 4px 0 8px; color: var(--muted); }
+  .ed-perm.ok { color: var(--ok); } .ed-perm.no { color: var(--bad); }
+  .ed-form { display: flex; flex-direction: column; gap: 6px; }
+  .ed-row { display: grid; grid-template-columns: 78px 1fr 1fr 1fr; gap: 6px; align-items: center; }
+  .ed-row .ed-text { grid-column: 2 / 5; }
+  .ed-label { font-size: 12px; color: var(--muted); }
+  .ed-num, .ed-text { min-width: 0; font: 12.5px var(--mono); color: var(--text); background: rgba(255,255,255,.06);
+    border: 1px solid var(--line-strong); border-radius: 6px; padding: 5px 7px; }
+  .ed-text { font-family: var(--font); }
+  .ed-num:focus, .ed-text:focus { outline: none; border-color: var(--accent); }
+  .ed-num:disabled, .ed-text:disabled { opacity: .45; }
+  .ed-features { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .ed-section { font: 600 10.5px var(--font); letter-spacing: .9px; text-transform: uppercase; color: var(--muted);
+    border-top: 1px solid var(--line); padding-top: 8px; }
+  .ed-flags { display: flex; gap: 14px; flex-wrap: wrap; }
+  .ed-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
+  .ed-check input { accent-color: var(--accent); }
+  .ed-group { display: flex; flex-direction: column; gap: 6px; }
+  .ed-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; padding-left: 22px; }
+  .ed-mini { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }
+  .ed-color { width: 100%; height: 28px; padding: 0; border: 1px solid var(--line-strong); border-radius: 6px; background: none; }
+  .ed-section-row { display: flex; align-items: center; justify-content: space-between; }
+  .ed-tiny { padding: 2px 8px !important; font-size: 11px; }
+  .ed-contents { max-height: 160px; overflow-y: auto; scrollbar-width: thin; }
+  #editor { max-height: calc(100vh - 90px); overflow-y: auto; scrollbar-width: thin; }
+  .inv-edit { display: block; width: 100%; box-sizing: border-box; min-height: 40vh; resize: vertical; }
+  .inv-edit:focus { outline: none; border-color: var(--accent); }
+  .inv-save-bar { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin: -4px 0 12px; }
+  .inv-save-status { font-size: 12px; color: var(--ok); }
+  .inv-save-status.bad { color: var(--bad); }
+  .ed-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 10px; }
+  .ed-actions .tbtn { padding: 6px 10px; }
+  .ed-primary { background: var(--accent-strong) !important; border-color: var(--accent) !important; color: #fff !important; }
+  .ed-status { margin-top: 6px; color: var(--muted); font-size: 11px; font-family: var(--mono); min-height: 14px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  /* ---- Windows (see ui/windows.js) ---------------------------------------
+     Closed = display:none, open = forced visible, both !important so they win
+     over app.js's own inline display toggles. Headers are pseudo-elements so a
+     panel rebuilt with innerHTML keeps its header. */
+  .win-closed { display: none !important; }
+  #hud.win-open, #chatlog.win-open, #implog.win-open, #voice-roster.win-open { display: block !important; }
+  #toolbar.win-open, #campad.win-open, #inventory.win-open, #editor.win-open { display: flex !important; }
+  #hud.win { pointer-events: auto; }          /* so its header can be dragged */
+  .win-dragging { user-select: none; opacity: .92; }
+  .win-over-handle { cursor: grab; }
+  .win-dragging, .win-dragging.win-over-handle { cursor: grabbing; }
+
+  #hud, #voice-roster { --win-pt: 10px; }
+  #chatlog, #implog { --win-pt: 8px; }
+  .win-bar::before {
+    content: attr(data-win-title);
+    display: block; position: sticky; top: 0; z-index: 3;
+    box-sizing: border-box; height: 26px; line-height: 25px;
+    margin: calc(var(--win-pt, 8px) * -1) -12px 8px;
+    padding: 0 34px 0 12px;
+    font: 600 10.5px var(--font); letter-spacing: .9px; text-transform: uppercase;
+    color: var(--muted); background-color: rgba(26, 36, 49, .96);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M1 1l8 8M9 1L1 9' stroke='%2393a4b5' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 12px center;
+    border-bottom: 1px solid var(--line); border-radius: 11px 11px 0 0;
+    pointer-events: none;
+  }
+  .win-grip-row::before, .win-grip-col::before {
+    content: '\22EE\22EE'; display: flex; align-items: center; justify-content: center;
+    color: var(--faint); background: rgba(26, 36, 49, .9); border: 1px solid var(--line);
+    border-radius: 8px; letter-spacing: -3px; font-size: 14px; user-select: none; pointer-events: none;
+  }
+  .win-grip-row::before { width: 18px; align-self: stretch; }
+  .win-grip-col::before { content: '\22EF'; height: 18px; width: 100%; align-self: stretch; }
+
+  #win-dock {
+    position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+    display: none; gap: 4px; padding: 4px; z-index: 90;
+    background: var(--card); border: 1px solid var(--line); border-radius: 999px; box-shadow: var(--shadow);
+  }
+  #win-dock.show { display: flex; }
+  .dock-btn {
+    font: 500 12px var(--font); color: var(--muted); background: transparent;
+    border: 0; border-radius: 999px; padding: 6px 12px; cursor: pointer;
+    transition: background .12s, color .12s;
+  }
+  .dock-btn:hover { color: var(--text); background: rgba(255, 255, 255, .08); }
+  .dock-btn.on { color: #fff; background: var(--accent-strong); }
+  .dock-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>
 </head>
 <body>
@@ -207,12 +462,24 @@
 </div>
 
 <div id="hud">
+  <details id="hud-help">
+    <summary>Controls <span class="hint-key">(H)</span></summary>
   <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk &nbsp; <b>Shift</b> run &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>Space</b> jump &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
-  <div><b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> set display name &nbsp; Hover or click object: <b>T/E/DoubleClick/RightClick</b> touch, <b>G</b> sit &nbsp; <b>DoubleClick</b> ground: teleport &nbsp; <b>C</b> wireframe &nbsp; <b>Chat:</b> <code>/tp X Y | name</code>, <code>/im name msg</code></div>
+  <div><b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> set display name &nbsp; Hover or click object: <b>T/E/DoubleClick/RightClick</b> touch, <b>G</b> sit &nbsp; <b>DoubleClick</b> ground: teleport &nbsp; <b>C</b> wireframe &nbsp; <b>I</b> copy hovered object's details &nbsp; <b>Ctrl+I</b> inventory &nbsp; <b>Ctrl+E</b> edit hovered object &nbsp; <b>Chat:</b> <code>/tp X Y | name</code>, <code>/im name msg</code></div>
+  </details>
   <div id="hud-draw">
     <label for="draw-distance">Draw distance</label>
     <input id="draw-distance" type="range" min="10" max="256" step="1" value="20">
     <span id="draw-distance-value">20m</span>
+  </div>
+  <div id="hud-res" title="Render resolution. Auto lowers it when frames are slow (the default); pick a fixed value for a sharper picture at the cost of speed.">
+    <label for="res-select">Resolution</label>
+    <select id="res-select">
+      <option value="auto">Auto (adapts to speed)</option>
+      <option value="0.75">0.75x</option>
+      <option value="1">1x (sharp)</option>
+      <option value="native">Native (sharpest, slowest)</option>
+    </select>
   </div>
   <!-- This grid's OpenSim build ships no sun module, so the day/night sync
        never receives a clock to follow. This drives the exact same path a
@@ -220,9 +487,9 @@
        off it. -->
   <div id="hud-time">
     <label>Time of day</label>
-    <button id="set-afternoon" class="tbtn" type="button">3pm</button>
-    <button id="set-noon" class="tbtn" type="button">Noon</button>
-    <button id="set-night" class="tbtn" type="button">Night</button>
+    <button id="set-afternoon" class="tbtn" type="button" title="Set the sky and lighting to 3 pm (local only, this grid has no day/night cycle)">3pm</button>
+    <button id="set-noon" class="tbtn" type="button" title="Set the sky and lighting to noon (local only)">Noon</button>
+    <button id="set-night" class="tbtn" type="button" title="Set the sky and lighting to night (local only)">Night</button>
   </div>
   <!-- Each row's text is set on its own .val span (never innerHTML on the
        block), so the rows, their labels and the clock canvas below survive
@@ -257,19 +524,21 @@
 </div>
 
 <div id="toolbar">
-  <button class="tbtn" id="stand-btn">Stand</button>
-  <button class="tbtn" id="clear-cache-btn" title="Wipe all downloaded geometry and textures">Clear Cache</button>
-  <button class="tbtn" id="dl-pause-btn" title="Pause/resume texture & mesh downloads. Pausing aborts in-flight fetches (they resume where they stopped) so the window stays responsive.">⏸ Downloads</button>
+  <button class="tbtn" id="stand-btn" title="Stand up from whatever your avatar is sitting on">Stand</button>
+  <button class="tbtn" id="clear-cache-btn" title="Delete the locally cached geometry and textures, then reload the page. Use it if objects look wrong or stale.">Clear Cache</button>
+  <button class="tbtn" id="dl-pause-btn" title="Pause or resume texture and mesh downloads. Pausing keeps the window responsive; downloads resume where they stopped.">⏸ Downloads</button>
   <button class="tbtn" id="dl-resume-btn" style="display:none" title="Resume texture & mesh downloads exactly where they stopped.">▶ Resume</button>
-  <button class="tbtn" id="diag-copy-btn" title="Copy all parameters and measures to the clipboard as JSON — paste it back for diagnosis.">📋 Diag</button>
+  <button class="tbtn" id="diag-copy-btn" title="Copy performance numbers and settings to the clipboard as JSON, to paste into a bug report.">📋 Diag</button>
   <!-- Browser speech, not OpenSim voice: dictation fills the chat box (you
        still press Enter), and the reader speaks incoming chat aloud. -->
-  <button class="tbtn" id="dictate-btn" title="Detta un messaggio in italiano; poi premi Invio per inviarlo">🎤 Detta</button>
-  <button class="tbtn" id="speak-btn" title="Leggi ad alta voce la chat in arrivo (NPC compresi)">🔊 Leggi: off</button>
-  <button class="tbtn" id="voice-btn" disabled title="Log in to use voice">🎤 Voice</button>
-  <button class="tbtn" id="mic-btn" style="display:none" title="Mute microphone">🎙 Mic on</button>
+  <button class="tbtn" id="dictate-btn" title="Dictate a message in Italian into the chat box (microphone); then press Enter to send it.">🎤 Detta</button>
+  <button class="tbtn" id="speak-btn" title="Read incoming chat aloud, NPC messages included (text-to-speech, in the browser).">🔊 Leggi: off</button>
+  <button class="tbtn" id="voice-btn" disabled title="Join voice chat with people nearby (needs login; uses your microphone)">🎤 Voice</button>
+  <button class="tbtn" id="mic-btn" style="display:none" title="Mute or unmute your microphone in voice chat">🎙 Mic on</button>
 </div>
 <div id="voice-roster"></div>
+<div id="inventory" aria-label="Inventory"></div>
+<div id="editor" aria-label="Edit object"></div>
 
 <div id="login">
   <form id="login-form">
@@ -336,6 +605,9 @@
        shipped, which is exactly how a v2.0.13 banner came to be read off
        lines all labelled app.js?v=2.0.10. It is also the only defence left
        if a caching proxy is ever put in front of the bridge. -->
+  <script type="module" src="ui/windows.js?v=2.1.0"></script>
+  <script type="module" src="ui/inventory.js?v=2.1.0"></script>
+  <script type="module" src="ui/editor.js?v=2.1.0"></script>
   <script type="module" src="app.js?v=2.1.0"></script>
 </body>
 </html>

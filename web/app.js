@@ -47,7 +47,12 @@ console.log(`[craftstorm] app.js build: ${APP_BUILD}`);
 // so what the page claims to be running is what is actually running.
 for (const [id, prefix] of [['version-badge', ''], ['login-build', 'Build: ']]) {
   const el = document.getElementById(id);
-  if (el) el.textContent = prefix + APP_BUILD;
+  if (!el) continue;
+  // The full release note used to sit on screen as a banner across the top
+  // of the view; show "v2.1.0 (date)" and keep the rest as the tooltip.
+  const short = APP_BUILD.split(' - ')[0];
+  el.textContent = prefix + short;
+  el.title = APP_BUILD;
 }
 window.addEventListener('error', (e) => {
   console.error('[craftstorm] uncaught error:', e.message, e.error && e.error.stack);
@@ -117,7 +122,28 @@ window.addEventListener('resize', () => {
 // scene shimmers (every table, chair and floor edge crawls), which reads
 // exactly as "everything vibrates slightly".
 let renderScaleGoodT = 0;
+// Manual resolution (HUD "Resolution" select): 'auto' keeps the adaptive
+// scaler below; anything else pins the pixel ratio so the picture stays sharp
+// even when frames are slow.
+// _v2: the first version of this menu left people on 'native', which put a
+// heavy sim at 2-3 fps; everyone starts back on Auto.
+let resolutionChoice = 'auto';
+try { resolutionChoice = localStorage.getItem('craftstorm_resolution_v2') || 'auto'; } catch {}
+function fixedPixelRatio() {
+  if (resolutionChoice === 'auto') return null;
+  if (resolutionChoice === 'native') return Math.min(window.devicePixelRatio || 1, 2);
+  const v = parseFloat(resolutionChoice);
+  return Number.isFinite(v) ? v : null;
+}
+function applyResolutionChoice() {
+  const fixed = fixedPixelRatio();
+  if (fixed == null) return;
+  renderPixelRatio = fixed;
+  renderer.setPixelRatio(renderPixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+}
 function updateRenderScale(dt, frameMs) {
+  if (fixedPixelRatio() != null) return;
   renderScaleCooldown -= dt;
   // Huge hitch (>500ms: the 4000ms freezes): the gradual -0.1 step would need
   // dozens of bad frames to reach the floor. Snap straight to the floor now
@@ -1475,9 +1501,31 @@ function fetchTextureImage(textureId, tex, attempt = 0, edge = 512, isUpgrade = 
   }).catch(() => fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, url));
 }
 
+// Mesh bodies and outfits hide parts by putting a fully transparent texture
+// on them (a "hide" or alpha-cut face), and alphaTest only discards their
+// pixels after the GPU has skinned every vertex and shaded the fragments. A
+// worn mesh body has dozens of these, each rigged and ~13k vertices. Flag
+// them so their materials are switched off instead of drawn invisibly.
+// Only small textures are checked, at full resolution: such hide textures are
+// tiny (32x32), and a downscaled check of a big image could miss a small
+// opaque detail and hide a real texture.
+function isFullyTransparentBitmap(bitmap) {
+  try {
+    const w = bitmap.width, h = bitmap.height;
+    if (!w || !h || w * h > 128 * 128) return false;
+    const c = new OffscreenCanvas(w, h);
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(bitmap, 0, 0);
+    const d = g.getImageData(0, 0, w, h).data;
+    for (let i = 3; i < d.length; i += 4) if (d[i] > 2) return false;
+    return true;
+  } catch { return false; }
+}
+
 function decodeTextureBlob(blob, tex, edge, isUpgrade) {
   texBytes += blob.size || 0;
   return createImageBitmap(blob, { imageOrientation: 'flipY' }).then((bitmap) => {
+    if (!tex.userData.opaque) tex.userData.invisible = isFullyTransparentBitmap(bitmap);
     finishTextureDecode(tex, bitmap, edge);
   }).catch((err) => {
     // Corrupt blob (e.g. truncated IDB entry): retry once over HTTP unless
@@ -2565,7 +2613,7 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
   bodyGroup.rotation.y = Math.PI / 2;
   group.add(bodyGroup);
 
-  const ud = { isRealAvatar: true, headMat, upperMat, lowerMat, hairMat, sex, bones: null, ready: false };
+  const ud = { isRealAvatar: true, headMat, upperMat, lowerMat, hairMat, eyeMats: [eyeWhiteMat, irisMat, pupilMat], sex, bones: null, ready: false };
   group.userData = ud;
 
   function buildAvatarBody() {
@@ -2742,6 +2790,7 @@ const avatarNameSprites = new Map(); // localId -> { sprite, name }
 // GetDisplayNames capability (LLUDP only ever carries the legacy name).
 const displayNames = new Map();
 const avatarTexByFullId = new Map();
+window.avatarTexByFullId = avatarTexByFullId; // console debugging: copy(JSON.stringify([...avatarTexByFullId]))
 // A linkset's child prims report a position relative to their root, and the
 // sim doesn't guarantee the root prim's own update arrives first -- when a
 // child's parent hasn't rezzed yet we park it here (still visible, sitting
@@ -2840,6 +2889,7 @@ function rebuildSelfAvatar(sex, preserveServerBake = false) {
     if (cached) applyBakedTextures(selfAvatarMesh, cached);
   }
   applySelfHat();
+  hideSystemPartsForBom();   // the rebuilt body has fresh, visible materials
   updateHudStats();
 }
 
@@ -3171,6 +3221,13 @@ const texAnimSet = new Set();
 // 11k+ meshes every frame just to find the handful with _flexible -- O(n) per
 // frame that grows with region size for no reason.
 const flexSet = new Set();
+const _flexSwayQ = new THREE.Quaternion();
+const _flexParentQ = new THREE.Quaternion();
+const _flexUp = new THREE.Vector3();
+const _flexPivot = new THREE.Vector3();
+const _flexAxis = new THREE.Vector3();
+// Rotation axis for a steady breeze blowing roughly along world +X: up x wind.
+const _flexWindAxis = new THREE.Vector3(0, 1, 0).cross(new THREE.Vector3(1, 0, 0.35).normalize()).normalize();
 // Avatar lids: the per-frame avatar pose loop used to scan the whole
 // objectMeshes map (11k entries) every frame to find 1-2 avatars. Tracked
 // here instead: O(avatars) per frame, not O(objects).
@@ -3178,6 +3235,140 @@ const avatarLids = new Set();
 const particleSystems = registry.particles; // localId -> ParticleSystem
 const pendingTextures = registry.pendingTextures;
 window.objectMeshes = objectMeshes; window.objectState = objectState; window.particleSystems = particleSystems;
+// Console helper: craftMovers() -- the objects that received the most
+// position updates (birds, vehicles, swinging doors), with what each is made
+// of, so a moving thing can be inspected without having to hover it.
+window.craftMovers = (n = 8) => {
+  const rows = [...objectState.entries()]
+    .filter(([, st]) => !st.isAvatar && st.moveCount)
+    .sort((a, b) => b[1].moveCount - a[1].moveCount)
+    .slice(0, n)
+    .map(([lid, st]) => {
+      const m = objectMeshes.get(lid);
+      const kids = [...objectState.values()].filter(c => c.parentId === lid).length;
+      return { localId: lid, name: st.name, updates: st.moveCount, shape: st.shape, parentId: st.parentId,
+               children: kids, sculptType: st.sculptType, animated: st.animated, omega: st.omega || null,
+               texAnim: !!st.texAnim, flexible: !!st.flexible,
+               quat: m ? m.quaternion.toArray().map(v => +v.toFixed(3)) : null,
+               textures: [...new Set(st.textureIds || [st.textureId])].slice(0, 4) };
+    });
+  const json = JSON.stringify(rows);
+  try { navigator.clipboard.writeText(json); } catch {}
+  return json;
+};
+
+// Console helper: await craftPerf() -- times the scene for a few seconds with
+// different groups hidden, so we can see what the frame time is spent on
+// (avatar attachments vs nearby vs distant objects vs the bare world).
+// Restores everything afterwards and copies the table to the clipboard.
+window.craftPerf = async (secs = 3) => {
+  // Wall-clock bounded: a background tab gets no animation frames at all,
+  // and a rAF-only loop would then never finish.
+  const measure = () => new Promise((resolve) => {
+    let frames = 0, done = false, draws = 0, tris = 0;
+    const t0 = performance.now();
+    const step = () => {
+      if (done) return;
+      frames++; draws = renderer.info.render.calls; tris = renderer.info.render.triangles;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+    setTimeout(() => {
+      done = true;
+      resolve({ fps: +(frames * 1000 / (performance.now() - t0)).toFixed(1), draws, ktris: Math.round(tris / 1000) });
+    }, secs * 1000);
+  });
+  const camPos = camera.position;
+  const groups = { attachments: [], near: [], far: [] };
+  for (const [lid, m] of objectMeshes) {
+    const st = objectState.get(lid);
+    if (!st || st.isAvatar) continue;
+    if ((st.attachPoint || 0) > 0 || isAvatarLocalId(st.parentId)) { groups.attachments.push(m); continue; }
+    const d = m.getWorldPosition(new THREE.Vector3()).distanceTo(camPos);
+    (d < 30 ? groups.near : groups.far).push(m);
+  }
+  // Render layers, not .visible: the culling pass rewrites .visible every
+  // tick and would quietly undo the hide in the middle of a measurement.
+  // Layers are tested per object, so the whole subtree is moved.
+  const hide = (list) => { for (const m of list) m.traverse((o) => { if (o.userData.__perfMask == null) o.userData.__perfMask = o.layers.mask; o.layers.set(31); }); };
+  const show = (list) => { for (const m of list) m.traverse((o) => { if (o.userData.__perfMask != null) { o.layers.mask = o.userData.__perfMask; delete o.userData.__perfMask; } }); };
+  let gpuName = '';
+  try { const gl = renderer.getContext(); const ext = gl.getExtension('WEBGL_debug_renderer_info'); gpuName = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : ''; } catch {}
+  const out = { gpu: gpuName, pixelRatio: renderPixelRatio, counts: { attachments: groups.attachments.length, near: groups.near.length, far: groups.far.length } };
+  out.baseline = await measure();
+  hide(groups.attachments); out.noAttachments = await measure(); show(groups.attachments);
+  hide(groups.far); out.noFar30m = await measure(); show(groups.far);
+  hide(groups.near); hide(groups.far); hide(groups.attachments); out.terrainAndAvatarsOnly = await measure();
+  show(groups.near); show(groups.far); show(groups.attachments);
+  const json = JSON.stringify(out);
+  try { await navigator.clipboard.writeText(json); } catch {}
+  return json;
+};
+
+// Console helper: hover/click an object, then run craftInspect() -- it copies
+// what the renderer knows about it (state, prim shape parameters, scale,
+// rotation, geometry and its real size) to the clipboard for a bug report.
+window.copyHintReport = () => copyHintReport();
+// For ui/inventory.js: talk to the bridge, and where to drop a rezzed object
+// (two metres in front of the avatar, in sim coordinates).
+window.craftSend = (obj) => send(obj);
+window.craftHoveredId = () => selectedLocalId;
+// For ui/editor.js: an object's editable state in sim terms. Children of a
+// linkset report position/rotation relative to their root, as the sim does.
+window.craftObjectInfo = (lid) => {
+  const st = objectState.get(lid);
+  const m = objectMeshes.get(lid);
+  if (!st || !m || st.isAvatar) return null;
+  const q = m.userData._flexBase || m.quaternion;   // flexible prims: the rest pose, not the sway
+  const props = st.fullId ? objectPropertiesCache.get(st.fullId) : null;
+  const isChild = !!(st.parentId && !isAvatarLocalId(st.parentId));
+  return {
+    localId: lid, fullId: st.fullId, name: st.name || props?.name || '', desc: st.desc || props?.desc || '',
+    pos: (st.pos || threeToSim(m.position)).map(v => +(+v).toFixed(3)),
+    rot: [q.x, -q.z, q.y, q.w],                     // three -> sim (inverse of the set() in upserts)
+    scale: (m.userData._scale || [1, 1, 1]).map(v => +(+v).toFixed(3)),
+    isChild, attached: (st.attachPoint || 0) > 0 || isAvatarLocalId(st.parentId),
+    physical: !!st.isPhysical, temporary: !!st.isTemporary, phantom: !!st.isPhantom,
+    flexible: st.flexible || null, light: st.light || null,
+  };
+};
+window.craftRezPoint = () => {
+  const dir = camera.getWorldDirection(new THREE.Vector3()); dir.y = 0;
+  if (dir.lengthSq() < 1e-6) dir.set(0, 0, -1);
+  dir.normalize().multiplyScalar(2);
+  return threeToSim(playerPos.clone().add(dir)).map(v => +v.toFixed(2));
+};
+window.craftInspect = (id) => {
+  const lid = id ?? selectedLocalId;
+  const st = objectState.get(lid);
+  const m = objectMeshes.get(lid);
+  if (!st || !m) return JSON.stringify({ error: `no object ${lid} (hover or click one first)` });
+  const ud = {};
+  for (const [k, v] of Object.entries(m.userData)) {
+    if (v == null || ['string', 'number', 'boolean'].includes(typeof v)) ud[k] = v;
+    else if (Array.isArray(v) && v.length <= 8) ud[k] = v;
+    else if (k === '_vp') ud[k] = v;
+  }
+  const geo = m.geometry;
+  if (geo && !geo.boundingBox) geo.computeBoundingBox();
+  const bb = geo && geo.boundingBox;
+  const world = new THREE.Box3().setFromObject(m).getSize(new THREE.Vector3());
+  const out = {
+    localId: lid, name: st.name, shape: st.shape, pcode: st.pcode, parentId: st.parentId,
+    sculptType: st.sculptType, sculptId: st.sculptId, flexible: !!st.flexible,
+    textures: [...new Set(st.textureIds || [st.textureId])],
+    scale: m.scale.toArray().map(v => +v.toFixed(3)),
+    quat: m.quaternion.toArray().map(v => +v.toFixed(3)),
+    geometry: geo ? geo.type : m.type,
+    geoBox: bb ? [bb.min.toArray(), bb.max.toArray()].map(a => a.map(v => +v.toFixed(3))) : null,
+    worldSize: world.toArray().map(v => +v.toFixed(3)),
+    instanced: !!m.userData._instanceKey,
+    userData: ud,
+  };
+  const json = JSON.stringify(out);
+  try { navigator.clipboard.writeText(json); } catch {}
+  return json;
+};
 
 let currentRegionName = 'Nexus';
 let _objCount = 0, _avatarCount = 0;
@@ -4661,8 +4852,78 @@ function cloneWithTexXform(sharedTex, xf) {
   return t;
 }
 
+// Bakes on Mesh. Mesh bodies, heads and clothing mark the faces that should
+// show the wearer's own skin/outfit bake with a placeholder texture id instead
+// of a real asset (IMG_USE_BAKED_* in indra_constants.cpp). No such asset
+// exists, so those faces used to render with a leftover colour -- blue hands,
+// bare shoulders -- while the desktop viewer swaps the avatar's baked texture
+// in. Done here by substituting the bake id when the face's material is made,
+// and re-pointing already-made materials when the bake arrives.
+// Limitation: materials are shared by texture id, so every avatar's BoM faces
+// show the *self* bake; other avatars' BoM parts need a per-wearer material.
+const BOM_PLACEHOLDERS = new Map([
+  ['5a9f4a74-30f2-821c-b88d-70499d3e7183', 'head'],
+  ['ae2de45c-d252-50b8-5c6e-19f39ce79317', 'upper'],
+  ['24daea5f-0539-cfcf-047f-fbc40b2786ba', 'lower'],
+  ['52cc6bb6-2ee5-e632-d3ad-50197b1dcb8a', 'eyes'],
+  ['43529ce8-7faa-ad92-165a-bc4078371687', 'skirt'],
+  ['09aac1fb-6bce-0bee-7d44-caac6dbb6c63', 'hair'],
+]);
+function selfBakeId(slot) {
+  const m = avatarTexByFullId.get('self');
+  const id = m && m[slot];
+  return id && id !== '00000000-0000-0000-0000-000000000000' ? id : null;
+}
+// A mesh body hides the system body under it with an alpha layer. The
+// desktop viewer composites that alpha itself for its own avatar, but the
+// server bake this client gets is opaque skin, so the system body was drawn
+// whole under the mesh outfit and poked through it (skin patches at the
+// jacket's shoulders). Do what the alpha layer does: once any mesh face uses
+// the Bakes-on-Mesh placeholder for head/upper/lower, hide that system part.
+const BOM_SYSTEM_PART = { head: 'headMat', upper: 'upperMat', lower: 'lowerMat' };
+function hideSystemPartsForBom() {
+  const ud = selfAvatarMesh && selfAvatarMesh.userData;
+  if (!ud || !ud.isRealAvatar) return;
+  for (const [placeholder, slot] of BOM_PLACEHOLDERS) {
+    const matName = BOM_SYSTEM_PART[slot];
+    if (!matName || !ud[matName]) continue;
+    const used = (primMaterialKeysByTex.get(placeholder)?.size || 0) > 0;
+    if (used && ud[matName].visible) { ud[matName].visible = false; ud[matName].needsUpdate = true; }
+  }
+  // The stand-in hair and eyes belong to the system head.
+  if (ud.headMat && !ud.headMat.visible) {
+    if (ud.hairMesh) ud.hairMesh.visible = false;
+    for (const m of ud.eyeMats || []) m.visible = false;
+  }
+}
+
+function refreshBomMaterials() {
+  hideSystemPartsForBom();
+  for (const [placeholder, slot] of BOM_PLACEHOLDERS) {
+    const bakeId = selfBakeId(slot);
+    const keys = primMaterialKeysByTex.get(placeholder);
+    if (!bakeId || !keys) continue;
+    for (const key of keys) {
+      const mat = primMaterialCache.get(key);
+      if (!mat) continue;
+      loadTexture(bakeId, (ready) => {
+        const blend = !ready.userData.opaque;
+        mat.transparent = blend || mat.opacity < 1;
+        mat.alphaTest = blend ? 0.05 : 0;
+        mat.map = ready;
+        if (mat.userData.bomFallback) { mat.color.set(0xffffff); mat.userData.bomFallback = false; }
+        mat.needsUpdate = true;
+      }, 1);
+    }
+  }
+}
+
 function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, faceColor, texXform) {
   const tid = faceTextureId || defaultTextureId;
+  // The texture actually fetched: the wearer's bake for a Bakes-on-Mesh face.
+  const bomSlot = tid ? BOM_PLACEHOLDERS.get(tid) : null;
+  const loadId = bomSlot ? selfBakeId(bomSlot) : tid;
+  if (bomSlot) queueMicrotask(hideSystemPartsForBom);   // after the key is registered below
   // A prim's own RGBA from the TextureEntry. Alpha here is where object-level
   // transparency lives -- a veil is usually an opaque texture on a face whose
   // colour alpha is below 1 -- and the tint multiplies the texture. It has to
@@ -4677,12 +4938,12 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
   if (cached) {
     // Re-assert priority so a shared material still gets its texture bumped up
     // the fetch queue when a closer object asks for it.
-    if (tid) loadTexture(tid, null, priority);
+    if (loadId) loadTexture(loadId, null, priority);
     return cached;
   }
   const alpha = col ? col[3] : 1;
   const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.02, side: THREE.DoubleSide });
-  if (tid) {
+  if (loadId) {
     // Blending is decided when the texture resolves: an opaque one stays
     // transparent:false so it keeps early-z and skips the per-frame sort.
     // The callback settles the final map, because a transformed face needs the
@@ -4690,14 +4951,19 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
     // in the still-blank shared texture while the fetch is in flight -- and
     // must not clobber a clone the callback already installed synchronously
     // for an asset that was cached and ready.
-    const t = loadTexture(tid, (ready) => {
+    const t = loadTexture(loadId, (ready) => {
       const texNeedsBlend = !ready.userData.opaque;
+      if (ready.userData.invisible) mat.visible = false;   // see isFullyTransparentBitmap
       mat.transparent = texNeedsBlend || alpha < 1;
       mat.alphaTest = texNeedsBlend ? 0.05 : 0;
       mat.map = xf ? cloneWithTexXform(ready, xf) : ready;
       mat.needsUpdate = true;
     }, priority);
     if (t && !mat.map) { mat.map = t; mat.needsUpdate = true; }
+  } else if (bomSlot) {
+    // Bake not known yet: skin tone until refreshBomMaterials() swaps it in.
+    mat.color.set(0xdfbfa6);
+    mat.userData.bomFallback = true;
   } else {
     mat.color.set(untexturedPrimColor(shape));
   }
@@ -5246,7 +5512,7 @@ function makePrimGeometry(shape, scale, detail = 'high') {
         geo.scale(sx, sy, sz);
         return geo;
       }
-      return makeSLBoxGeometry(sx, sy, sz);
+      return makeSLBoxGeometry(sx, sz, sy);   // SL order: see default below
     }
     case 'sculpt': {
       const geo = new THREE.SphereGeometry(0.5, segs, rings);
@@ -5254,7 +5520,11 @@ function makePrimGeometry(shape, scale, detail = 'high') {
       return geo;
     }
     default: {
-      return makeSLBoxGeometry(sx, sy, sz);
+      // makeSLBoxGeometry takes SL's frame (x, y = depth, z = up) and converts
+      // to three.js itself; sy/sz above are already three.js (up, depth).
+      // Passing them straight through swapped height and depth, so a tall thin
+      // board (1.6 x 0.05 x 3.2) was drawn lying flat -- a rod seen edge-on.
+      return makeSLBoxGeometry(sx, sz, sy);
     }
   }
 }
@@ -5542,6 +5812,7 @@ function upsertObject(msg) {
       }
       mesh.userData._shape = shape;
       mesh.userData._scale = scale;
+      mesh.userData._vp = msg.volumeParams || null;   // kept for craftInspect()
       mesh.userData._localId = msg.localId;
       mesh.userData._colorKey = faceColorKey(msg.faceColors);
       mesh.userData._detail = 'high';
@@ -5564,6 +5835,7 @@ function upsertObject(msg) {
     const priority = meshTexturePriority(mesh);
     mesh.userData._shape = shape;
     mesh.userData._scale = msg.scale;
+    mesh.userData._vp = msg.volumeParams || null;
     if (mesh.userData._instanceKey && hasVolumeFeatures(msg.volumeParams, shape)) {
       // It has just been revealed to need its own swept geometry.
       unInstance(msg.localId, mesh);
@@ -5685,7 +5957,7 @@ function upsertObject(msg) {
   // Lights & Flexibles
   if (!isAvatar) {
     if (msg.light) applyLightToMesh(mesh, msg.light);
-    if (msg.flexible) { mesh.userData._flexible = msg.flexible; flexSet.add(msg.localId); }
+    if (msg.flexible) { mesh.userData._flexible = msg.flexible; mesh.userData._flexBase = null; flexSet.add(msg.localId); }
     if (msg.text) applyTextToMesh(mesh, msg.text, msg.scale);
   }
 
@@ -5775,6 +6047,10 @@ function upsertObject(msg) {
     isAvatar,
     isSelf: msg.isSelf,
     isPhantom: msg.isPhantom !== undefined ? msg.isPhantom : (prev?.isPhantom || false),
+    isPhysical: msg.isPhysical !== undefined ? msg.isPhysical : (prev?.isPhysical || false),
+    isTemporary: msg.isTemporary !== undefined ? msg.isTemporary : (prev?.isTemporary || false),
+    handleTouch: msg.handleTouch !== undefined ? !!msg.handleTouch : (prev?.handleTouch || false),
+    isScripted: msg.isScripted !== undefined ? !!msg.isScripted : (prev?.isScripted || false),
     // Animated-object (animesh) flag, sent on the linkset root's extended
     // mesh params. See animeshFlagged.
     animated: msg.animated !== undefined ? !!msg.animated : (prev?.animated || false),
@@ -5859,7 +6135,12 @@ function applyObjectTransform(msg) {
   if (st.isAvatar) pos.y -= 0.8;
   mesh.position.copy(pos);
   if (msg.rot) mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
+  if (mesh.userData._flexible) {   // the sim's transform is the new rest pose to sway around
+    mesh.userData._flexBase = mesh.quaternion.clone();
+    mesh.userData._flexBasePos = mesh.position.clone();
+  }
   st.pos = msg.pos;
+  st.moveCount = (st.moveCount || 0) + 1;   // see craftMovers()
   updateInstancedPlacement(msg.localId, mesh, msg.pos);
   updateSpatialHash(msg.localId);
   pickDirty = true;
@@ -5878,9 +6159,11 @@ function applyAvatarTextures(msg) {
   // their own bake -- this only skips the default-guest case.
   if (isDefaultGuestAvatar(msg)) {
     console.log('[craftstorm] skipping bare-skin guest bake, keeping local clothing');
+    if (msg.isSelf) refreshBomMaterials();
     return;
   }
   applyBakedTextures(mesh, msg);
+  if (msg.isSelf) refreshBomMaterials();
 }
 
 // Uses the same rule as the name tag: an identity still on the pooled guest
@@ -5934,6 +6217,13 @@ function killObject(localId) {
       if (n.isSkinnedMesh && n.skeleton) n.skeleton.dispose();
     });
     objectMeshes.delete(localId);
+  }
+  if (selectedLocalId === localId) {
+    selectedLocalId = null;
+    selectedFullId = null;
+    clearClickableSilhouette();
+  } else if (_currentSilhouettedMesh && _currentSilhouettedMesh.userData?._localId === localId) {
+    clearClickableSilhouette();
   }
   const st = objectState.get(localId);
   if (st?.fullId) avatarMeshByFullId.delete(st.fullId);
@@ -7219,6 +7509,14 @@ function handleBridgeMessage(msg) {
     case 'object_transform':
       applyObjectTransform(msg);
       break;
+    case 'inv_folder':
+    case 'inv_error':
+    case 'inv_result':
+    case 'inv_asset':
+    case 'obj_contents':
+    case 'notecard_saved':
+      window.dispatchEvent(new CustomEvent('craft-inv', { detail: msg }));
+      break;
     case 'avatar_tex':
       console.log('[bridge avatar_tex]', msg);
       applyAvatarTextures(msg);
@@ -7256,6 +7554,7 @@ function handleBridgeMessage(msg) {
       applyTerrainPatch(msg);
       break;
     case 'object_properties': {
+      window.dispatchEvent(new CustomEvent('craft-objprops', { detail: msg }));   // ui/editor.js
       const { fullId, name, desc, touchName, sitName } = msg;
       if (fullId) {
         objectPropertiesCache.set(fullId, { name, desc, touchName, sitName });
@@ -7265,6 +7564,7 @@ function handleBridgeMessage(msg) {
             if (desc) st.desc = desc;
             if (touchName) st.touchName = touchName;
             if (sitName) st.sitName = sitName;
+            if (selectedLocalId === lid) updateClickableSilhouette(lid);
 
             const newShape = resolveObjectShape(st);
             const m = objectMeshes.get(lid);
@@ -8243,6 +8543,16 @@ function isTypingTarget(el) {
 
 let lastEscTime = 0;
 window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyE') {
+    window.craftEditor?.open(selectedLocalId);   // ui/editor.js: edit the hovered object
+    e.preventDefault();
+    return;
+  }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyI') {
+    window.craftWindows?.toggle('inventory');   // see ui/windows.js, ui/inventory.js
+    e.preventDefault();
+    return;
+  }
   if (isTypingTarget(document.activeElement)) {
     if (e.code === 'Escape') {
       document.activeElement.blur();
@@ -8272,6 +8582,8 @@ window.addEventListener('keydown', (e) => {
     case 'PageDown': case 'Numpad3': setMoveKey('pgdn', true); e.preventDefault(); break;
     case 'KeyF': setFlying(!flying); break;
     case 'KeyC': toggleWireframe(scene); e.preventDefault(); break;
+    case 'KeyH': { const hh = document.getElementById('hud-help'); if (hh) hh.open = !hh.open; e.preventDefault(); break; }
+    case 'KeyI': if (!e.ctrlKey) { copyHintReport(); e.preventDefault(); } break;
     case 'KeyN': showNamePrompt(); e.preventDefault(); break;
     case 'KeyT': if (selectedLocalId != null) touchObject(selectedLocalId); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
@@ -8415,6 +8727,19 @@ document.getElementById('clear-cache-btn').addEventListener('click', async () =>
     window.location.reload();
   }
 });
+{
+  const resSel = document.getElementById('res-select');
+  if (resSel) {
+    resSel.value = resolutionChoice;
+    resSel.addEventListener('change', () => {
+      resolutionChoice = resSel.value;
+      try { localStorage.setItem('craftstorm_resolution_v2', resolutionChoice); } catch {}
+      if (resolutionChoice === 'auto') { renderScaleGoodT = 0; renderScaleCooldown = 0; }
+      else applyResolutionChoice();
+    });
+    applyResolutionChoice();
+  }
+}
 // toolbar touch/sit buttons (added dynamically if not exist)
 let touchBtn = document.getElementById('touch-btn');
 if (!touchBtn) {
@@ -8422,6 +8747,7 @@ if (!touchBtn) {
   touchBtn.id = 'touch-btn';
   touchBtn.className = 'tbtn';
   touchBtn.textContent = 'Touch';
+  touchBtn.title = 'Touch the object you are aiming at (same as T, E or double-click): triggers its script, e.g. opens a menu or a door';
   touchBtn.addEventListener('click', () => { if (selectedLocalId!=null) touchObject(selectedLocalId); });
   document.getElementById('toolbar').prepend(touchBtn);
 }
@@ -8431,6 +8757,7 @@ if (!sitBtn) {
   sitBtn.id = 'sit-btn';
   sitBtn.className = 'tbtn';
   sitBtn.textContent = 'Sit';
+  sitBtn.title = 'Sit on the object you are aiming at (same as G)';
   sitBtn.addEventListener('click', () => { if (selectedFullId) send({ type:'sit', fullId:selectedFullId}); });
   document.getElementById('toolbar').prepend(sitBtn);
 }
@@ -8466,6 +8793,61 @@ function getObjectName(st) {
   return 'Object';
 }
 
+// Land Impact estimate for the hover hint. This grid's GetObjectCost
+// capability answers a flat 1, so work it out here the way the desktop viewer
+// does: each prim is 1; a mesh costs its streaming cost, i.e. its triangle
+// counts weighted by how much screen area each level of detail covers at the
+// object's radius, scaled to a 250k-triangle budget. Only the highest LOD is
+// loaded here, so the lower ones are assumed to halve each step. The linkset
+// total is rounded up. It is an estimate and is marked with a ~.
+const _liCache = new Map(); // root localId -> { t, li, prims }
+function _linksetRootOf(id) {
+  let root = id;
+  for (let i = 0; i < 12; i++) {
+    const p = objectState.get(root)?.parentId;
+    if (!p || isAvatarLocalId(p) || !objectState.has(p)) break;
+    root = p;
+  }
+  return root;
+}
+function _meshStreamingCost(mesh) {
+  let tris = 0;
+  mesh.traverse((o) => {
+    const g = o.geometry;
+    if (g && o.isMesh) tris += (g.index ? g.index.count : (g.attributes.position?.count || 0)) / 3;
+  });
+  if (tris <= 0) return 1;
+  const size = new THREE.Box3().setFromObject(mesh).getSize(new THREE.Vector3());
+  const radius = Math.max(size.length() * 0.5, 0.01);
+  const maxD = 512;
+  const dLowest = Math.min(radius / 0.03, maxD), dLow = Math.min(radius / 0.06, maxD), dMid = Math.min(radius / 0.24, maxD);
+  const maxArea = 102944, clampA = (a) => Math.min(Math.max(a, 1), maxArea);
+  let high = Math.min(Math.PI * dMid * dMid, maxArea), mid = Math.min(Math.PI * dLow * dLow, maxArea), low = Math.min(Math.PI * dLowest * dLowest, maxArea), lowest = maxArea;
+  lowest -= low; low -= mid; mid -= high;
+  high = clampA(high); mid = clampA(mid); low = clampA(low); lowest = clampA(lowest);
+  const tot = high + mid + low + lowest;
+  const weighted = (tris * high + tris / 2 * mid + tris / 4 * low + tris / 8 * lowest) / tot;
+  return Math.max(1, weighted / 250000 * 15000);
+}
+function estimateLandImpact(localId) {
+  const root = _linksetRootOf(localId);
+  const now = performance.now();
+  const hit = _liCache.get(root);
+  if (hit && now - hit.t < 2000) return hit;
+  let total = 0, prims = 0;
+  for (const [id, s] of objectState) {
+    if (s.isAvatar) continue;
+    if (id !== root && _linksetRootOf(id) !== root) continue;
+    prims++;
+    const m = objectMeshes.get(id);
+    total += (m && m.userData._isMeshAsset) ? _meshStreamingCost(m) : 1;
+  }
+  const res = { t: now, li: Math.max(1, Math.ceil(total)), prims: Math.max(1, prims) };
+  _liCache.set(root, res);
+  if (_liCache.size > 200) _liCache.delete(_liCache.keys().next().value);
+  return res;
+}
+
 function updateTargetHint(st, dist) {
   const objName = getObjectName(st);
   const distStr = typeof dist === 'number' ? dist.toFixed(1) : dist;
@@ -8483,7 +8865,187 @@ function updateTargetHint(st, dist) {
     actions.push('G to sit');
     actionText = actions.join(' · ');
   }
-  targetHint.innerHTML = `<span class="obj-name">${escapeHtml(objName)}</span> <span class="obj-dist">${distStr}m</span><div class="obj-actions">${actionText}</div>`;
+  let liLine = '';
+  if (!isAv && selectedLocalId != null) {
+    try {
+      const li = estimateLandImpact(selectedLocalId);
+      liLine = `<div class="obj-li" title="Estimated Land Impact of the whole linked object (prims count 1 each, meshes by their triangle cost)">Land Impact ~${li.li} · ${li.prims} ${li.prims === 1 ? 'prim' : 'prims'}</div>`;
+    } catch {}
+  }
+  let infoLine = '';
+  if (!isAv && selectedLocalId != null) {
+    try { infoLine = objectInfoLine(selectedLocalId, st); } catch {}
+  }
+  targetHint.innerHTML = `<span class="obj-name">${escapeHtml(objName)}</span> <span class="obj-dist">${distStr}m</span>${liLine}${infoLine}<div class="obj-actions">${actionText}${isAv ? '' : ' · I to copy details'}</div>`;
+}
+
+// I: copy the hovered object's hint plus everything behind it -- the
+// craftInspect() data (prim parameters, scale, rotation, geometry) and where
+// the frame time is going right now (% of the frame per CPU phase, the rest
+// being GPU/browser wait) -- as one JSON blob to paste into a bug report.
+function perfBreakdown() {
+  const frame = Math.max(loadAvgMs, 0.001);
+  const cpu = {};
+  let cpuSum = 0;
+  for (const [k, v] of Object.entries(perfStats)) {
+    if (v > 0.005) { cpu[k] = +(v / frame * 100).toFixed(1); cpuSum += v; }
+  }
+  return {
+    frameMs: +frame.toFixed(1), fps: +(1000 / frame).toFixed(1),
+    cpuPct: cpu, cpuTotalPct: +(cpuSum / frame * 100).toFixed(1),
+    gpuOrWaitPct: +Math.max(0, 100 - cpuSum / frame * 100).toFixed(1),
+    draws: renderer.info.render.calls, ktris: Math.round(renderer.info.render.triangles / 1000),
+    pixelRatio: renderPixelRatio, shedLevel,
+  };
+}
+// Short on-screen notice; the chat window may be closed, so it can't go there.
+function flashNotice(text) {
+  let el = document.getElementById('flash-notice');
+  if (!el) { el = document.createElement('div'); el.id = 'flash-notice'; document.body.appendChild(el); }
+  el.textContent = text;
+  el.classList.add('show');
+  clearTimeout(flashNotice._t);
+  flashNotice._t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+function copyHintReport() {
+  const report = {
+    hint: (targetHint && targetHint.style.display !== 'none') ? targetHint.innerText : null,
+    object: selectedLocalId != null ? JSON.parse(window.craftInspect(selectedLocalId) || 'null') : null,
+    perf: perfBreakdown(),
+    build: APP_BUILD.split(' - ')[0],
+  };
+  const json = JSON.stringify(report, null, 1);
+  const done = (ok) => flashNotice(ok ? 'Copied: hint, object data and CPU breakdown' : 'Copy failed (browser refused the clipboard)');
+  try { navigator.clipboard.writeText(json).then(() => done(true), () => done(false)); } catch { done(false); }
+}
+
+// What the object is made of, for the hover hint -- the same facts
+// craftInspect() prints, so nobody has to open the console to find out why
+// something looks or moves wrong: kind (prim shape / mesh / sculpt / animesh),
+// size in metres, and the things that make it move.
+function objectInfoLine(lid, st) {
+  const m = objectMeshes.get(lid);
+  const sc = m && m.userData._scale;
+  let kind = st.shape || 'prim';
+  if (st.sculptType === 5) kind = st.animated ? 'animesh' : 'mesh';
+  else if (st.sculptType) kind = 'sculpt';
+  if (m && m.userData._volume) kind += ' (cut/hollow)';
+  const parts = [kind];
+  if (sc && sc.length === 3) parts.push(sc.map(v => (+v).toFixed(2)).join(' × ') + ' m');
+  const moves = [];
+  if (st.moveCount) moves.push(`moving (${st.moveCount} updates)`);
+  if (isSpinning(st.omega)) moves.push('spinning');
+  if (st.flexible) moves.push('flexible');
+  if (texAnimSet.has(lid)) moves.push('animated texture');
+  if (st.parentId && !isAvatarLocalId(st.parentId)) moves.push('linked part');
+  if ((st.attachPoint || 0) > 0) moves.push(`worn (point ${st.attachPoint})`);
+  if (moves.length) parts.push(moves.join(', '));
+  return `<div class="obj-info">${escapeHtml(parts.join(' · '))}</div>`;
+}
+
+// Clickable object silhouette: a thin cyan rim shown when aiming at / hovering
+// an interactive (touch-handler, sit, buy, pay, open, or scripted) object,
+// mirroring CraftStorm desktop's clickable object highlight.
+// Inverted hull expanded along the vertex normal, drawn back-faces-only with
+// depthWrite:false so the front faces cover the body, leaving a crisp hairline.
+const CLICKABLE_SILHOUETTE_COLOR = 0x00e5ff; // electric cyan
+const CLICKABLE_SILHOUETTE_WIDTH = 0.008;    // 8mm (thin outline, vs animesh's 25mm)
+
+function isClickableObject(st, localId) {
+  if (!st || st.isAvatar) return false;
+  if ((typeof st.clickAction === 'number' && st.clickAction > 0) ||
+      (st.touchName && typeof st.touchName === 'string' && st.touchName.trim().length > 0) ||
+      st.handleTouch) {
+    return true;
+  }
+  if (localId != null) {
+    const rootId = _linksetRootOf(localId);
+    if (rootId && rootId !== localId) {
+      const rootSt = objectState.get(rootId);
+      if (rootSt && !rootSt.isAvatar) {
+        if ((typeof rootSt.clickAction === 'number' && rootSt.clickAction > 0) ||
+            (rootSt.touchName && typeof rootSt.touchName === 'string' && rootSt.touchName.trim().length > 0) ||
+            rootSt.handleTouch) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function makeClickableSilhouetteMaterial() {
+  const mat = new THREE.MeshBasicMaterial({
+    color: CLICKABLE_SILHOUETTE_COLOR,
+    side: THREE.BackSide,
+    transparent: true,
+    opacity: 0.85,
+    depthWrite: false,
+    fog: true,
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uOutline = { value: CLICKABLE_SILHOUETTE_WIDTH };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float uOutline;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed += normalize(normal) * uOutline;');
+  };
+  return mat;
+}
+
+let _clickableSilhouetteMat = null;
+function getClickableSilhouetteMaterial() {
+  if (!_clickableSilhouetteMat) _clickableSilhouetteMat = makeClickableSilhouetteMaterial();
+  return _clickableSilhouetteMat;
+}
+
+let _clickableSilhouetteMesh = null;
+let _currentSilhouettedMesh = null;
+
+function clearClickableSilhouette() {
+  if (_clickableSilhouetteMesh && _clickableSilhouetteMesh.parent) {
+    _clickableSilhouetteMesh.parent.remove(_clickableSilhouetteMesh);
+  }
+  _currentSilhouettedMesh = null;
+}
+
+function updateClickableSilhouette(localId) {
+  const st = localId != null ? objectState.get(localId) : null;
+  const isClickable = isClickableObject(st, localId);
+  const targetMesh = (isClickable && localId != null) ? objectMeshes.get(localId) : null;
+  const effectiveMesh = (targetMesh && targetMesh.userData._riggedMesh) ? targetMesh.userData._riggedMesh : targetMesh;
+
+  if (_currentSilhouettedMesh === effectiveMesh) return;
+
+  clearClickableSilhouette();
+
+  if (effectiveMesh && effectiveMesh.geometry && effectiveMesh.geometry.attributes &&
+      effectiveMesh.geometry.attributes.position && effectiveMesh.geometry.attributes.position.count > 0) {
+    const mat = getClickableSilhouetteMaterial();
+    if (!effectiveMesh.geometry.attributes.normal) {
+      try { effectiveMesh.geometry.computeVertexNormals(); } catch {}
+    }
+    if (effectiveMesh.isSkinnedMesh) {
+      if (!_clickableSilhouetteMesh || !_clickableSilhouetteMesh.isSkinnedMesh) {
+        _clickableSilhouetteMesh = new THREE.SkinnedMesh(effectiveMesh.geometry, mat);
+      } else {
+        _clickableSilhouetteMesh.geometry = effectiveMesh.geometry;
+      }
+      _clickableSilhouetteMesh.bind(effectiveMesh.skeleton, effectiveMesh.bindMatrix || new THREE.Matrix4());
+    } else {
+      if (!_clickableSilhouetteMesh || _clickableSilhouetteMesh.isSkinnedMesh) {
+        _clickableSilhouetteMesh = new THREE.Mesh(effectiveMesh.geometry, mat);
+      } else {
+        _clickableSilhouetteMesh.geometry = effectiveMesh.geometry;
+      }
+    }
+    _clickableSilhouetteMesh.castShadow = false;
+    _clickableSilhouetteMesh.receiveShadow = false;
+    _clickableSilhouetteMesh.raycast = () => {};
+    _clickableSilhouetteMesh.renderOrder = (effectiveMesh.renderOrder || 0) - 1;
+    _clickableSilhouetteMesh.layers.set(0);
+    effectiveMesh.add(_clickableSilhouetteMesh);
+    _currentSilhouettedMesh = effectiveMesh;
+  }
 }
 
 // object picking for touch/sit — center of screen + optional mouse position when not locked
@@ -8615,12 +9177,14 @@ function pickObject(force = false) {
           crosshairEl.classList.add('target');
           if (touchBtn) touchBtn.disabled = false;
           if (sitBtn) sitBtn.disabled = false;
+          updateClickableSilhouette(localId);
           return;
       }
     }
   }
   selectedLocalId = null;
   selectedFullId = null;
+  updateClickableSilhouette(null);
   hideTargetHint();
   crosshairEl.classList.remove('target');
   if (touchBtn) touchBtn.disabled = true;
@@ -9515,6 +10079,9 @@ setInterval(sendMoveState, MOVE_SEND_MS);
 
 function animate() {
   requestAnimationFrame(animate);
+  if (_clickableSilhouetteMesh && _currentSilhouettedMesh && _clickableSilhouetteMesh.geometry !== _currentSilhouettedMesh.geometry) {
+    _clickableSilhouetteMesh.geometry = _currentSilhouettedMesh.geometry;
+  }
   const frameStamp = performance.now();
   let frameGap = 16;
   if (lastFrameStamp) {
@@ -9566,8 +10133,31 @@ function animate() {
       const mesh = objectMeshes.get(lid);
       if (!mesh || !mesh.userData._flexible || !mesh.visible) continue;
       const flex = mesh.userData._flexible;
-      const sway = Math.sin(elapsedTime * (1.8 + (flex.wind || 0.4))) * 0.04 * (flex.tension || 1.0);
-      mesh.rotation.z += sway * dt;
+      // Sway is an offset around the orientation the sim gave the prim, not
+      // an increment: `rotation.z += sway * dt` accumulated, and with uneven
+      // frame steps (3 fps) the sum never cancelled -- plants slowly tilted,
+      // twisted and wandered, then snapped back on the next sim update.
+      // Bend from the base, top moving sideways along the wind -- a flexible
+      // prim is anchored at its bottom. Swinging it about its own centre made
+      // grass bob up and down instead.
+      const ud = mesh.userData;
+      if (!ud._flexBase) { ud._flexBase = mesh.quaternion.clone(); ud._flexBasePos = mesh.position.clone(); }
+      const half = ((ud._scale && ud._scale[2]) || 1) / 2;          // SL height -> three local +Y
+      _flexUp.set(0, half, 0).applyQuaternion(ud._flexBase);       // centre minus this = base
+      _flexPivot.copy(ud._flexBasePos).sub(_flexUp);
+      // The wind axis is horizontal in world space; express it in the frame
+      // the mesh's own quaternion lives in (its parent's, for linked prims).
+      _flexAxis.copy(_flexWindAxis);
+      if (mesh.parent && mesh.parent !== scene) {
+        mesh.parent.getWorldQuaternion(_flexParentQ);
+        _flexAxis.applyQuaternion(_flexParentQ.invert());
+      }
+      const phase = (lid % 97) * 0.37;   // neighbours must not sway in lockstep
+      const angle = Math.sin(elapsedTime * (1.8 + (flex.wind || 0.4)) + phase) * 0.05 * Math.min(flex.tension || 1.0, 2);
+      _flexSwayQ.setFromAxisAngle(_flexAxis, angle);
+      mesh.quaternion.copy(_flexSwayQ).multiply(ud._flexBase);
+      _flexUp.set(0, half, 0).applyQuaternion(mesh.quaternion);
+      mesh.position.copy(_flexPivot).add(_flexUp);
     }
     }
     // llTargetOmega spins: integrate each spinning object's sim angular

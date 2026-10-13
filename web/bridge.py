@@ -447,6 +447,22 @@ MSG = {
     "AvatarAnimation": (FREQ_HIGH, 20),
     "ObjectAnimation": (FREQ_HIGH, 30),
     "SimulatorViewerTimeMessage": (FREQ_LOW, 150),
+    "RezObject": (FREQ_LOW, 293),
+    "RezSingleAttachmentFromInv": (FREQ_LOW, 395),
+    # Object editor (ui/editor.js)
+    "MultipleObjectUpdate": (FREQ_MEDIUM, 2),
+    "ObjectName": (FREQ_LOW, 107),
+    "ObjectDescription": (FREQ_LOW, 108),
+    "ObjectSelect": (FREQ_LOW, 110),
+    "ObjectDeselect": (FREQ_LOW, 111),
+    "ObjectFlagUpdate": (FREQ_LOW, 94),
+    "ObjectExtraParams": (FREQ_LOW, 99),
+    # Object contents (task inventory) and the Xfer download that carries it
+    "RequestTaskInventory": (FREQ_LOW, 289),
+    "ReplyTaskInventory": (FREQ_LOW, 290),
+    "RequestXfer": (FREQ_LOW, 156),
+    "SendXferPacket": (FREQ_HIGH, 18),
+    "ConfirmXferPacket": (FREQ_HIGH, 19),
 }
 NUM_TO_NAME = {}
 for _name, (_freq, _num) in MSG.items():
@@ -458,6 +474,10 @@ for _name, (_freq, _num) in MSG.items():
 # FLAGS_OBJECT_ANY_OWNER -- set on essentially every object in a public region,
 # so every prim read as phantom and nothing ever collided.
 FLAGS_PHANTOM = 1 << 10
+FLAGS_USE_PHYSICS = 1 << 0          # object_flags.h
+FLAGS_TEMPORARY_ON_REZ = 1 << 29
+FLAGS_SCRIPTED = 1 << 6             # object_flags.h
+FLAGS_HANDLE_TOUCH = 1 << 7         # object_flags.h
 
 CUT_QUANTA = 0.00002
 SCALE_QUANTA = 0.01
@@ -473,6 +493,7 @@ PCODE_AVATAR = 0x2F  # LL_PCODE_LEGACY_AVATAR = 0x20 | LL_PCODE_LEGACY(15)
 # used when walking the TextureEntry override chain below -- it only
 # bounds how many local slots we track, not anything on the wire.
 TEX_HEAD_BAKED, TEX_UPPER_BAKED, TEX_LOWER_BAKED = 8, 9, 10
+TEX_EYES_BAKED, TEX_SKIRT_BAKED, TEX_HAIR_BAKED = 11, 19, 20  # Bakes-on-Mesh slots (see llavatarappearancedefines.h)
 TEX_FACE_COUNT = 64
 PCODE_VOLUME = 9     # LL_PCODE_VOLUME (generic prim/mesh)
 PCODE_GRASS = 0x5F     # 95 (LL_PCODE_LEGACY_GRASS)
@@ -887,6 +908,15 @@ class Session:
         self.get_display_names_url = None
         self.provision_voice_url = None    # WebRTC voice (wolfvoice via sim relay)
         self.voice_signaling_url = None
+        self.fetch_inventory_url = None
+        self.viewer_asset_url = None
+        self.update_nc_agent_url = None
+        self.update_nc_task_url = None
+        self.task_contents_waiting = {}   # task fullId -> localId asked for
+        self.xfers = {}                   # xfer id -> {"chunks": [...], "localId": .., "taskId": ..}
+        self.task_items = {}              # (localId, itemId) -> parsed item, to read/save it later
+        self.inventory_root = None
+        self.inv_items = {}      # item_id -> full LLSD item, needed to rez/wear it
         self.display_names = {}            # agent uuid -> display name
         self._pending_display_names = set()
         self._display_name_task = None
@@ -975,7 +1005,7 @@ class Session:
 <member><name>version</name><value>0.1</value></member>
 <member><name>platform</name><value>Web</value></member>
 <member><name>mac</name><value>00:00:00:00:00:00</value></member>
-<member><name>options</name><value><array><data></data></array></value></member>
+<member><name>options</name><value><array><data><value><string>inventory-root</string></value></data></array></value></member>
 </struct></value></param></params>
 </methodCall>"""
         parsed_login = urllib.parse.urlsplit(login_uri)
@@ -1033,6 +1063,11 @@ class Session:
         self.first_name = result.get("first_name", first)
         self.last_name = result.get("last_name", last)
         self.session_id = result["session_id"]
+        try:
+            roots = result.get("inventory-root") or []
+            self.inventory_root = roots[0].get("folder_id") if roots else None
+        except Exception:
+            self.inventory_root = None
         self.circuit_code = int(result["circuit_code"])
         sim_ip = result["sim_ip"]
         sim_port = int(result["sim_port"])
@@ -1103,7 +1138,14 @@ class Session:
                    # never sends ObjectAnimation packets at all -- every animesh
                    # cycler in the region (tavern cats, horses, ...) fired for
                    # hours with zero packets until this string was added.
-                   "ObjectAnimation")
+                   "ObjectAnimation",
+                   # Inventory window (Ctrl+I): folder listing.
+                   "FetchInventoryDescendents2",
+                   # Appearance: which of these the grid offers decides how a
+                   # changed outfit gets re-baked (server-side vs viewer upload).
+                   "UpdateAvatarAppearance", "UploadBakedTexture",
+                   # Saving notecards (inventory and object contents)
+                   "UpdateNotecardAgentInventory", "UpdateNotecardTaskInventory")
 
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
@@ -1145,6 +1187,14 @@ class Session:
                 self.get_mesh_url = found.get("GetMesh2") or found.get("GetMesh") or found.get("ViewerAsset")
                 self.provision_voice_url = found.get("ProvisionVoiceAccountRequest")
                 self.voice_signaling_url = found.get("VoiceSignalingRequest")
+                self.fetch_inventory_url = found.get("FetchInventoryDescendents2")
+                self.viewer_asset_url = found.get("ViewerAsset")
+                self.update_nc_agent_url = found.get("UpdateNotecardAgentInventory")
+                self.update_nc_task_url = found.get("UpdateNotecardTaskInventory")
+                self.update_appearance_url = found.get("UpdateAvatarAppearance")
+                self.upload_baked_url = found.get("UploadBakedTexture")
+                _log(f"appearance caps: UpdateAvatarAppearance={bool(self.update_appearance_url)} "
+                     f"UploadBakedTexture={bool(self.upload_baked_url)} FetchInventoryDescendents2={bool(self.fetch_inventory_url)}")
                 _log(f"capabilities: GetTexture={bool(self.get_texture_url)} GetMesh={bool(self.get_mesh_url)} "
                       f"SetDisplayName={bool(self.set_display_name_url)} GetDisplayNames={bool(self.get_display_names_url)} "
                       f"Voice={bool(self.provision_voice_url and self.voice_signaling_url)}")
@@ -1333,6 +1383,430 @@ class Session:
         body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id) + struct.pack("<I", self.circuit_code)
         await self.send("CompleteAgentMovement", body, reliable=True)
         _log("handshake CompleteAgentMovement sent")
+
+    # ---------------- inventory: read a notecard / script ----------------
+    @staticmethod
+    def _notecard_text(raw: bytes) -> str:
+        """Linden notecard asset -> its text. Format (llnotecard.cpp):
+        'Linden text version 2 { LLEmbeddedItems version 1 { count N ... }
+        Text length <bytes>\n<text>}'. Anything unexpected falls back to the
+        raw bytes so nothing is silently lost."""
+        txt = raw.decode("utf-8", "replace")
+        marker = "Text length "
+        i = txt.find(marker)
+        if i < 0:
+            return txt
+        j = txt.find("\n", i)
+        try:
+            n = int(txt[i + len(marker):j].strip())
+        except ValueError:
+            return txt
+        body = raw[len(txt[:j + 1].encode("utf-8")):]
+        return body[:n].decode("utf-8", "replace")
+
+    def _viewer_asset_get_blocking(self, param, asset_id):
+        parsed = urllib.parse.urlsplit(self.viewer_asset_url)
+        conn = _make_cap_conn(parsed)
+        conn.request("GET", _cap_path(parsed, f"{param}={asset_id}"))
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp.status, data
+
+    async def inv_asset(self, item_id):
+        """Fetch a notecard or script's text for the inventory viewer. Script
+        code needs modify permission (as in the viewer); the grid enforces its
+        own rules as well and its refusal is passed on."""
+        it = self.inv_items.get(item_id)
+        reply = {"type": "inv_asset", "itemId": item_id}
+        if not it:
+            await self.to_browser({**reply, "ok": False, "message": "item not loaded"}); return
+        inv_type = int(it.get("inv_type", -1))
+        kinds = {7: ("notecard_id", "notecard"), 10: ("lsltext_id", "script")}
+        if inv_type not in kinds:
+            await self.to_browser({**reply, "ok": False, "message": "only notecards and scripts have text"}); return
+        param, kind = kinds[inv_type]
+        owner_mask = self._inv_perm(it, "owner_mask")
+        if kind == "script" and not owner_mask & 0x4000:
+            await self.to_browser({**reply, "ok": False, "kind": kind,
+                                   "message": "you need modify permission to see this script's code"}); return
+        asset_id = str(it.get("asset_id") or "")
+        if not asset_id or asset_id == ZERO_UUID_STR:
+            await self.to_browser({**reply, "ok": False, "kind": kind,
+                                   "message": "the grid does not reveal this item's content to you"}); return
+        if not self.viewer_asset_url:
+            await self.to_browser({**reply, "ok": False, "kind": kind,
+                                   "message": "this grid offers no ViewerAsset capability"}); return
+        loop = asyncio.get_event_loop()
+        try:
+            status, data = await loop.run_in_executor(None, self._viewer_asset_get_blocking, param, asset_id)
+        except Exception as e:
+            await self.to_browser({**reply, "ok": False, "kind": kind, "message": str(e)}); return
+        if status != 200:
+            _log(f"inventory asset {kind} {item_id[:8]}: HTTP {status}")
+            await self.to_browser({**reply, "ok": False, "kind": kind,
+                                   "message": f"the grid refused ({'not allowed' if status in (401, 403) else 'HTTP ' + str(status)})"}); return
+        text = self._notecard_text(data) if kind == "notecard" else data.decode("utf-8", "replace")
+        await self.to_browser({**reply, "ok": True, "kind": kind, "text": text})
+
+    # ---------------- object contents (task inventory) ----------------
+    async def obj_contents(self, local_id):
+        """Ask the sim for an object's contents. It answers ReplyTaskInventory
+        with the name of a temporary file holding the listing, which then
+        comes over Xfer (see _handle_send_xfer_packet)."""
+        st = self.objects.get(int(local_id)) or {}
+        if st.get("fullId"):
+            self.task_contents_waiting[st["fullId"]] = int(local_id)
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id) + struct.pack("<I", int(local_id))
+        await self.send("RequestTaskInventory", body, reliable=True)
+
+    async def _handle_reply_task_inventory(self, data, pos):
+        task_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+        _serial = struct.unpack_from("<h", data, pos)[0]; pos += 2
+        fname, pos = self._read_variable(data, pos, 1)
+        fname = fname.rstrip(b"\x00")
+        local_id = self.task_contents_waiting.pop(task_id, None)
+        if local_id is None:
+            local_id = next((lid for lid, o in self.objects.items() if o.get("fullId") == task_id), None)
+        if not fname:
+            await self.to_browser({"type": "obj_contents", "localId": local_id, "items": []})
+            return
+        xfer_id = int.from_bytes(os.urandom(8), "little")
+        self.xfers[xfer_id] = {"chunks": [], "localId": local_id, "taskId": task_id}
+        body = struct.pack("<Q", xfer_id) + variable_field(fname + b"\x00", 1)
+        body += struct.pack("<BBB", 0, 1, 0)            # FilePath LL_PATH_NONE, delete when done, small packets
+        body += ZERO_UUID + struct.pack("<h", -1)      # no VFile
+        await self.send("RequestXfer", body, reliable=True)
+
+    async def _handle_send_xfer_packet(self, data, pos):
+        xfer_id, packet = struct.unpack_from("<QI", data, pos); pos += 12
+        chunk, pos = self._read_variable(data, pos, 2)
+        await self.send("ConfirmXferPacket", struct.pack("<QI", xfer_id, packet), reliable=False)
+        x = self.xfers.get(xfer_id)
+        if x is None:
+            return
+        num = packet & 0x7FFFFFFF
+        if num == 0:
+            chunk = chunk[4:]                          # first packet starts with the total size
+        x["chunks"].append((num, chunk))
+        if packet & 0x80000000:                        # last packet
+            self.xfers.pop(xfer_id, None)
+            raw = b"".join(c for _, c in sorted(x["chunks"]))
+            items = self._parse_task_inventory(raw.decode("utf-8", "replace"))
+            for it in items:
+                self.task_items[(x["localId"], it["id"])] = it
+            await self.to_browser({"type": "obj_contents", "localId": x["localId"],
+                                   "items": [{k: v for k, v in it.items() if k != "raw"} for it in items]})
+
+    @staticmethod
+    def _parse_task_inventory(text):
+        """The legacy text listing (llinventory.cpp importLegacyStream): nested
+        'inv_item 0 { key value ... permissions 0 { ... } }' blocks."""
+        items, stack, cur = [], [], None
+        for line in text.splitlines():
+            parts = line.strip().split(None, 1)
+            if not parts:
+                continue
+            key, val = parts[0], (parts[1] if len(parts) > 1 else "")
+            if key == "{":
+                continue
+            if key == "}":
+                if stack:
+                    stack.pop()
+                if not stack and cur is not None:
+                    items.append(cur); cur = None
+                continue
+            if key in ("inv_item", "inv_object"):
+                cur = {"kind": key} if key == "inv_item" else None
+                stack = [key]
+                continue
+            if key in ("permissions", "sale_info"):
+                stack.append(key)
+                continue
+            if cur is None:
+                continue
+            cur[key] = val.rstrip("|")
+        out = []
+        for c in items:
+            owner_mask = int(c.get("owner_mask", "0"), 16) if c.get("owner_mask") else 0
+            out.append({"id": c.get("item_id"), "name": c.get("name", ""), "desc": c.get("desc", ""),
+                        "type": c.get("type", ""), "invType": c.get("inv_type", ""),
+                        "assetId": c.get("asset_id") or "", "ownerMask": owner_mask})
+        return out
+
+    async def obj_item_text(self, local_id, item_id):
+        """Read a notecard or script inside an object (same rules as inventory)."""
+        it = self.task_items.get((int(local_id), item_id))
+        reply = {"type": "inv_asset", "itemId": item_id, "localId": int(local_id)}
+        if not it:
+            await self.to_browser({**reply, "ok": False, "message": "contents not loaded"}); return
+        kinds = {"notecard": ("notecard_id", "notecard"), "lsltext": ("lsltext_id", "script"), "script": ("lsltext_id", "script")}
+        k = kinds.get(it["invType"]) or kinds.get(it["type"])
+        if not k:
+            await self.to_browser({**reply, "ok": False, "message": "only notecards and scripts have text"}); return
+        param, kind = k
+        if kind == "script" and not it["ownerMask"] & 0x4000:
+            await self.to_browser({**reply, "ok": False, "kind": kind, "message": "you need modify permission to see this script's code"}); return
+        if not it["assetId"] or it["assetId"] == ZERO_UUID_STR:
+            await self.to_browser({**reply, "ok": False, "kind": kind, "message": "the grid does not reveal this item's content to you"}); return
+        if not self.viewer_asset_url:
+            await self.to_browser({**reply, "ok": False, "kind": kind, "message": "this grid offers no ViewerAsset capability"}); return
+        loop = asyncio.get_event_loop()
+        try:
+            status, data = await loop.run_in_executor(None, self._viewer_asset_get_blocking, param, it["assetId"])
+        except Exception as e:
+            await self.to_browser({**reply, "ok": False, "kind": kind, "message": str(e)}); return
+        if status != 200:
+            await self.to_browser({**reply, "ok": False, "kind": kind, "message": f"the grid refused (HTTP {status})"}); return
+        text = self._notecard_text(data) if kind == "notecard" else data.decode("utf-8", "replace")
+        await self.to_browser({**reply, "ok": True, "kind": kind, "text": text})
+
+    # ---------------- saving a notecard ----------------
+    @staticmethod
+    def _notecard_asset(text: str) -> bytes:
+        body = text.encode("utf-8")
+        return (b"Linden text version 2\n{\nLLEmbeddedItems version 1\n{\ncount 0\n}\nText length "
+                + str(len(body)).encode() + b"\n" + body + b"}\n")
+
+    async def save_notecard(self, item_id, text, local_id=None):
+        """Two steps, as the viewer does: ask the Update*Notecard capability
+        for an uploader URL, then POST the new notecard asset to it."""
+        reply = {"type": "notecard_saved", "itemId": item_id, "localId": local_id}
+        if local_id is None:
+            cap, req = self.update_nc_agent_url, {"item_id": uuidlib.UUID(item_id)}
+        else:
+            obj = self.objects.get(int(local_id)) or {}
+            cap = self.update_nc_task_url
+            req = {"item_id": uuidlib.UUID(item_id), "task_id": uuidlib.UUID(obj.get("fullId") or ZERO_UUID_STR)}
+        if not cap:
+            await self.to_browser({**reply, "ok": False, "message": "this grid offers no notecard-saving capability"}); return
+        loop = asyncio.get_event_loop()
+        try:
+            status, payload = await loop.run_in_executor(None, self._cap_post_blocking, cap, llsd.format_xml(req))
+            first = llsd.parse_xml(payload) if status == 200 else {}
+            uploader = first.get("uploader")
+            if not uploader:
+                raise RuntimeError(first.get("message") or f"HTTP {status} (no permission to change it?)")
+            status2, payload2 = await loop.run_in_executor(None, self._cap_post_raw_blocking, uploader, self._notecard_asset(text))
+            done = llsd.parse_xml(payload2) if status2 == 200 else {}
+            if done.get("state") != "complete":
+                raise RuntimeError(done.get("message") or done.get("error") or f"upload HTTP {status2}")
+        except Exception as e:
+            _log(f"notecard save {item_id[:8]} failed: {e}")
+            await self.to_browser({**reply, "ok": False, "message": str(e)}); return
+        _log(f"notecard save {item_id[:8]} ok -> {done.get('new_asset')}")
+        await self.to_browser({**reply, "ok": True, "message": "Saved"})
+
+    def _cap_post_raw_blocking(self, url, data):
+        parsed = urllib.parse.urlsplit(url)
+        conn = _make_cap_conn(parsed)
+        conn.request("POST", _cap_path(parsed), body=data, headers={"Content-Type": "application/octet-stream"})
+        resp = conn.getresponse()
+        payload = resp.read()
+        conn.close()
+        return resp.status, payload
+
+    # ---------------- object editor (ui/editor.js) ----------------
+    async def obj_select(self, local_id, select=True):
+        """Select/deselect like the viewer's edit tool: the sim answers a
+        select with ObjectProperties (owner, permissions), which is what
+        tells the editor whether the object can be changed at all."""
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body += struct.pack("<B", 1) + struct.pack("<I", int(local_id))
+        await self.send("ObjectSelect" if select else "ObjectDeselect", body, reliable=True)
+
+    async def obj_edit(self, local_id, pos=None, rot=None, scale=None, linked=True, name=None, desc=None):
+        """Move/rotate/resize (MultipleObjectUpdate) and rename/redescribe.
+        Coordinates are sim metres; a root prim's position is region-local
+        and moves the whole linkset (UPD_LINKED_SETS), a child's is relative
+        to its root. Scale only ever resizes this one prim."""
+        local_id = int(local_id)
+        agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        blocks = []
+        if pos is not None or rot is not None:
+            utype, data = 0, b""
+            if pos is not None:
+                utype |= 0x01
+                data += struct.pack("<fff", *[float(v) for v in pos])
+            if rot is not None:
+                x, y, z, w = [float(v) for v in rot]
+                if w < 0:
+                    x, y, z = -x, -y, -z   # LLQuaternion::packToVector3: w is implied >= 0
+                utype |= 0x02
+                data += struct.pack("<fff", x, y, z)
+            if linked:
+                utype |= 0x08
+            blocks.append(struct.pack("<IB", local_id, utype) + variable_field(data, 1))
+        if scale is not None:
+            sx, sy, sz = [max(0.01, min(256.0, float(v))) for v in scale]
+            blocks.append(struct.pack("<IB", local_id, 0x04) + variable_field(struct.pack("<fff", sx, sy, sz), 1))
+        if blocks:
+            await self.send("MultipleObjectUpdate", agent + struct.pack("<B", len(blocks)) + b"".join(blocks), reliable=True)
+        if name is not None:
+            body = agent + struct.pack("<B", 1) + struct.pack("<I", local_id)
+            body += variable_field(str(name).encode("utf-8")[:62] + b"\x00", 1)
+            await self.send("ObjectName", body, reliable=True)
+        if desc is not None:
+            body = agent + struct.pack("<B", 1) + struct.pack("<I", local_id)
+            body += variable_field(str(desc).encode("utf-8")[:126] + b"\x00", 1)
+            await self.send("ObjectDescription", body, reliable=True)
+        _log(f"object edit {local_id} pos={pos} rot={rot} scale={scale} name={name!r} desc={desc!r}")
+
+    async def obj_flags(self, local_id, physical, temporary, phantom):
+        """Physical / temporary / phantom (ObjectFlagUpdate). CastsShadows is
+        obsolete and always sent false, as the viewer does."""
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body += struct.pack("<IBBBB", int(local_id), 1 if physical else 0, 1 if temporary else 0,
+                            1 if phantom else 0, 0)
+        body += struct.pack("<B", 0)   # no ExtraPhysics blocks
+        _log(f"object flags {local_id} physical={physical} temporary={temporary} phantom={phantom}")
+        await self.send("ObjectFlagUpdate", body, reliable=True)
+
+    async def obj_extra(self, local_id, flexible=None, light=None):
+        """Flexible / light (ObjectExtraParams). A value of False turns the
+        feature off; a dict turns it on with those settings."""
+        blocks = []
+        if flexible is not None:
+            if flexible is False:
+                blocks.append((0x10, False, b"\x00" * 16))
+            else:
+                f = flexible
+                soft = max(0, min(3, int(f.get("softness", 2))))
+                tens = max(0.0, min(10.0, float(f.get("tension", 1.0))))
+                drag = max(0.0, min(10.0, float(f.get("drag", 2.0))))
+                grav = max(-10.0, min(10.0, float(f.get("gravity", 0.3))))
+                wind = max(0.0, min(10.0, float(f.get("wind", 0.0))))
+                force = [float(v) for v in (f.get("force") or [0, 0, 0])]
+                data = struct.pack("<BBBB", (int(tens * 10.01) & 0x7F) | ((soft & 2) << 6),
+                                   (int(drag * 10.01) & 0x7F) | ((soft & 1) << 7),
+                                   int((grav + 10.0) * 10.01) & 0xFF, int(wind * 10.01) & 0xFF)
+                data += struct.pack("<fff", *force)
+                blocks.append((0x10, True, data))
+        if light is not None:
+            if light is False:
+                blocks.append((0x20, False, b"\x00" * 16))
+            else:
+                c = [max(0, min(255, int(round(float(v) * 255)))) for v in (light.get("color") or [1, 1, 1])]
+                inten = max(0, min(255, int(round(float(light.get("intensity", 1.0)) * 255))))
+                data = struct.pack("<BBBB", c[0], c[1], c[2], inten)
+                data += struct.pack("<fff", max(0.0, min(20.0, float(light.get("radius", 10.0)))),
+                                    max(0.0, min(180.0, float(light.get("cutoff", 0.0)))),
+                                    max(0.0, min(2.0, float(light.get("falloff", 0.75)))))
+                blocks.append((0x20, True, data))
+        if not blocks:
+            return
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id) + struct.pack("<B", len(blocks))
+        for ptype, in_use, data in blocks:
+            body += struct.pack("<IHBI", int(local_id), ptype, 1 if in_use else 0, len(data)) + variable_field(data, 1)
+        _log(f"object extra params {local_id} flexible={flexible} light={light}")
+        await self.send("ObjectExtraParams", body, reliable=True)
+
+    # ---------------- inventory (Ctrl+I window) ----------------
+    async def inv_fetch(self, folder_id):
+        """List one folder through FetchInventoryDescendents2 (lazy: the
+        browser asks for a folder when it is opened)."""
+        folder_id = folder_id or self.inventory_root
+        if not self.fetch_inventory_url or not folder_id:
+            await self.to_browser({"type": "inv_error", "folderId": folder_id,
+                                   "message": "this grid offers no inventory capability" if not self.fetch_inventory_url
+                                   else "no inventory root from login"})
+            return
+        req = {"folders": [{"folder_id": uuidlib.UUID(folder_id), "owner_id": uuidlib.UUID(self.agent_id),
+                            "fetch_folders": True, "fetch_items": True, "sort_order": 0}]}
+        loop = asyncio.get_event_loop()
+        try:
+            status, payload = await loop.run_in_executor(
+                None, self._cap_post_blocking, self.fetch_inventory_url, llsd.format_xml(req))
+            if status != 200:
+                raise RuntimeError(f"HTTP {status}")
+            reply = llsd.parse_xml(payload)
+            f = (reply.get("folders") or [{}])[0]
+        except Exception as e:
+            _log(f"inventory fetch {str(folder_id)[:8]} failed: {e}")
+            await self.to_browser({"type": "inv_error", "folderId": folder_id, "message": str(e)})
+            return
+        folders = [{"id": str(c.get("category_id") or c.get("folder_id")), "name": c.get("name", ""),
+                    "type": c.get("type_default", c.get("preferred_type", -1))}
+                   for c in (f.get("categories") or [])]
+        items = []
+        for it in (f.get("items") or []):
+            iid = str(it.get("item_id"))
+            self.inv_items[iid] = it
+            perms = it.get("permissions") or {}
+            items.append({"id": iid, "name": it.get("name", ""), "desc": it.get("desc", ""),
+                          "type": it.get("type"), "invType": it.get("inv_type"),
+                          "assetId": str(it.get("asset_id") or ""), "flags": it.get("flags", 0),
+                          "ownerMask": perms.get("owner_mask", 0)})
+        await self.to_browser({"type": "inv_folder", "folderId": str(folder_id),
+                               "isRoot": str(folder_id) == str(self.inventory_root),
+                               "folders": folders, "items": items})
+
+    def _inv_perm(self, it, key):
+        return int((it.get("permissions") or {}).get(key, 0)) & 0xFFFFFFFF
+
+    async def inv_rez(self, item_id, pos):
+        """Rez an inventory object in front of the avatar (RezObject)."""
+        it = self.inv_items.get(item_id)
+        if not it:
+            await self.to_browser({"type": "inv_result", "ok": False, "message": "item not loaded"})
+            return
+        if int(it.get("inv_type", -1)) != 6:   # INVTYPE_OBJECT
+            await self.to_browser({"type": "inv_result", "ok": False, "message": "only objects can be rezzed"})
+            return
+        x, y, z = (float(v) for v in pos)
+        perms = it.get("permissions") or {}
+        sale = it.get("sale_info") or {}
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id) + ZERO_UUID
+        # RezData: raycast bypassed, start == end == the drop point.
+        body += ZERO_UUID + struct.pack("<B", 1)
+        body += struct.pack("<fff", x, y, z + 1.0) + struct.pack("<fff", x, y, z)
+        body += ZERO_UUID + struct.pack("<BBB", 0, 0, 0)
+        body += struct.pack("<IIII", int(it.get("flags", 0)) & 0xFFFFFFFF, self._inv_perm(it, "group_mask"),
+                            self._inv_perm(it, "everyone_mask"), self._inv_perm(it, "next_owner_mask"))
+        # InventoryData
+        body += uuid_to_bytes(item_id) + uuid_to_bytes(str(it.get("parent_id")))
+        body += uuid_to_bytes(str(perms.get("creator_id") or ZERO_UUID_STR))
+        body += uuid_to_bytes(str(perms.get("owner_id") or self.agent_id))
+        body += uuid_to_bytes(str(perms.get("group_id") or ZERO_UUID_STR))
+        body += struct.pack("<IIIII", self._inv_perm(it, "base_mask"), self._inv_perm(it, "owner_mask"),
+                            self._inv_perm(it, "group_mask"), self._inv_perm(it, "everyone_mask"),
+                            self._inv_perm(it, "next_owner_mask"))
+        body += struct.pack("<B", 1 if perms.get("is_owner_group") else 0)
+        body += ZERO_UUID   # TransactionID
+        body += struct.pack("<bb", int(it.get("type", 6)), int(it.get("inv_type", 6)))
+        body += struct.pack("<I", int(it.get("flags", 0)) & 0xFFFFFFFF)
+        body += struct.pack("<Bi", int(sale.get("sale_type", 0)), int(sale.get("sale_price", 0)))
+        body += variable_field(str(it.get("name", "")).encode("utf-8")[:62] + b"\x00", 1)
+        body += variable_field(str(it.get("desc", "")).encode("utf-8")[:126] + b"\x00", 1)
+        body += struct.pack("<iI", int(it.get("created_at", 0)), 0)
+        _log(f"inventory rez {item_id[:8]} '{it.get('name', '')}' at ({x:.1f},{y:.1f},{z:.1f})")
+        await self.send("RezObject", body, reliable=True)
+        await self.to_browser({"type": "inv_result", "ok": True, "message": f"Rezzing {it.get('name', '')}"})
+
+    async def inv_wear(self, item_id):
+        """Attach an inventory object, added to what is already worn."""
+        it = self.inv_items.get(item_id)
+        if not it:
+            await self.to_browser({"type": "inv_result", "ok": False, "message": "item not loaded"})
+            return
+        inv_type = int(it.get("inv_type", -1))
+        if inv_type == 18:   # INVTYPE_WEARABLE: clothing/body parts need an outfit rebake
+            await self.to_browser({"type": "inv_result", "ok": False,
+                                   "message": "wearing clothing/body parts is not supported in the web viewer yet"})
+            return
+        if inv_type != 6:
+            await self.to_browser({"type": "inv_result", "ok": False, "message": "only objects can be worn"})
+            return
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body += uuid_to_bytes(item_id) + uuid_to_bytes(self.agent_id)
+        body += struct.pack("<B", 0x80)   # point 0 = the object's own default, 0x80 = add, don't replace
+        body += struct.pack("<IIII", int(it.get("flags", 0)) & 0xFFFFFFFF, self._inv_perm(it, "group_mask"),
+                            self._inv_perm(it, "everyone_mask"), self._inv_perm(it, "next_owner_mask"))
+        body += variable_field(str(it.get("name", "")).encode("utf-8")[:62] + b"\x00", 1)
+        body += variable_field(str(it.get("desc", "")).encode("utf-8")[:126] + b"\x00", 1)
+        _log(f"inventory wear {item_id[:8]} '{it.get('name', '')}'")
+        await self.send("RezSingleAttachmentFromInv", body, reliable=True)
+        await self.to_browser({"type": "inv_result", "ok": True, "message": f"Wearing {it.get('name', '')}"})
 
     # ---------------- outgoing browser -> sim ----------------
     async def send_chat(self, message, channel=0):
@@ -1803,6 +2277,10 @@ class Session:
                 await self._handle_layer_data(data, pos)
             elif name == "ObjectPropertiesFamily":
                 self._handle_object_properties_family(data, pos)
+            elif name == "ReplyTaskInventory":
+                await self._handle_reply_task_inventory(data, pos)
+            elif name == "SendXferPacket":
+                await self._handle_send_xfer_packet(data, pos)
             elif name == "ObjectProperties":
                 self._handle_object_properties(data, pos)
             elif name == "SimulatorViewerTimeMessage":
@@ -1996,6 +2474,9 @@ class Session:
             "head": face_uuid(TEX_HEAD_BAKED),
             "upper": face_uuid(TEX_UPPER_BAKED),
             "lower": face_uuid(TEX_LOWER_BAKED),
+            "eyes": face_uuid(TEX_EYES_BAKED),
+            "skirt": face_uuid(TEX_SKIRT_BAKED),
+            "hair": face_uuid(TEX_HAIR_BAKED),
         }))
         _log(f"avatar tex {avatar_id[:8]} isSelf={avatar_id==self.agent_id} head={face_uuid(TEX_HEAD_BAKED)}")
 
@@ -2429,6 +2910,7 @@ class Session:
                 owner_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
                 group_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
                 pos += 8  # CreationDate
+                _base_mask, owner_mask = struct.unpack_from("<II", data, pos)
                 pos += 20  # BaseMask, OwnerMask, GroupMask, EveryoneMask, NextOwnerMask
                 pos += 1 + 4 + 4  # AggregatePerms, AggregatePermTextures, AggregatePermTexturesOwner
                 pos += 1  # OwnershipCost
@@ -2453,6 +2935,11 @@ class Session:
                     "desc": desc,
                     "touchName": touch_name,
                     "sitName": sit_name,
+                    "ownerId": owner_id,
+                    "creatorId": creator_id,
+                    "ownerMask": owner_mask,
+                    # PERM_MODIFY 0x4000; group-owned objects are left to the sim to refuse.
+                    "canModify": bool(owner_mask & 0x4000) and owner_id == self.agent_id,
                 }))
         except Exception as e:
             _log(f"Error handling ObjectProperties: {e}")
@@ -2490,6 +2977,10 @@ class Session:
                 continue
             if obj:
                 obj["isPhantom"] = bool(update_flags & FLAGS_PHANTOM)
+                obj["isPhysical"] = bool(update_flags & FLAGS_USE_PHYSICS)
+                obj["isTemporary"] = bool(update_flags & FLAGS_TEMPORARY_ON_REZ)
+                obj["handleTouch"] = bool(update_flags & FLAGS_HANDLE_TOUCH)
+                obj["isScripted"] = bool(update_flags & FLAGS_SCRIPTED)
                 self.objects[obj["localId"]] = obj
                 self._publish_object(obj)
 
@@ -3045,11 +3536,11 @@ class Session:
                         elif sculpt_type == 1:
                             shape = "sphere"
                     elif param_type == 0x20 and n >= 16:  # PARAMS_LIGHT
-                        lr, lg, lb, _ = b[p], b[p+1], b[p+2], b[p+3]
+                        lr, lg, lb, la = b[p], b[p+1], b[p+2], b[p+3]
                         lrad = struct.unpack_from("<f", b, p + 4)[0]
                         lcut = struct.unpack_from("<f", b, p + 8)[0]
                         lfall = struct.unpack_from("<f", b, p + 12)[0]
-                        light = {"color": [lr / 255.0, lg / 255.0, lb / 255.0], "radius": lrad, "cutoff": lcut, "falloff": lfall}
+                        light = {"color": [lr / 255.0, lg / 255.0, lb / 255.0], "intensity": la / 255.0, "radius": lrad, "cutoff": lcut, "falloff": lfall}
                     elif param_type == 0x10 and n >= 4:  # PARAMS_FLEXIBLE
                         ftens = (b[p] & 0x7F) / 10.0
                         fdrag = (b[p + 1] & 0x7F) / 10.0
@@ -3271,11 +3762,11 @@ class Session:
                             elif sculpt_type == 1:
                                 shape = "sphere"
                         elif ptype == 0x20 and sz >= 16:
-                            lr, lg, lb, _ = _ep[ep_p], _ep[ep_p+1], _ep[ep_p+2], _ep[ep_p+3]
+                            lr, lg, lb, la = _ep[ep_p], _ep[ep_p+1], _ep[ep_p+2], _ep[ep_p+3]
                             lrad = struct.unpack_from("<f", _ep, ep_p + 4)[0]
                             lcut = struct.unpack_from("<f", _ep, ep_p + 8)[0]
                             lfall = struct.unpack_from("<f", _ep, ep_p + 12)[0]
-                            light = {"color": [lr / 255.0, lg / 255.0, lb / 255.0], "radius": lrad, "cutoff": lcut, "falloff": lfall}
+                            light = {"color": [lr / 255.0, lg / 255.0, lb / 255.0], "intensity": la / 255.0, "radius": lrad, "cutoff": lcut, "falloff": lfall}
                         elif ptype == 0x10 and sz >= 4:
                             ftens = (_ep[ep_p] & 0x7F) / 10.0
                             fdrag = (_ep[ep_p + 1] & 0x7F) / 10.0
@@ -3322,6 +3813,10 @@ class Session:
                 "isSelf": full_id == self.agent_id,
                 "parentId": parent_id,
                 "isPhantom": bool(update_flags & FLAGS_PHANTOM),
+                "isPhysical": bool(update_flags & FLAGS_USE_PHYSICS),
+                "isTemporary": bool(update_flags & FLAGS_TEMPORARY_ON_REZ),
+                "handleTouch": bool(update_flags & FLAGS_HANDLE_TOUCH),
+                "isScripted": bool(update_flags & FLAGS_SCRIPTED),
                 "attachPoint": attachment_id_from_state(state),
                 "shape": shape,
                 "clickAction": click_action,
@@ -3572,9 +4067,12 @@ def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_
             # such assets (a 2048-byte sculpt map for the boat near the
             # landing point). Fall back to the tolerant decoder.
             try:
-                im = _decode_jpeg2000_partial(raw)
-            except Exception as partial_err:
-                raise RuntimeError(f"{j2k_err}; partial decode: {partial_err}") from j2k_err
+                im = _decode_jpeg2000_lenient(raw)
+            except Exception as lenient_err:
+                try:
+                    im = _decode_jpeg2000_partial(raw)
+                except Exception as partial_err:
+                    raise RuntimeError(f"{j2k_err}; lenient: {lenient_err}; partial decode: {partial_err}") from j2k_err
             _log(f"texture {texture_id[:8]} decoded as partial JPEG2000 ({len(raw)} bytes)")
         else:
             try:
@@ -3586,6 +4084,19 @@ def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_
 
 def _is_jpeg2000(raw):
     return raw[:4] == b"\xff\x4f\xff\x51" or raw[4:8] == b"jP  "
+
+
+def _decode_jpeg2000_lenient(raw):
+    """In-process lenient decode via OpenJPEG's own library (see j2k_lenient.py).
+    Works on Windows, where opj_decompress is normally not installed."""
+    import j2k_lenient
+    arr = j2k_lenient.decode(raw)
+    n = arr.shape[2]
+    if n >= 4:
+        return Image.fromarray(arr[:, :, :4], "RGBA")
+    if n == 3:
+        return Image.fromarray(arr, "RGB").convert("RGBA")
+    return Image.fromarray(arr[:, :, 0], "L").convert("RGBA")
 
 
 def _decode_jpeg2000_partial(raw):
@@ -5389,6 +5900,41 @@ async def dispatch(session: Session, cmd: dict):
             return
         _log(f"dispatch teleport ({x:.1f},{y:.1f},{z:.1f})")
         await session.send_teleport_local(x, y, z)
+    elif t in ("obj_select", "obj_deselect"):
+        if cmd.get("localId") is not None:
+            await session.obj_select(cmd["localId"], t == "obj_select")
+    elif t == "obj_edit":
+        if cmd.get("localId") is not None:
+            await session.obj_edit(cmd["localId"], pos=cmd.get("pos"), rot=cmd.get("rot"),
+                                   scale=cmd.get("scale"), linked=cmd.get("linked", True),
+                                   name=cmd.get("name"), desc=cmd.get("desc"))
+    elif t == "obj_contents":
+        if cmd.get("localId") is not None:
+            await session.obj_contents(cmd["localId"])
+    elif t == "obj_item_text":
+        if cmd.get("localId") is not None and cmd.get("itemId"):
+            await session.obj_item_text(cmd["localId"], cmd["itemId"])
+    elif t == "save_notecard":
+        if cmd.get("itemId") and isinstance(cmd.get("text"), str):
+            await session.save_notecard(cmd["itemId"], cmd["text"], cmd.get("localId"))
+    elif t == "obj_flags":
+        if cmd.get("localId") is not None:
+            await session.obj_flags(cmd["localId"], bool(cmd.get("physical")), bool(cmd.get("temporary")),
+                                    bool(cmd.get("phantom")))
+    elif t == "obj_extra":
+        if cmd.get("localId") is not None:
+            await session.obj_extra(cmd["localId"], flexible=cmd.get("flexible"), light=cmd.get("light"))
+    elif t == "inv_fetch":
+        await session.inv_fetch(cmd.get("folderId"))
+    elif t == "inv_rez":
+        if cmd.get("itemId") and isinstance(cmd.get("pos"), list) and len(cmd["pos"]) == 3:
+            await session.inv_rez(cmd["itemId"], cmd["pos"])
+    elif t == "inv_asset":
+        if cmd.get("itemId"):
+            await session.inv_asset(cmd["itemId"])
+    elif t == "inv_wear":
+        if cmd.get("itemId"):
+            await session.inv_wear(cmd["itemId"])
     elif t == "request_object_properties":
         full_id = cmd.get("fullId")
         if full_id:

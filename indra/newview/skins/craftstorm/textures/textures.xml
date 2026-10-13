@@ -152,4 +152,12 @@
 	<texture name="Toolbar_Left_IM_Unselected" file_name="containers/TabTop_First_Flat_Off.png"/>
 	<texture name="Toolbar_Middle_IM_Unselected" file_name="containers/TabTop_Middle_Flat_Off.png"/>
 	<texture name="Toolbar_Right_IM_Unselected" file_name="containers/TabTop_Last_Flat_Off.png"/>
+
+	<!-- Scroll theme: parchment bodies with a wooden rod rolled top and bottom. -->
+	<texture name="Window_Background" file_name="windows/Window_Background.png" preload="true" scale.left="5" scale.top="24" scale.right="27" scale.bottom="10" />
+	<texture name="Window_Foreground" file_name="windows/Window_Foreground.png" preload="true" scale.left="5" scale.top="24" scale.right="27" scale.bottom="10" />
+	<texture name="Window_NoTitle_Background" file_name="windows/Window_NoTitle_Background.png" preload="true" scale.left="5" scale.top="10" scale.right="27" scale.bottom="10" />
+	<texture name="Window_NoTitle_Foreground" file_name="windows/Window_NoTitle_Foreground.png" preload="true" scale.left="5" scale.top="10" scale.right="27" scale.bottom="10" />
+	<texture name="Toast_Background" file_name="windows/Toast_Background.png" preload="true" scale.left="5" scale.top="12" scale.right="59" scale.bottom="10" />
+	<texture name="Inspector_Background" file_name="windows/Inspector_Background.png" preload="false" scale.left="5" scale.top="12" scale.right="59" scale.bottom="10" />
 </textures>

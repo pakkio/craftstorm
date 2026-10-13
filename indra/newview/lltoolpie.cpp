@@ -49,6 +49,7 @@
 #include "llmediaentry.h"
 #include "llmenugl.h"
 #include "llmeshrepository.h"
+#include "llvovolume.h"
 #include "llmutelist.h"
 #include "piemenu.h"    // ## Zi: Pie menu
 #include "llresmgr.h"  // getMonetaryString
@@ -85,6 +86,47 @@
 #include "llviewernetwork.h"    // <FS:CR> For prim equivilance hiding
 
 extern bool gDebugClicks;
+
+
+// CraftStorm: local Land Impact estimate. Vanilla OpenSim answers the
+// GetObjectCost capability with a flat 1 for every object, so the hover tip
+// would always read "Land Impact: 1". Prims cost 1 each; meshes cost their
+// streaming cost (the viewer's own LOD-weighted triangle formula, which needs
+// the mesh header -- until it has loaded the mesh counts as 1). The linkset
+// total is rounded up.
+static S32 craftstormEstimateLandImpact(LLViewerObject* hover_object)
+{
+    LLViewerObject* root = hover_object->getRootEdit();
+    if (!root)
+    {
+        return 1;
+    }
+
+    F32 total = 0.f;
+    auto add = [&total](LLViewerObject* obj)
+    {
+        if (obj->isMesh())
+        {
+            LLVOVolume* vol = dynamic_cast<LLVOVolume*>(obj);
+            const F32 cost = vol ? vol->getStreamingCost() : 0.f;
+            total += llmax(cost, 1.f);
+        }
+        else
+        {
+            total += 1.f;
+        }
+    };
+
+    add(root);
+    for (LLViewerObject* child : root->getChildren())
+    {
+        if (child && !child->isAvatar())
+        {
+            add(child);
+        }
+    }
+    return llmax(1, (S32)ceilf(total));
+}
 
 static void handle_click_action_play();
 static void handle_click_action_open_media(LLPointer<LLViewerObject> objectp);
@@ -1524,26 +1566,11 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
                 // Display the PE weight for an object if mesh is enabled
                 if (gMeshRepo.meshRezEnabled())
                 {
-                    S32 link_cost = (S32)LLSelectMgr::getInstance()->getHoverObjects()->getSelectedLinksetCost();
-                    if (link_cost > 0)
-                    {
-                        args.clear();
-                        args["PEWEIGHT"] = llformat("%d", link_cost);
-                        tooltip_msg.append(LLTrans::getString("TooltipPrimEquivalent", args));
-                    }
-/// <FS:CR> Don't show loading on vanila OpenSim (some grids have it, not not vanilla) If they have it, it will
-/// show eventually
-#ifdef OPENSIM
-                    else if (LLGridManager::getInstance()->isInOpenSim())
-                    {
-                        // Do nothing at all.
-                    }
-#endif
-// </FS:CR>
-                    else
-                    {
-                        tooltip_msg.append(LLTrans::getString("TooltipPrimEquivalentLoading"));
-                    }
+                    // CraftStorm: always computed locally, never "loading".
+                    const S32 link_cost = craftstormEstimateLandImpact(hover_object);
+                    args.clear();
+                    args["PEWEIGHT"] = llformat("%d", link_cost);
+                    tooltip_msg.append(LLTrans::getString("TooltipPrimEquivalent", args));
                 }
 
                 // List task inventory when it is available locally. The

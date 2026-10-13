@@ -603,7 +603,7 @@ void FSRadar::updateRadarList()
         }
         entry_options["name_style"] = nameCellStyle;
 
-        LLColor4 name_color = colortable.getColor("AvatarListItemIconDefaultColor", LLColor4::white).get();
+        LLColor4 name_color = colortable.getColor("FSRadarNameColor", LLColor4::white).get(); // CraftStorm: own entry, the icon tint colour must stay white
         name_color = contactsets->colorize(avId, (sFSRadarColorNamesByDistance ? range_color.get() : name_color), ContactSetType::RADAR);
 
         contactsets->hasFriendColorThatShouldShow(avId, ContactSetType::RADAR, name_color);

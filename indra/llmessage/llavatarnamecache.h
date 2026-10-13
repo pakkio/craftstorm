@@ -145,6 +145,8 @@ private:
         bool is_group);
 
     void requestNamesViaLegacy();
+    // CraftStorm: replace names the grid never answered with a placeholder.
+    void expireStalePendingNames();
 
     // Do a single callback to a given slot
     void fireSignal(const LLUUID& agent_id,

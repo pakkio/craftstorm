@@ -482,7 +482,8 @@ void LLProgressView::initLogos()
     const S32 default_height = 28;
     const S32 default_pad = 15;
 
-    S32 icon_width, icon_height;
+    S32 icon_width = 0, icon_height = 0;
+    (void)icon_width; (void)icon_height; // every 3p logo left is behind #ifdefs
 
     // We don't know final screen rect yet, so we can't precalculate position fully
     S32 texture_start_x = (S32)mLogosLabel->getFont()->getWidthF32(mLogosLabel->getWText().c_str()) + default_pad;
@@ -525,15 +526,6 @@ void LLProgressView::initLogos()
 
     texture_start_x += icon_width + default_pad;
 #endif //LL_HAVOK
-
-    // 108x41
-    icon_width = 74;
-    icon_height = default_height;
-    loadLogo(temp_str + "vivox_logo.png",
-        image_codec,
-        LLRect(texture_start_x, texture_start_y + icon_height, texture_start_x + icon_width, texture_start_y),
-        default_clip,
-        default_clip);
 }
 
 void LLProgressView::initStartTexture(S32 location_id, bool is_in_production)

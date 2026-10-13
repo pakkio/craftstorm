@@ -48,6 +48,7 @@
 #include "workqueue.h"
 
 #include <map>
+#include <vector>
 #include <set>
 
 #include "llcontrol.h" // <FS:Ansariel> Optional legacy name cache expiration
@@ -600,8 +601,60 @@ void LLAvatarNameCache::idle()
         sRequestTimer.resetWithExpiry(SECS_BETWEEN_REQUESTS);
     }
 
+    // CraftStorm: some grids (CraftSim/OpenSim) answer GetDisplayNames only
+    // for IDs they can resolve and omit the rest, with no bad_ids. Those names
+    // would sit at "(Loading...)" until the 5 minute pending timeout, then be
+    // asked again with the same result. Give up on them after a few seconds.
+    expireStalePendingNames();
+
     // erase anything that has not been refreshed for more than MAX_UNREFRESHED_TIME
     eraseUnrefreshed();
+}
+
+void LLAvatarNameCache::expireStalePendingNames()
+{
+    static const F64 STALE_PENDING_SECS = 10.0;
+    static const F64 CHECK_INTERVAL_SECS = 1.0;
+    static F64 last_check = 0.0;
+
+    const F64 now = LLFrameTimer::getTotalSeconds();
+    if (mPendingQueue.empty() || now - last_check < CHECK_INTERVAL_SECS)
+    {
+        return;
+    }
+    last_check = now;
+
+    std::vector<LLUUID> stale;
+    for (const auto& pending : mPendingQueue)
+    {
+        if (now - pending.second > STALE_PENDING_SECS && !pending.first.isNull())
+        {
+            stale.push_back(pending.first);
+        }
+    }
+
+    for (const LLUUID& agent_id : stale)
+    {
+        cache_t::iterator existing = mCache.find(agent_id);
+        if (existing != mCache.end())
+        {
+            // Already have a (probably expired) name: keep showing it and
+            // stop asking for a while.
+            mPendingQueue.erase(agent_id);
+            existing->second.setExpires(TEMP_CACHE_ENTRY_LIFETIME);
+            continue;
+        }
+
+        // "Unknown 1a2b3c4d": two words so fromString() makes a unique
+        // username out of the id prefix. Short lifetime, so the real name is
+        // picked up if the grid ever learns it.
+        LL_INFOS("AvNameCache") << "No name reply for " << agent_id
+                                << ", using a placeholder" << LL_ENDL;
+        LLAvatarName av_name;
+        av_name.fromString("Unknown " + agent_id.asString().substr(0, 8));
+        av_name.setExpires(TEMP_CACHE_ENTRY_LIFETIME);
+        processName(agent_id, av_name);
+    }
 }
 
 bool LLAvatarNameCache::isRequestPending(const LLUUID& agent_id)

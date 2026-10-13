@@ -3621,6 +3621,26 @@ void renderScriptedTouchBeacons(LLDrawable *drawablep)
     }
 }
 
+// CraftStorm: clickable (scripted + touch-handler) root objects are always
+// highlighted, without needing the beacons floater. Same highlight-face path as
+// the touch beacons, minus the beam.
+void renderHighlightClickable(LLDrawable *drawablep)
+{
+    LLViewerObject *vobj = drawablep->getVObj();
+    if (vobj && !vobj->isAvatar() && !vobj->getParent() && vobj->flagScripted() && vobj->flagHandleTouch())
+    {
+        const S32 count = drawablep->getNumFaces();
+        for (S32 face_id = 0; face_id < count; face_id++)
+        {
+            LLFace *facep = drawablep->getFace(face_id);
+            if (facep)
+            {
+                gPipeline.mHighlightFaces.push_back(facep);
+            }
+        }
+    }
+}
+
 void renderPhysicalBeacons(LLDrawable *drawablep)
 {
     LLViewerObject *vobj = drawablep->getVObj();
@@ -3921,6 +3941,10 @@ void LLPipeline::postSort(LLCamera &camera)
         {
             // Only show the beacon on the root object.
             forAllVisibleDrawables(renderScriptedBeacons);
+        }
+        else if (gSavedSettings.getBOOL("CraftStormHighlightClickable") && sRenderHighlight)
+        {
+            forAllVisibleDrawables(renderHighlightClickable);
         }
 
         if (sRenderPhysicalBeacons)

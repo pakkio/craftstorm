@@ -3251,6 +3251,30 @@ const avatarLids = new Set();
 const particleSystems = registry.particles; // localId -> ParticleSystem
 const pendingTextures = registry.pendingTextures;
 window.objectMeshes = objectMeshes; window.objectState = objectState; window.particleSystems = particleSystems;
+// navigator.clipboard only exists in secure contexts (https or localhost), so
+// over plain http://<lan-ip>:8088 it is undefined/refused. Fall back to a
+// hidden textarea + execCommand('copy'). Resolves true on success.
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 // Console helper: craftMovers() -- the objects that received the most
 // position updates (birds, vehicles, swinging doors), with what each is made
 // of, so a moving thing can be inspected without having to hover it.
@@ -3269,7 +3293,7 @@ window.craftMovers = (n = 8) => {
                textures: [...new Set(st.textureIds || [st.textureId])].slice(0, 4) };
     });
   const json = JSON.stringify(rows);
-  try { navigator.clipboard.writeText(json); } catch {}
+  copyText(json);
   return json;
 };
 
@@ -3317,7 +3341,7 @@ window.craftPerf = async (secs = 3) => {
   hide(groups.near); hide(groups.far); hide(groups.attachments); out.terrainAndAvatarsOnly = await measure();
   show(groups.near); show(groups.far); show(groups.attachments);
   const json = JSON.stringify(out);
-  try { await navigator.clipboard.writeText(json); } catch {}
+  await copyText(json);
   return json;
 };
 
@@ -3385,7 +3409,7 @@ window.craftInspect = (id) => {
     userData: ud,
   };
   const json = JSON.stringify(out);
-  try { navigator.clipboard.writeText(json); } catch {}
+  copyText(json);
   return json;
 };
 
@@ -6753,6 +6777,8 @@ let loggedIn = false;
 // instead of dropping them back at the custom spawn coordinates.
 let lastLoginRequest = null;
 let reconnectTimer = null;
+// Set by /t: the next (re)login starts in this region instead of Last Location.
+let pendingRegionHop = null;
 let reconnectAttempts = 0;
 let loginInProgress = false;
 const MAX_RECONNECT_ATTEMPTS = 3;
@@ -7775,6 +7801,18 @@ function handleBridgeMessage(msg) {
       }
       break;
     }
+    case 'map_blocks': {
+      clearTimeout(regionSearchTimer);
+      // A miss comes back as a placeholder at (0,0); real regions have coordinates.
+      const found = (msg.regions || []).filter(r => r.x || r.y);
+      if (found.length) {
+        rememberRegions(found);
+        addRegionLine('Regions:', found);
+      } else {
+        addChatLine('System', 'No matching region.');
+      }
+      break;
+    }
     case 'chat': {
       const dName = (msg.sourceId && displayNames.get(msg.sourceId)) || msg.from;
       addChatLine(dName, msg.message);
@@ -7858,6 +7896,18 @@ const loginForm = document.getElementById('login-form');
 const loginStatus = document.getElementById('login-status');
 const loginSubmitButton = document.getElementById('login-submit');
 const startTypeSelect = document.getElementById('start-type');
+
+// Pre-fill the login form from the page URL, e.g.
+//   /?grid=http://host:8002/&first=Jane&last=Doe&region=Medieval%20Castle&x=128&y=128&z=40
+// The password is deliberately never read from the URL.
+{
+  const q = new URLSearchParams(location.search);
+  const fill = (param, id) => { if (q.has(param)) document.getElementById(id).value = q.get(param); };
+  fill('grid', 'login-uri'); fill('first', 'first'); fill('last', 'last');
+  fill('region', 'region-name');
+  fill('x', 'start-x'); fill('y', 'start-y'); fill('z', 'start-z');
+  if (q.has('region')) startTypeSelect.value = 'custom';
+}
 const startCoordsRow = document.getElementById('start-coords-row');
 if (startTypeSelect && startCoordsRow) {
   startTypeSelect.addEventListener('change', () => {
@@ -8410,10 +8460,284 @@ function resolveTpName(q) {
   return cands.length ? cands[0] : null;
 }
 
+// ---- /att: what the viewer thinks the own avatar is wearing ---------------
+// Worn attachments are not pickable (I passes through them), so this is the
+// way to inspect them: one line per attachment linkset part, flags anything
+// rigged that is NOT skinned to the avatar (that renders as a floating copy),
+// and copies the full JSON to the clipboard.
+function reportAttachments() {
+  const rows = [];
+  for (const [id, st] of objectState.entries()) {
+    if (st.isAvatar) continue;
+    let p = st.parentId, depth = 0;
+    while (p && depth < 8) {
+      const ps = objectState.get(p);
+      if (!ps || ps.isAvatar) break;
+      p = ps.parentId;
+      depth++;
+    }
+    if (!p || p !== selfLocalId) continue;
+    const m = objectMeshes.get(id);
+    const meshId = m?.userData?._meshId || null;
+    const data = meshId ? meshAssetCache.get(meshId) : null;
+    const rigged = !!(data && data.skin);
+    const skinned = !!m?.userData?._riggedMesh;
+    const wp = m ? m.getWorldPosition(new THREE.Vector3()) : null;
+    // Transparency as the sim sent it (per-face alpha) vs. what is actually
+    // drawn (material opacity/visibility): a part the outfit hides with
+    // alpha 0 but that still draws shows up as a stray copy.
+    const faceAlpha = (m?.userData?._faceColors || []).map(c => (c ? +(+c[3]).toFixed(2) : null));
+    const mats = m?.userData?._riggedMesh?.material || m?.material;
+    const matList = Array.isArray(mats) ? mats : (mats ? [mats] : []);
+    const drawnOpacity = matList.map(mt => (mt.visible === false ? 0 : +(mt.opacity ?? 1).toFixed(2)));
+    const hiddenButDrawn = faceAlpha.length > 0 && faceAlpha.every(a => a === 0) && drawnOpacity.some(o => o > 0);
+    rows.push({
+      faceAlpha, drawnOpacity, hiddenButDrawn,
+      localId: id, parentId: st.parentId, name: st.name || null,
+      attachPoint: st.attachPoint ?? null, meshId,
+      rigged, skinned, host: !!m?.userData?._riggedHost,
+      inScene: !!m?.parent, visible: m ? m.visible : null,
+      worldPos: wp ? wp.toArray().map(v => +v.toFixed(2)) : null,
+    });
+    // Names come from ObjectProperties; ask for any still unknown.
+    if (!st.name && st.fullId) send({ type: 'request_object_properties', fullId: st.fullId });
+  }
+  const self = avatarMeshForLocalId(selfLocalId);
+  const bad = rows.filter(r => r.rigged && !r.skinned);
+  const byMesh = new Map();
+  for (const r of rows) if (r.meshId) byMesh.set(r.meshId, (byMesh.get(r.meshId) || 0) + 1);
+  const dupes = [...byMesh.entries()].filter(([, n]) => n > 1).map(([k, n]) => `${k.slice(0, 8)}x${n}`);
+  const ghosts = rows.filter(r => r.hiddenButDrawn);
+  for (const r of ghosts) addChatLine('System', `  hidden (alpha 0) but DRAWN: #${r.localId} point ${r.attachPoint} mesh ${String(r.meshId).slice(0, 8)}`);
+  addChatLine('System', `Worn: ${rows.length} parts, ${rows.filter(r => r.rigged).length} rigged, ${ghosts.length} hidden-but-drawn, ` +
+    `${bad.length} rigged but NOT fitted to the skeleton` +
+    (dupes.length ? `, same mesh worn twice: ${dupes.join(', ')}` : '') +
+    `. Avatar bones ready: ${!!(self && self.userData.ready && self.userData.bones)}. Full list copied.`);
+  for (const r of bad) addChatLine('System', `  not fitted: ${r.name || '(name pending)'} #${r.localId} point ${r.attachPoint} mesh ${String(r.meshId).slice(0, 8)}`);
+  copyText(JSON.stringify({ selfLocalId, selfReady: !!(self && self.userData.ready), rows }, null, 1));
+}
+
+// ---- /near [radius]: everything around the aim point, drawn or not --------
+// For "it is in the desktop viewer but missing here": lists every object the
+// viewer knows within `radius` metres of where you aim (crosshair/pointer, or
+// the avatar if nothing is hit), with the reason it may not be drawn. An
+// object absent from the list never reached the viewer at all.
+const _nearV = new THREE.Vector3();
+// /flex: every flexible (flexi) prim the viewer holds, region-wide -- flags,
+// banners, hair, cloth. Answers "are flexi prims arriving at all?" directly.
+function reportFlex() {
+  const rows = [];
+  for (const [id, st] of objectState.entries()) {
+    if (st.isAvatar || !st.flexible) continue;
+    const m = objectMeshes.get(id);
+    if (m) m.getWorldPosition(_nearV);
+    let geoSize = null, mats = null;
+    if (m && m.geometry) {
+      try {
+        if (!m.geometry.boundingBox) m.geometry.computeBoundingBox();
+        const bb = m.geometry.boundingBox;
+        geoSize = [bb.max.x - bb.min.x, bb.max.y - bb.min.y, bb.max.z - bb.min.z].map(v => +v.toFixed(2));
+      } catch {}
+      const ml = Array.isArray(m.material) ? m.material : [m.material];
+      mats = ml.map(mt => mt ? {
+        tex: mt.map && mt.map.userData ? String(mt.map.userData.texId || '').slice(0, 8) : null,
+        visible: mt.visible !== false, opacity: +(mt.opacity ?? 1).toFixed(2),
+        transparent: !!mt.transparent, alphaTest: mt.alphaTest || 0,
+      } : null);
+    }
+    rows.push({
+      localId: id, name: st.name || null, shape: st.shape || null,
+      dist: m ? +_nearV.distanceTo(playerPos).toFixed(1) : null,
+      worldPos: m ? _nearV.toArray().map(v => +v.toFixed(1)) : null,
+      inScene: !!(m && m.parent), visible: m ? m.visible !== false : false,
+      instanced: !!(m && m.userData._instanceKey), volume: !!(m && m.userData._volume),
+      size: m && m.userData._scale ? m.userData._scale.map(v => +(+v).toFixed(2)) : null,
+      geoSize, groups: m && m.geometry ? m.geometry.groups.length : null,
+      vp: (m && m.userData._vp) || null,
+      faceTextures: (st.textureIds || [st.textureId]).slice(0, 8),
+      faceColors: ((m && m.userData._primTex && m.userData._primTex.faceColors) || []).slice(0, 8),
+      mats,
+      flexible: st.flexible,
+    });
+    if (!st.name && st.fullId) send({ type: 'request_object_properties', fullId: st.fullId });
+  }
+  rows.sort((a, b) => (a.dist ?? 1e9) - (b.dist ?? 1e9));
+  addChatLine('System', `Flexible prims known: ${rows.length}. Full list copied.`);
+  for (const x of rows.slice(0, 6)) addChatLine('System', `  #${x.localId} ${x.name || '(name pending)'} ${x.dist ?? '?'}m ${x.inScene ? (x.visible ? 'drawn' : 'hidden') : 'NOT in scene'}`);
+  copyText(JSON.stringify({ count: rows.length, nearest: rows.slice(0, 6) }, null, 1));
+}
+
+function reportNear(radius) {
+  const r = Math.max(1, Math.min(radius || 6, 60));
+  let center = null;
+  try { center = pickFocusPoint(); } catch {}
+  if (!center) center = playerPos.clone();
+  const rows = [];
+  for (const [id, st] of objectState.entries()) {
+    if (st.isAvatar) continue;
+    const m = objectMeshes.get(id);
+    if (!m) { rows.push({ localId: id, name: st.name || null, why: ['no mesh built'] }); continue; }
+    m.getWorldPosition(_nearV);
+    const d = _nearV.distanceTo(center);
+    if (d > r) continue;
+    const why = [];
+    if (!m.parent) why.push('not in scene');
+    if (m.visible === false) why.push('hidden (culled)');
+    if (m.userData._tinyVisible === false) why.push('too small on screen');
+    if (_nearV.distanceTo(playerPos) > DRAW_DISTANCE) why.push(`beyond draw distance ${DRAW_DISTANCE}m`);
+    if (isGhostObject(m)) why.push('fully transparent (alpha 0)');
+    if (m.userData._deferredMeshAsset) why.push('mesh not downloaded yet');
+    if (m.userData._meshId && !m.userData._isMeshAsset) why.push('mesh pending');
+    if (m.userData._volumePending) why.push('shape still building');
+    const mats = Array.isArray(m.material) ? m.material : [m.material];
+    if (mats.length && mats.every(mt => mt && (mt.visible === false || mt.opacity === 0))) why.push('all materials invisible');
+    rows.push({
+      localId: id, name: st.name || null, shape: m.userData._shape || st.shape || null,
+      dist: +d.toFixed(1), flexible: !!st.flexible, mesh: !!m.userData._meshId,
+      size: m.userData._scale ? m.userData._scale.map(v => +(+v).toFixed(2)) : null,
+      textures: [...new Set(st.textureIds || [st.textureId])].filter(Boolean).map(t => t.slice(0, 8)),
+      why,
+    });
+    if (!st.name && st.fullId) send({ type: 'request_object_properties', fullId: st.fullId });
+  }
+  rows.sort((a, b) => (a.dist ?? 0) - (b.dist ?? 0));
+  const issues = rows.filter(x => x.why.length);
+  addChatLine('System', `Near (${r}m around aim): ${rows.length} objects, ${issues.length} not drawn normally. Full list copied.`);
+  for (const x of issues.slice(0, 8)) {
+    addChatLine('System', `  #${x.localId} ${x.name || '(name pending)'} ${x.shape || ''} ${x.dist ?? ''}m: ${x.why.join(', ')}`);
+  }
+  copyText(JSON.stringify({ center: center.toArray().map(v => +v.toFixed(1)), radius: r, drawDistance: DRAW_DISTANCE, rows }, null, 1));
+}
+
+// ---- /r and /t: grid regions -------------------------------------------
+// The grid only answers name searches of 3+ characters (prefix match), so
+// there is no "list everything" request. Regions seen in earlier answers are
+// remembered here so a bare /r can still list them.
+const REGION_CACHE_KEY = 'craftstorm.knownRegions';
+const knownRegions = new Map();   // lowercase name -> { name, x, y }
+try {
+  for (const r of JSON.parse(localStorage.getItem(REGION_CACHE_KEY) || '[]')) knownRegions.set(r.name.toLowerCase(), r);
+} catch {}
+// Seed: Craft-World regions found by name search, so bare /r is useful on a fresh browser.
+for (const r of [{ name: 'Medieval Castle', x: 9997, y: 10002 }, { name: 'Medieval Gdr', x: 9980, y: 10014 }]) {
+  if (!knownRegions.has(r.name.toLowerCase())) knownRegions.set(r.name.toLowerCase(), r);
+}
+let regionSearchTimer = null;
+
+function rememberRegions(list) {
+  for (const r of list) knownRegions.set(r.name.toLowerCase(), r);
+  try { localStorage.setItem(REGION_CACHE_KEY, JSON.stringify([...knownRegions.values()])); } catch {}
+}
+
+// A chat line whose region names are links: click one to go there (same as
+// /t <name>). Built with DOM nodes, never innerHTML, since names come from the grid.
+function addRegionLine(prefix, list) {
+  const div = document.createElement('div');
+  const nameSpan = document.createElement('span');
+  nameSpan.className = 'name';
+  nameSpan.textContent = 'System: ';
+  div.appendChild(nameSpan);
+  div.appendChild(document.createTextNode(prefix + ' '));
+  list.forEach((r, i) => {
+    const a = document.createElement('a');
+    a.textContent = r.name;
+    a.title = `Teleport to ${r.name} (${r.x},${r.y})`;
+    a.style.cssText = 'color:#6cb6ff;text-decoration:underline;cursor:pointer;';
+    a.addEventListener('click', () => handleRegionTeleport({ region: r.name, x: null, y: null, z: null }));
+    div.appendChild(a);
+    div.appendChild(document.createTextNode(i < list.length - 1 ? ', ' : ''));
+  });
+  div.appendChild(document.createTextNode(' — click a name to go'));
+  chatlog.appendChild(div);
+  chatlog.scrollTop = chatlog.scrollHeight;
+}
+
+function handleRegionList(query) {
+  const q = query.toLowerCase();
+  const cached = [...knownRegions.values()].filter(r => !q || r.name.toLowerCase().includes(q))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  if (cached.length) addRegionLine('Known regions:', cached);
+  if (query.length >= 3) {
+    send({ type: 'map_search', name: query });
+    clearTimeout(regionSearchTimer);
+    regionSearchTimer = setTimeout(() => {
+      addChatLine('System', `No answer from the grid for '${query}' (it matches region names that start with the text).`);
+    }, 4000);
+  } else if (!cached.length) {
+    addChatLine('System', 'No regions known yet. Use /r <3+ letters> to ask the grid, e.g. /r medieval');
+  } else if (query) {
+    addChatLine('System', 'The grid only searches names of 3+ letters. Use /r <more letters>.');
+  }
+}
+
+function handleRegionTeleport(cmd) {
+  if (!lastLoginRequest) { addChatLine('System', 'Not logged in.'); return; }
+  const known = knownRegions.get(cmd.region.toLowerCase());
+  const region = known ? known.name : cmd.region;
+  const x = cmd.x ?? 128, y = cmd.y ?? 128, z = cmd.z ?? 30;
+  addChatLine('System', `Teleporting to ${region} (${x}, ${y}, ${z}) — reconnecting…`);
+  // The bridge keeps a single UDP circuit, so a region change is a relogin:
+  // drop the socket (the bridge logs the agent out) and run the reconnect path,
+  // which logs in at the new start. BridgeClient.close() detaches the socket
+  // before its close event fires, so onClose will not do this for us; start
+  // the reconnect explicitly. Attempts are set so it fires once, after ~3 s,
+  // giving the grid time to release the old session.
+  pendingRegionHop = { region, startType: 'custom', startX: x, startY: y, startZ: z };
+  loggedIn = false;
+  reconnectAttempts = MAX_RECONNECT_ATTEMPTS - 1;
+  bridge.close();
+  scheduleBridgeReconnect();
+}
+
 chatInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && chatInput.value.trim()) {
     const text = chatInput.value.trim();
     const command = parseChatCommand(text);
+    if (command.type === 'hide-part') {
+      // Debug aid: toggle one object (and its skinned body) on/off locally,
+      // to find which attachment part is the stray copy.
+      const m = objectMeshes.get(command.localId);
+      if (m) {
+        m.visible = !m.visible;
+        addChatLine('System', `#${command.localId} ${m.visible ? 'shown' : 'hidden'} (local only).`);
+      } else {
+        addChatLine('System', `No object #${command.localId}.`);
+      }
+      chatInput.value = '';
+      chatInput.blur();
+      return;
+    }
+    if (command.type === 'flex') {
+      reportFlex();
+      chatInput.value = '';
+      chatInput.blur();
+      return;
+    }
+    if (command.type === 'near') {
+      reportNear(command.radius);
+      chatInput.value = '';
+      chatInput.blur();
+      return;
+    }
+    if (command.type === 'attachments') {
+      reportAttachments();
+      chatInput.value = '';
+      chatInput.blur();
+      return;
+    }
+    if (command.type === 'click-tp') {
+      setClickTeleport(command.on === null ? !clickTeleport : command.on);
+      chatInput.value = '';
+      chatInput.blur();
+      return;
+    }
+    if (command.type === 'region-list' || command.type === 'region-teleport') {
+      if (command.type === 'region-list') handleRegionList(command.query);
+      else handleRegionTeleport(command);
+      chatInput.value = '';
+      chatInput.blur();
+      return;
+    }
     if (command.type === 'teleport-list') {
       addChatLine('System', `Places: ${LANDMARKS.map(l => l.name).join(', ')} — /tp <name> or /tp X Y [Z]`);
       chatInput.value = '';
@@ -9201,7 +9525,7 @@ function copyHintReport() {
   };
   const json = JSON.stringify(report, null, 1);
   const done = (ok) => flashNotice(ok ? 'Copied: hint, object data and CPU breakdown' : 'Copy failed (browser refused the clipboard)');
-  try { navigator.clipboard.writeText(json).then(() => done(true), () => done(false)); } catch { done(false); }
+  copyText(json).then(done);
 }
 
 // What the object is made of, for the hover hint -- the same facts

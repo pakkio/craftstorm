@@ -443,6 +443,8 @@ MSG = {
     "ObjectProperties": (FREQ_MEDIUM, 9),
     "TeleportLocationRequest": (FREQ_LOW, 63),
     "TeleportLocal": (FREQ_LOW, 64),
+    "MapNameRequest": (FREQ_LOW, 408),
+    "MapBlockReply": (FREQ_LOW, 409),
     "ImprovedInstantMessage": (FREQ_LOW, 254),
     "AvatarAnimation": (FREQ_HIGH, 20),
     "ObjectAnimation": (FREQ_HIGH, 30),
@@ -2269,6 +2271,8 @@ class Session:
                 self._handle_movement_complete(data, pos)
             elif name == "TeleportLocal":
                 self._handle_teleport_local(data, pos)
+            elif name == "MapBlockReply":
+                self._handle_map_block_reply(data, pos)
             elif name == "RegionHandshake":
                 self._handle_region_handshake(data, pos)
             elif name == "AvatarAppearance":
@@ -2322,6 +2326,33 @@ class Session:
             "sourceId": source_id,
             "message": mtxt,
         }))
+
+    async def send_map_name_request(self, name):
+        """Ask the grid for regions whose name starts with `name`."""
+        if not self.alive or not self.agent_id or not self.sock:
+            return
+        agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        # Flags=2 is the viewer's normal layer flag; EstateID/Godlike are
+        # filled in by the sim.
+        body = agent + struct.pack("<II", 2, 0) + b"\x00"
+        body += variable_field(name.encode("utf-8") + b"\x00", 1)
+        await self.send("MapNameRequest", body, reliable=False)
+
+    def _handle_map_block_reply(self, data, pos):
+        pos += 16 + 4  # AgentData: AgentID, Flags
+        count = data[pos]; pos += 1
+        regions = []
+        for _ in range(count):
+            x, y = struct.unpack_from("<HH", data, pos); pos += 4
+            nlen = data[pos]; pos += 1
+            rname = data[pos:pos + nlen].rstrip(b"\x00").decode("utf-8", "replace"); pos += nlen
+            access, flags = struct.unpack_from("<BI", data, pos); pos += 5
+            water, agents = struct.unpack_from("<BB", data, pos); pos += 2
+            pos += 16  # MapImageID
+            regions.append({"name": rname, "x": x, "y": y, "agents": agents})
+        for r in regions:
+            _log(f"map region '{r['name']}' at ({r['x']},{r['y']}) agents={r['agents']}")
+        asyncio.ensure_future(self.to_browser({"type": "map_blocks", "regions": regions}))
 
     def _handle_teleport_local(self, data, pos):
         """Sim's confirmation of a same-region teleport (Info: AgentID,
@@ -5893,6 +5924,8 @@ async def dispatch(session: Session, cmd: dict):
         # *sent* -- so the browser reports what it actually built, and it
         # lands next to the object traffic that produced it.
         _log(f"[client-diag] {cmd.get('text', '')}")
+    elif t == "map_search":
+        await session.send_map_name_request(str(cmd.get("name", ""))[:63])
     elif t == "teleport":
         try:
             x, y, z = (float(cmd["x"]), float(cmd["y"]), float(cmd["z"]))

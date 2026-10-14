@@ -4528,6 +4528,12 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
   disposeGeometry(targetMesh.geometry);
   disposePrimMaterial(targetMesh.material);
   if (host) {
+    // Cancel any static bake still in flight from an earlier unrigged pass
+    // (the part arrived before its wearer's bones were ready). Left alone it
+    // lands after this and puts the bind-pose geometry back on targetMesh,
+    // drawing a second, unskinned copy at the attach point next to the
+    // skinned body -- the "floating second pair of pants".
+    targetMesh.userData._meshBuildToken = null;
     const sm = buildRiggedSkinnedMesh(buildMeshAssetGeometry(meshData, scale, true), mats, meshData, host);
     targetMesh.geometry = emptyGeometry();
     // Same material objects on both, so a later per-face texture update on
@@ -4543,7 +4549,8 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
     // Large static mesh buffer assembly runs in a worker; small meshes take
     // the synchronous path through the same promise and land next microtask.
     requestStaticMeshGeometry(meshData, scale).then((geometry) => {
-      if (targetMesh.userData._meshBuildToken !== buildToken || !targetMesh.parent) {
+      if (targetMesh.userData._meshBuildToken !== buildToken || !targetMesh.parent ||
+          targetMesh.userData._riggedMesh) {
         disposeGeometry(geometry);
         return;
       }
@@ -6681,6 +6688,17 @@ function setLoginInProgress(inProgress) {
   loginSubmitButton.textContent = inProgress ? 'Logging in…' : 'Log In';
 }
 
+function clearSessionObjects() {
+  const ids = new Set([...objectMeshes.keys(), ...objectState.keys()]);
+  for (const id of ids) {
+    try { killObject(id); } catch (err) { console.warn('[craftstorm] clear object failed', id, err); }
+  }
+  objectState.clear();
+  // Children still waiting for a parent from the old session would otherwise
+  // attach to whatever reuses that local id later.
+  pendingChildren.clear();
+}
+
 function scheduleBridgeReconnect() {
   if (!lastLoginRequest || reconnectTimer) return;
   if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
@@ -6695,8 +6713,16 @@ function scheduleBridgeReconnect() {
   reconnectTimer = setTimeout(async () => {
     reconnectTimer = null;
     try {
+      // A new login is a new session: every object (attachments included)
+      // comes back under new local ids. Anything left from the old session
+      // would stay on screen as a duplicate -- e.g. the old pants and shoes,
+      // no longer bound to the avatar, next to the freshly worn ones.
+      clearSessionObjects();
       await connectBridge();
-      send({ ...lastLoginRequest, startType: 'last' });
+      const hop = pendingRegionHop;
+      pendingRegionHop = null;
+      if (hop) lastLoginRequest = { ...lastLoginRequest, ...hop };
+      send(hop ? lastLoginRequest : { ...lastLoginRequest, startType: 'last' });
       sendDrawDistance();
     } catch (err) {
       console.warn('[craftstorm] bridge reconnect failed', err);

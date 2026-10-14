@@ -135,3 +135,6 @@ checks.json
 .codex/
 .freebuff/
 graphify-out/
+
+# packaged web viewer builds
+dist-web/

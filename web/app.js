@@ -4868,6 +4868,11 @@ function updateObjectTextSprites() {
 
 function isTreeObject(st) {
   if (!st) return false;
+  // A mesh or sculpt has its own real shape: never let its name ("... TREE
+  // ...") swap it for the procedural tree. That swap also kept the object's
+  // rotation, which a lying-down-authored mesh needs to stand up, so the
+  // stand-in tree came out lying on its side.
+  if (st.sculptId && st.sculptId !== '00000000-0000-0000-0000-000000000000') return false;
   if (st.shape === 'tree') return true;
   if (st.pcode === 0xFF || st.pcode === 0x6F || st.pcode === 255 || st.pcode === 111) return true;
   const str = `${st.name || ''} ${st.title || ''} ${st.text || ''}`.toLowerCase();
@@ -7788,7 +7793,9 @@ function handleBridgeMessage(msg) {
 
             const newShape = resolveObjectShape(st);
             const m = objectMeshes.get(lid);
-            if (m && !st.isAvatar && m.userData._shape !== newShape) {
+            if (m && !st.isAvatar && m.userData._shape !== newShape
+                && !m.userData._isMeshAsset && !m.userData._meshId && !m.userData._sculptId
+                && !m.userData._volume && !m.userData._instanceKey) {
               m.userData._shape = newShape;
               const scale = m.userData._scale || [1, 1, 1];
               const detail = m.userData._detail || 'high';

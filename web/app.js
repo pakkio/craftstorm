@@ -5053,6 +5053,17 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
 
 // Signature of a TextureEntry colour block, so colour-only updates (llSetColor)
 // are recognised without touching shared materials when nothing changed.
+// Fully transparent prims (every face alpha 0) are scripters' invisible
+// blockers, phantom shells and trigger volumes. Nobody can see them, so they
+// must not swallow hover/I/touch or a double-click teleport aimed at what is
+// visibly behind them.
+function isGhostObject(o) {
+  const key = o && o.userData ? o.userData._colorKey : '';
+  if (!key) return false;
+  const faces = key.split(';').filter(Boolean);
+  return faces.length > 0 && faces.every(f => Number(f.split(',')[3]) === 0);
+}
+
 function faceColorKey(faceColors) {
   if (!faceColors || !faceColors.length) return '';
   return faceColors.map(c => c ? c.join(',') : '').join(';');
@@ -8546,19 +8557,63 @@ renderer.domElement.addEventListener('click', () => {
 // reach past TOUCH_RANGE.
 const tpRaycaster = new THREE.Raycaster();
 
+// Optional single-click teleport on bare terrain (/click on|off). Off by default:
+// the normal way is the SL-style double-click on land.
+let clickTeleport = false;
+try { clickTeleport = localStorage.getItem('craftstorm.clickTeleport') === 'on'; } catch {}
+function setClickTeleport(on) {
+  clickTeleport = on;
+  try { localStorage.setItem('craftstorm.clickTeleport', on ? 'on' : 'off'); } catch {}
+  addChatLine('System', on ? 'Single click on the ground now teleports you there (/click off to disable).'
+                           : 'Single-click teleport off; double-click the ground to teleport.');
+}
+// Whether the pointer was already captured when the press began: the press that
+// *enters* the 3D view must not count as a teleport click.
+let mouseDownWasLocked = false;
+
 // Double-click to teleport, as in SL's "Double-Click on land" preference. An
 // object under the cursor keeps the older meaning (double-click = touch), so
 // this only fires on bare ground.
-function teleportToCursor() {
-  tpRaycaster.setFromCamera(mouseUV, camera);
+function teleportToCursor(includeObjects = false, ev = null) {
+  // Aim with the pointer position of the click itself, not the tracked
+  // mouseUV, which can lag behind or be stale. With the mouse captured there
+  // is no pointer: aim at the crosshair (screen centre).
+  let aim = mouseUV;
+  if (ev && document.pointerLockElement !== renderer.domElement) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (rect.width && rect.height) {
+      aim = new THREE.Vector2(((ev.clientX - rect.left) / rect.width) * 2 - 1,
+                              -((ev.clientY - rect.top) / rect.height) * 2 + 1);
+    }
+  } else if (document.pointerLockElement === renderer.domElement) {
+    aim = new THREE.Vector2(0, 0);
+  }
+  tpRaycaster.setFromCamera(aim, camera);
+  tpRaycaster.far = Infinity;
   // Real terrain patches only -- deliberately *not* the flat placeholder. That
   // plane is 512 units wide and unbounded by the region, so clicking the
   // horizon on it produced coordinates well outside the sim and the teleport
   // was rejected as an invalid destination. A patch mesh, by construction,
   // only ever covers ground that actually exists.
   const hit = tpRaycaster.intersectObjects(terrainGroup.children, false);
-  if (!hit.length) return false;
-  const p = hit[0].point;
+  let p = hit.length ? hit[0].point : null;
+  let dist = hit.length ? hit[0].distance : Infinity;
+  if (includeObjects) {
+    // Shift+double-click: land on whatever solid surface is under the cursor
+    // (castle floors, bridges...), nearer than the terrain if so.
+    try {
+      for (const h of intersectObjectsAccelerated(tpRaycaster, pickRoots, true)) {
+        let o = h.object;
+        while (o && !pickLocalId.has(o)) o = o.parent;
+        if (o && o.visible !== false && !isGhostObject(o) && h.distance < dist) { p = h.point; dist = h.distance; }
+        if (o && o.visible !== false && !isGhostObject(o)) break;
+      }
+    } catch {}
+  }
+  if (!p) {
+    addChatLine('System', 'Teleport: no ground under the cursor (sky, water or terrain not loaded yet).');
+    return false;
+  }
   if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return false;
   // The sim has to be the one to move us -- see send_teleport_local in
   // bridge.py. Setting playerPos here would just be snapped back to wherever
@@ -8570,10 +8625,19 @@ function teleportToCursor() {
 }
 
 renderer.domElement.addEventListener('dblclick', (e) => {
-  if (selectedLocalId != null) {
+  if (e.shiftKey && loggedIn) {
+    // Shift+double-click: teleport onto any surface, objects included.
+    teleportToCursor(true, e);
+    e.preventDefault();
+  } else if (selectedLocalId != null && isClickableObject(objectState.get(selectedLocalId), selectedLocalId)) {
+    // Touch/sit/buy/open objects (the ones with the cyan outline) keep
+    // double-click = touch; Shift+double-click teleports onto them instead.
     touchObject(selectedLocalId);
     e.preventDefault();
-  } else if (loggedIn && teleportToCursor()) {
+  } else if (loggedIn && !clickTeleport) {
+    // Bare ground or a plain object (wall, floor, bridge): teleport onto the
+    // surface under the cursor.
+    teleportToCursor(true, e);
     e.preventDefault();
   }
 });
@@ -8604,7 +8668,7 @@ function pickFocusPoint() {
     for (const h of hits) {
       let o = h.object;
       while (o && !pickLocalId.has(o)) o = o.parent;
-      if (o && o.visible !== false) return h.point.clone();
+      if (o && o.visible !== false && !isGhostObject(o)) return h.point.clone();
     }
     // Earth itself is not a pick root (only object meshes register), so the
     // set above never hits terrain or water. Test the ground explicitly and
@@ -8645,6 +8709,7 @@ renderer.domElement.addEventListener('mousedown', (e) => {
   if (e.button === 0) { mouseState.left = true; e.preventDefault(); }
   else if (e.button === 2) { mouseState.right = true; e.preventDefault(); }
   mouseDragStartRot = { yaw: yawEuler, pitch: pitchEuler, alt: e.altKey };
+  mouseDownWasLocked = document.pointerLockElement === renderer.domElement;
   // Alt-drive is free camera (orbit/zoom below): it must not move the avatar,
   // touch anything, or take pointer lock. Alt+press also focuses the pointed
   // object so the drag orbits around it; empty sky = orbit the avatar.
@@ -8659,6 +8724,10 @@ window.addEventListener('mouseup', (e) => {
 
   const rotDist = mouseDragStartRot ? Math.abs(yawEuler - mouseDragStartRot.yaw) + Math.abs(pitchEuler - mouseDragStartRot.pitch) : 100;
   const altDrive = (mouseDragStartRot && mouseDragStartRot.alt) || e.altKey;
+  if (clickTeleport && e.button === 0 && !altDrive && rotDist < 0.02 && e.target === renderer.domElement
+      && selectedLocalId == null && loggedIn && !mouseDownWasLocked) {
+    teleportToCursor(false, e);
+  }
   if (!altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
     raycaster.setFromCamera(mouseUV, camera);
     raycaster.far = TOUCH_RANGE;
@@ -8802,7 +8871,22 @@ document.addEventListener('visibilitychange', () => {
   clock.getDelta();
 });
 document.addEventListener('pointerlockchange', () => {
-  if (document.pointerLockElement !== renderer.domElement) mouseState.left = mouseState.right = false;
+  if (document.pointerLockElement === renderer.domElement) {
+    // Captured mouse: there is no free cursor, so everything that aims with
+    // the "cursor" (hover pick, touch, double-click teleport) must use the
+    // crosshair at screen centre. Mousemove stops updating mouseUV while
+    // locked, so without this it stays at wherever the mouse was before.
+    mouseUV.set(0, 0);
+  } else {
+    mouseState.left = mouseState.right = false;
+    // Released: go back to the real pointer position.
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (rect.width && rect.height && Number.isFinite(lastMouseClientX)) {
+      mouseUV.x = ((lastMouseClientX - rect.left) / rect.width) * 2 - 1;
+      mouseUV.y = -((lastMouseClientY - rect.top) / rect.height) * 2 + 1;
+    }
+  }
+  pickDirty = true;
 });
 document.getElementById('stand-btn').addEventListener('click', () => send({ type: 'stand' }));
 document.getElementById('dl-pause-btn')?.addEventListener('click', () => setDownloadsPaused(!downloadsPaused));
@@ -9311,7 +9395,7 @@ function pickObject(force = false) {
       for (const h of hit) {
         let o = h.object;
         while (o && !pickLocalId.has(o)) o = o.parent;
-        if (o && o.visible !== false) { obj = o; pickDist = h.distance; break; }
+        if (o && o.visible !== false && !isGhostObject(o)) { obj = o; pickDist = h.distance; break; }
       }
     if (obj) {
       const localId = pickLocalId.get(obj);

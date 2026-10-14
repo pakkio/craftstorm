@@ -2927,6 +2927,12 @@ const LABEL_WRAP_PX = 460;      // wrap long object text instead of one wide str
 // rendering leaves nothing legible otherwise.
 const LABEL_REF_DIST = 9;
 const LABEL_MAX_GROWTH = 4;
+// Object (llSetText) labels: less growth than name tags, and a fade from
+// OBJECT_LABEL_FADE_START metres down to OBJECT_LABEL_MIN_OPACITY at the draw
+// distance. Avatar name tags keep full size/opacity.
+const OBJECT_LABEL_MAX_GROWTH = 2;
+const OBJECT_LABEL_FADE_START = 12;
+const OBJECT_LABEL_MIN_OPACITY = 0.25;
 
 const _labelMeasureCtx = document.createElement('canvas').getContext('2d');
 
@@ -3024,10 +3030,10 @@ function makeLabelSprite(text, opts = {}) {
 // wildly non-uniform) scale, which is what stretched object text into an
 // unreadable smear over flat or stretched prims.
 const _labelParentScale = new THREE.Vector3();
-function updateLabelScale(sprite, dist) {
+function updateLabelScale(sprite, dist, maxGrowth = LABEL_MAX_GROWTH) {
   const base = sprite.userData.baseScale;
   if (!base) return;
-  const k = Math.min(Math.max(dist / LABEL_REF_DIST, 1), LABEL_MAX_GROWTH);
+  const k = Math.min(Math.max(dist / LABEL_REF_DIST, 1), maxGrowth);
   let px = 1, py = 1;
   if (sprite.parent && sprite.parent.isObject3D && sprite.parent !== scene) {
     sprite.parent.getWorldScale(_labelParentScale);
@@ -4702,13 +4708,19 @@ function applyLightToMesh(mesh, lightData) {
 }
 
 function makeTextSprite(text) {
-  return makeLabelSprite(text, {
+  const sprite = makeLabelSprite(text, {
     fontPx: 36,
     supersample: 6,
     bg: 'rgba(10, 15, 20, 0.75)',
     border: 'rgba(127, 224, 168, 0.55)',
     borderWidth: 2,
   });
+  // Object text is occluded by walls like the object itself (name tags keep
+  // depthTest off and stay on top): otherwise every sign behind a wall or
+  // column draws through it.
+  sprite.material.depthTest = true;
+  sprite.material.depthWrite = false;
+  return sprite;
 }
 
 // Objects carrying floating text, so the per-frame pass that keeps their
@@ -4764,17 +4776,60 @@ function positionTextSprite(mesh, sprite) {
 // Keeps object text sized for the eye: undo the prim's scale, grow with
 // distance, and drop labels that are past the draw distance entirely.
 const _labelWorldPos = new THREE.Vector3();
+const _labelNdc = new THREE.Vector3();
+const _labelWS = new THREE.Vector3();
+// Screen-space declutter: labels that land on top of each other are resolved
+// nearest-first, and one mostly hidden behind a nearer label is not drawn.
+const LABEL_OVERLAP_HIDE = 0.35;   // fraction of the farther label's area
+function declutterObjectLabels(entries) {
+  entries.sort((a, b) => a.dist - b.dist);
+  const kept = [];
+  const vh = renderer.domElement.clientHeight || window.innerHeight;
+  const vw = renderer.domElement.clientWidth || window.innerWidth;
+  const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  for (const e of entries) {
+    _labelNdc.copy(e.pos).project(camera);
+    if (_labelNdc.z > 1) { kept.push(null); continue; }   // behind the camera
+    e.sprite.getWorldScale(_labelWS);
+    const pxPerUnit = vh / (2 * Math.max(e.camDist, 0.1) * tanHalf);
+    const w = _labelWS.x * pxPerUnit, h = _labelWS.y * pxPerUnit;
+    const cx = (_labelNdc.x + 1) / 2 * vw, cy = (1 - _labelNdc.y) / 2 * vh;
+    const r = { x0: cx - w / 2, x1: cx + w / 2, y0: cy - h / 2, y1: cy + h / 2, area: Math.max(w * h, 1) };
+    let hidden = false;
+    for (const k of kept) {
+      if (!k) continue;
+      const ox = Math.min(r.x1, k.x1) - Math.max(r.x0, k.x0);
+      const oy = Math.min(r.y1, k.y1) - Math.max(r.y0, k.y0);
+      if (ox > 0 && oy > 0 && (ox * oy) / r.area > LABEL_OVERLAP_HIDE) { hidden = true; break; }
+    }
+    if (hidden) e.sprite.visible = false;
+    else kept.push(r);
+  }
+}
 function updateObjectTextSprites() {
+  const entries = [];
   for (const mesh of textSpriteMeshes) {
     const sprite = mesh.userData._textSprite;
     // The mesh left the scene with its object; this is the cleanup for it.
     if (!sprite || !mesh.parent) { textSpriteMeshes.delete(mesh); continue; }
     mesh.getWorldPosition(_labelWorldPos);
-    sprite.visible = _labelWorldPos.distanceTo(playerPos) <= DRAW_DISTANCE;
+    const d = _labelWorldPos.distanceTo(playerPos);
+    sprite.visible = d <= DRAW_DISTANCE;
     if (!sprite.visible) continue;
     positionTextSprite(mesh, sprite);
-    updateLabelScale(sprite, _labelWorldPos.distanceTo(camera.position));
+    // A plaza full of llSetText signs piles into an unreadable wall when every
+    // label holds full size and opacity at any range. Object text grows less
+    // than name tags with distance and fades out towards the draw distance,
+    // so near labels read clearly and far ones recede instead of stacking.
+    updateLabelScale(sprite, _labelWorldPos.distanceTo(camera.position), OBJECT_LABEL_MAX_GROWTH);
+    const far = Math.max(DRAW_DISTANCE, OBJECT_LABEL_FADE_START + 1);
+    const t = Math.min(Math.max((d - OBJECT_LABEL_FADE_START) / (far - OBJECT_LABEL_FADE_START), 0), 1);
+    sprite.material.opacity = 1 - t * (1 - OBJECT_LABEL_MIN_OPACITY);
+    sprite.material.transparent = true;
+    sprite.getWorldPosition(_labelWS);
+    entries.push({ sprite, pos: _labelWS.clone(), dist: d, camDist: _labelWS.distanceTo(camera.position) });
   }
+  declutterObjectLabels(entries);
 }
 
 function isTreeObject(st) {

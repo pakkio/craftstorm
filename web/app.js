@@ -3357,6 +3357,9 @@ window.craftInspect = (id) => {
     localId: lid, name: st.name, shape: st.shape, pcode: st.pcode, parentId: st.parentId,
     sculptType: st.sculptType, sculptId: st.sculptId, flexible: !!st.flexible,
     textures: [...new Set(st.textureIds || [st.textureId])],
+    // Per face, in LL face order (0 = top for boxes/cylinders): which texture
+    // sits where, for "the picture is on the wrong side" reports.
+    faceTextures: (st.textureIds || [st.textureId]).map(t => (t ? t.slice(0, 8) : null)),
     scale: m.scale.toArray().map(v => +v.toFixed(3)),
     quat: m.quaternion.toArray().map(v => +v.toFixed(3)),
     geometry: geo ? geo.type : m.type,
@@ -4200,7 +4203,8 @@ if (typeof Worker !== 'undefined') {
         }
         volStats.ok++;
         try {
-          const vgeo = wrapVolumeResult(new Float32Array(data.pos), new Float32Array(data.norm), data.sphere);
+          const vgeo = wrapVolumeResult(new Float32Array(data.pos), new Float32Array(data.norm), data.sphere,
+                                        data.uv ? new Float32Array(data.uv) : null, data.groups || null);
           try {
             const ck = vjob.payload && vjob.payload.key;
             if (ck && vgeo) volumeCachePut(ck, vgeo.clone());
@@ -5340,6 +5344,24 @@ function hasVolumeFeatures(vp, shape) {
       || Math.abs((vp.revolutions ?? 1) - 1) > 0.01;
 }
 
+// A plain (feature-less) cylinder/prism/sphere/torus... is drawn with a stock
+// three.js shape: one material, three's own face order (side, top, bottom
+// instead of LL's top, side, bottom) and cap UVs at a different angle -- a
+// picture on a medallion's face came out turned 90 degrees. When its faces
+// actually differ, route it through the LL-faithful sweep instead (per-face
+// groups + LLVolumeFace UVs). Uniform prims keep the cheap instanced path.
+// Boxes have their own LL-correct six-face geometry (makeSLBoxGeometry).
+const LL_FACE_SKIP_SHAPES = new Set(['box', 'tree', 'grass', 'rock', 'mesh', 'sculpt']);
+function needsLLFaces(vp, shape, texIds, faceColors) {
+  if (!VOLUMES_ENABLED || !vp || LL_FACE_SKIP_SHAPES.has(shape)) return false;
+  const tex = new Set((texIds || []).filter(Boolean));
+  const col = new Set((faceColors || []).filter(Boolean).map(c => c.join(',')));
+  return tex.size > 1 || col.size > 1;
+}
+function wantsVolume(vp, shape, texIds, faceColors) {
+  return hasVolumeFeatures(vp, shape) || needsLLFaces(vp, shape, texIds, faceColors);
+}
+
 // (hollowProfileFor/buildPath moved to assets/volume_build.js -- imported above.)
 
 // Session geometry cache for sweeps: estates repeat identical hollow boxes
@@ -5357,10 +5379,14 @@ function volumeCachePut(key, geo) {
   }
 }
 
-function wrapVolumeResult(pos, norm, sphere) {
+function wrapVolumeResult(pos, norm, sphere, uv = null, groups = null) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+  // Per-face UVs and LL face groups (see buildVolumePositions): group N draws
+  // with material N, i.e. the TextureEntry's face N.
+  if (uv) geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  if (groups) for (const [start, count, face] of groups) geo.addGroup(start, count, face);
   geo.boundingSphere = new THREE.Sphere(
     new THREE.Vector3(sphere.center[0], sphere.center[1], sphere.center[2]), sphere.radius);
   return geo;
@@ -5383,7 +5409,7 @@ function buildVolumeGeometry(vp, scale, detail) {
   }
   volStats.ok++;
   const done = finishVolumePositions(built.pos, scale);
-  const geo = wrapVolumeResult(done.pos, done.norm, done.sphere);
+  const geo = wrapVolumeResult(done.pos, done.norm, done.sphere, built.uv, built.groups);
   volumeCachePut(key, geo.clone());
   return geo;
 }
@@ -5408,6 +5434,35 @@ function requestVolumeGeometry(vp, scale, detail) {
   });
 }
 
+// Swept (hollow/cut/twisted...) prims carry one geometry group per LL face
+// (see buildVolumePositions). Give them one material per face from the
+// object's TextureEntry, or a single shared material when every face is the
+// same -- three draws all groups with a non-array material.
+function fitVolumeMaterials(mesh) {
+  const info = mesh.userData._primTex;
+  const groups = mesh.geometry && mesh.geometry.groups;
+  if (!info || !groups || !groups.length || mesh.userData._instanceKey) return;
+  // Texture-animated faces own dedicated material clones; leave them alone.
+  if (mesh.userData._animFaces && Object.keys(mesh.userData._animFaces).length) return;
+  let count = 0;
+  for (const g of groups) count = Math.max(count, g.materialIndex + 1);
+  const { texIds, faceColors, faceXf, priority, shape } = info;
+  const keyOf = (i) => {
+    const c = faceColors[i] || faceColors[0];
+    return `${texIds[i] || texIds[0] || ''}|${c ? c.join(',') : ''}|${JSON.stringify(faceXf[i] || faceXf[0] || null)}`;
+  };
+  const first = keyOf(0);
+  let uniform = true;
+  for (let i = 1; i < count; i++) if (keyOf(i) !== first) { uniform = false; break; }
+  const make = (i) => makePrimMaterial(texIds[i] || texIds[0], null, priority, shape,
+                                       faceColors[i] || faceColors[0], faceXf[i] || faceXf[0]);
+  if (uniform) {
+    if (Array.isArray(mesh.material)) mesh.material = make(0);
+  } else {
+    mesh.material = Array.from({ length: count }, (_, i) => make(i));
+  }
+}
+
 // Placeholder-then-swap for big sweeps: the mesh paints immediately as a
 // stock shape and the real sweep replaces it on resolve. Stale results (mesh
 // died, reborn, or re-featured mid-build) never attach to the wrong object.
@@ -5421,6 +5476,7 @@ function swapVolumeAsync(localId, mesh, vp, scale, detail) {
     disposeGeometry(mesh.geometry);
     mesh.geometry = geo;
     mesh.userData._volume = true;
+    fitVolumeMaterials(mesh);
     updateSpatialHash(localId);
   });
 }
@@ -5788,9 +5844,10 @@ function upsertObject(msg) {
         materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
                                      faceColors[0], faceXf[0]);
       }
-      const volAsync = hasVolumeFeatures(msg.volumeParams, shape)
+      const useVol = wantsVolume(msg.volumeParams, shape, texIds, faceColors);
+      const volAsync = useVol
         && geoWorkerAvail() && estimateVolumeTris(msg.volumeParams, 'high') >= VOLUME_WORKER_MIN_TRIS;
-      const volGeo = (!volAsync && hasVolumeFeatures(msg.volumeParams, shape))
+      const volGeo = (!volAsync && useVol)
         ? buildVolumeGeometry(msg.volumeParams, scale, 'high') : null;
       // A big sweep paints as a stock placeholder first and swaps in from the
       // worker (see swapVolumeAsync); either way it is never instanced.
@@ -5812,6 +5869,8 @@ function upsertObject(msg) {
       }
       mesh.userData._shape = shape;
       mesh.userData._scale = scale;
+      mesh.userData._primTex = { texIds, faceColors, faceXf, priority, shape };
+      if (volGeo) fitVolumeMaterials(mesh);
       mesh.userData._vp = msg.volumeParams || null;   // kept for craftInspect()
       mesh.userData._localId = msg.localId;
       mesh.userData._colorKey = faceColorKey(msg.faceColors);
@@ -5843,7 +5902,7 @@ function upsertObject(msg) {
         swapVolumeAsync(msg.localId, mesh, msg.volumeParams, msg.scale, detail);
       } else {
         const g = buildVolumeGeometry(msg.volumeParams, msg.scale, detail);
-        if (g) { disposeGeometry(mesh.geometry); mesh.geometry = g; mesh.userData._volume = true; }
+        if (g) { disposeGeometry(mesh.geometry); mesh.geometry = g; mesh.userData._volume = true; fitVolumeMaterials(mesh); }
       }
       mesh.userData._scaleKey = newKey;
     } else if (mesh.userData._instanceKey && texAnimActiveFor(msg, mesh)) {
@@ -5860,7 +5919,8 @@ function upsertObject(msg) {
       if (mesh.userData._isMeshAsset && mesh.userData._meshId) {
         applyMeshAssetToMesh(mesh, mesh.userData._meshId, msg.scale, mesh.userData._textureIds);
       } else if (!mesh.userData._isMeshAsset) {
-        const wantVol = hasVolumeFeatures(msg.volumeParams, shape);
+        const pt = mesh.userData._primTex || {};
+        const wantVol = wantsVolume(msg.volumeParams, shape, pt.texIds, pt.faceColors);
         const volAsync = wantVol && geoWorkerAvail()
           && estimateVolumeTris(msg.volumeParams, detail) >= VOLUME_WORKER_MIN_TRIS;
         const rebuilt = (!volAsync && wantVol)
@@ -5869,6 +5929,7 @@ function upsertObject(msg) {
         mesh.userData._volume = !!rebuilt;
         disposeGeometry(mesh.geometry);
         mesh.geometry = geom;
+        if (rebuilt) fitVolumeMaterials(mesh);
         if (volAsync) swapVolumeAsync(msg.localId, mesh, msg.volumeParams, msg.scale, detail);
         if (!mesh.material.map && (shape === 'tree' || shape === 'grass')) {
           if (!Array.isArray(mesh.material)) mesh.material.color.set(0x3e7a44);
@@ -5881,6 +5942,13 @@ function upsertObject(msg) {
     if (msg.textureIds || msg.textureId || msg.faceColors) {
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
       const priority = textureDistancePriority(mesh.position);
+      const prevTex = mesh.userData._primTex || {};
+      mesh.userData._primTex = {
+        texIds: texIds.length ? texIds : (prevTex.texIds || []),
+        faceColors: msg.faceColors || prevTex.faceColors || [],
+        faceXf: msg.faceTexTransforms || prevTex.faceXf || [],
+        priority, shape,
+      };
       // Colour-only updates (llSetColor) rebuild via the shared cache; the
       // legacy map refresh below is skipped then so it can't clobber the
       // coherent material (colour + transform) just installed.
@@ -5929,6 +5997,22 @@ function upsertObject(msg) {
           }
         }
       }
+      // A plain prim whose faces have just become distinct (textures often
+      // arrive after the shape): switch it to the LL-faced sweep.
+      if (!mesh.userData._volume && !mesh.userData._isMeshAsset && !mesh.userData._sculptId
+          && needsLLFaces(mesh.userData._vp, shape, mesh.userData._primTex.texIds, mesh.userData._primTex.faceColors)) {
+        const g = buildVolumeGeometry(mesh.userData._vp, mesh.userData._scale || [1, 1, 1], mesh.userData._detail || 'high');
+        if (g) {
+          if (mesh.userData._instanceKey) unInstance(msg.localId, mesh);
+          disposeGeometry(mesh.geometry);
+          mesh.geometry = g;
+          mesh.userData._volume = true;
+          updateSpatialHash(msg.localId);
+        }
+      }
+      // Swept prims: per-face materials follow the LL face groups, which the
+      // generic paths above (box-of-six / single) do not know about.
+      if (mesh.userData._volume && !mesh.userData._isMeshAsset) fitVolumeMaterials(mesh);
     }
   }
 

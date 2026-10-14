@@ -34,8 +34,8 @@ self.onmessage = ({ data }) => {
     if (built.error) { self.postMessage({ id: data.id, error: built.error, ms: performance.now() - t0 }); return; }
     const done = finishVolumePositions(built.pos, data.scale);
     self.postMessage({ id: data.id, pos: done.pos.buffer, norm: done.norm.buffer, sphere: done.sphere,
-      ms: performance.now() - t0 },
-      [done.pos.buffer, done.norm.buffer]);
+      uv: built.uv.buffer, groups: built.groups, ms: performance.now() - t0 },
+      [done.pos.buffer, done.norm.buffer, built.uv.buffer]);
     return;
   }
 };

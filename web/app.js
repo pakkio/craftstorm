@@ -1096,7 +1096,17 @@ function maybeSnapToServer(serverPos) {
                   to: serverPos.toArray().map(n => +n.toFixed(1)),
                   dist: +dist.toFixed(1) },
   }) });
-  playerPos.copy(serverPos);
+  // Moderate disagreement (a few metres while walking: latency, a sim-side
+  // obstacle the local collision does not have): pull halfway towards the sim
+  // each tick instead of jumping, so it converges in a few ticks without the
+  // jarring yank. Teleport-scale gaps still snap outright.
+  if (dist < SERVER_SNAP_TELEPORT_DISTANCE) {
+    playerPos.x += (serverPos.x - playerPos.x) * 0.5;
+    playerPos.z += (serverPos.z - playerPos.z) * 0.5;
+    playerPos.y += (serverPos.y - playerPos.y) * 0.5;
+  } else {
+    playerPos.copy(serverPos);
+  }
   verticalVel = 0;
   return true;
 }
@@ -10380,7 +10390,12 @@ function animate() {
   }
   framePhaseMs = 0;
   lastFrameStamp = frameStamp;
-  const dt = Math.min(clock.getDelta(), 0.05);
+  // Cap at 0.1s (10 fps), not 0.05: below 20 fps the old cap made every
+  // frame advance less time than really passed, so local walking ran slower
+  // than the sim's (70% speed at 14 fps), fell behind and got yanked forward
+  // by the drift snap, then back -- the "keeps pushing me back" walk. 0.1
+  // still guards against a long hitch teleporting through walls.
+  const dt = Math.min(clock.getDelta(), 0.1);
   // Sea state: the shader animates its normals off this clock.
   waterTime += dt;
   waterUniforms.uTime.value = waterTime;
@@ -10450,7 +10465,12 @@ function animate() {
         const mesh = objectMeshes.get(lid);
         const st = objectState.get(lid);
         if (!mesh || !st || st.isAvatar || !isSpinning(st.omega)) { spinSet.delete(lid); continue; }
-        if (!spinStep(mesh.quaternion, st.omega, dt)) continue;
+        // omega arrives in the sim's frame (X east, Y north, Z up); the mesh's
+        // local frame is the viewer's Y-up one (see simToThree / the box
+        // builder's (x, z, -y)). Applying it raw spun a turntable about a
+        // horizontal axis, tumbling the object instead of turning it.
+        const w = st.omega;
+        if (!spinStep(mesh.quaternion, [w[0], w[2], -w[1]], dt)) continue;
         // Keep collision, picking roots and instance matrices in step with
         // the spun orientation. updateSpatialHash refreshes world matrices
         // and the collision AABB; instanced proxies only dirty their slot.

@@ -4068,15 +4068,28 @@ async def serve_static(path, writer):
     await writer.drain()
 
 
-def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_EDGE, format="auto"):
-    parsed = urllib.parse.urlsplit(get_texture_url)
+def _fetch_texture_bytes(base_url, texture_id):
+    parsed = urllib.parse.urlsplit(base_url)
     conn = _make_cap_conn(parsed)
     conn.request("GET", _cap_path(parsed, f"texture_id={texture_id}"))
     resp = conn.getresponse()
     raw = resp.read()
     conn.close()
-    if resp.status != 200:
-        raise RuntimeError(f"GetTexture returned {resp.status}")
+    return resp.status, raw
+
+
+def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_EDGE, format="auto",
+                              viewer_asset_url=None):
+    status, raw = _fetch_texture_bytes(get_texture_url, texture_id)
+    # Some grids' legacy GetTexture handler 404s textures that the modern
+    # ViewerAsset cap (what current viewers use) serves fine -- flags at Hydra
+    # on Craft-World were invisible here but shown by the desktop viewer.
+    if (status != 200 or not raw) and viewer_asset_url and viewer_asset_url != get_texture_url:
+        va_status, va_raw = _fetch_texture_bytes(viewer_asset_url, texture_id)
+        if va_status == 200 and va_raw:
+            status, raw = va_status, va_raw
+    if status != 200:
+        raise RuntimeError(f"GetTexture returned {status}")
     import io
     try:
         arr = imagecodecs.jpeg2k_decode(raw)
@@ -5114,7 +5127,8 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
                 try:
                     _log(f"texture fetch {texture_id[:8]}...")
                     data = await asyncio.wait_for(
-                        loop.run_in_executor(TEXTURE_EXECUTOR, _fetch_and_decode_texture, session.get_texture_url, texture_id, edge, format),
+                        loop.run_in_executor(TEXTURE_EXECUTOR, _fetch_and_decode_texture, session.get_texture_url, texture_id, edge, format,
+                                             getattr(session, "viewer_asset_url", None)),
                         TEXTURE_FETCH_TIMEOUT,
                     )
                     _mem_cache_put(TEXTURE_PNG_CACHE, cache_key, data, TEXTURE_CACHE_MAX_ENTRIES)

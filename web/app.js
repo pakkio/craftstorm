@@ -10011,6 +10011,40 @@ let shedLevel = 0, shedCooldown = 0;
 // the bottleneck no CPU budget can fix -- shed CPU-side animation/posing work
 // anyway to leave the frame everything it has for the draw.
 let lastDrawCalls = 0;
+// Severe-load safeguard for the two settings that cost the most and that
+// shedding never touched: render resolution and draw distance. A long session
+// with a big draw distance (174 m loaded ~9k objects / 10M triangles at Hydra)
+// at Native resolution sank to 1 fps and could not drain its message queue.
+// After 5 s below ~4 fps: first drop a >1x resolution to 1x, then shrink the
+// draw distance by a quarter per step (10 s apart) down to AUTO_DD_FLOOR.
+// Never raises anything back -- the user stays in charge of that.
+const AUTO_DD_FLOOR = 64;
+let autoGuardLowT = 0, autoGuardCooldown = 0;
+function autoReduceLoad(dt) {
+  if (!loggedIn) { autoGuardLowT = 0; return; }
+  autoGuardCooldown = Math.max(0, autoGuardCooldown - dt);
+  if (loadAvgMs > 250) autoGuardLowT += dt; else autoGuardLowT = 0;
+  if (autoGuardLowT < 5 || autoGuardCooldown > 0) return;
+  const fixed = fixedPixelRatio();
+  if (fixed != null && fixed > 1) {
+    resolutionChoice = '1';
+    try { localStorage.setItem('craftstorm_resolution_v2', resolutionChoice); } catch {}
+    const resSel = document.getElementById('res-select');
+    if (resSel) resSel.value = resolutionChoice;
+    applyResolutionChoice();
+    addChatLine('System', 'Very slow frames: resolution lowered to 1x.');
+  } else if (DRAW_DISTANCE > AUTO_DD_FLOOR) {
+    const next = Math.max(AUTO_DD_FLOOR, Math.round(DRAW_DISTANCE * 0.75));
+    drawDistanceInput.value = String(next);
+    sendDrawDistance();
+    addChatLine('System', `Very slow frames: draw distance lowered to ${next}m (raise it again in the HUD if you want).`);
+  } else {
+    return;
+  }
+  autoGuardLowT = 0;
+  autoGuardCooldown = 10;
+}
+
 function updateShedLevel(dt) {
   if (loadAvgMs > 80 || loadPeakMs > 300 || lastDrawCalls > 2500) { shedLevel = 2; shedCooldown = 2.0; }
   else if (loadAvgMs > 40 || loadPeakMs > 150) {
@@ -10750,6 +10784,7 @@ function animate() {
   }
   updateRenderScale(dt, frameGap);
   updateShedLevel(dt);
+  autoReduceLoad(dt);
   let perfStarted = performance.now();
   drainMsgQueue();
   recordPerf('message', perfStarted);

@@ -8822,12 +8822,12 @@ window.addEventListener('keydown', (e) => {
     case 'KeyT': if (selectedLocalId != null) touchObject(selectedLocalId); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
     case 'KeyE': if (selectedLocalId != null) touchObject(selectedLocalId); break;
-    case 'Escape': 
-      send({ type: 'stand' }); 
-      document.exitPointerLock(); 
-      const now = performance.now();
-      if (now - lastEscTime < 500) resetCameraView();
-      lastEscTime = now;
+    case 'Escape':
+      // Stand up, release the mouse and bring the camera back to a sane
+      // third-person view of the avatar (behind it, slightly looking up).
+      send({ type: 'stand' });
+      document.exitPointerLock();
+      resetToDefaults();
       break;
     case 'Home': case 'Numpad7': cameraMode = 'front'; break;
     case 'End': case 'Numpad1': cameraMode = 'rear'; break;
@@ -8989,6 +8989,32 @@ document.getElementById('clear-cache-btn').addEventListener('click', async () =>
     applyResolutionChoice();
   }
 }
+// Esc: one key back to a known-good state, whatever was fiddled with.
+const RESET_RESOLUTION = '1';
+const RESET_DRAW_DISTANCE = 70;
+function resetToDefaults() {
+  // a) camera: rear boom behind the avatar, default distance, slight upward
+  // tilt; also drop any held on-screen camera buttons.
+  resetCameraView();
+  camPad.yaw = 0;
+  camPad.pitch = 0;
+  // b) resolution 1x (fixed pixel ratio, same as picking it in the HUD).
+  resolutionChoice = RESET_RESOLUTION;
+  try { localStorage.setItem('craftstorm_resolution_v2', resolutionChoice); } catch {}
+  const resSel = document.getElementById('res-select');
+  if (resSel) resSel.value = resolutionChoice;
+  applyResolutionChoice();
+  // c) draw distance 70m, pushed to the bridge like a slider release.
+  drawDistanceInput.value = String(RESET_DRAW_DISTANCE);
+  sendDrawDistance();
+  // d) other view toggles back to normal.
+  if (isWireframe()) toggleWireframe(scene);
+  if (downloadsPaused) setDownloadsPaused(false);
+  const msg = `View reset: camera behind avatar, resolution ${RESET_RESOLUTION}x, draw distance ${RESET_DRAW_DISTANCE}m, wireframe off, downloads on.`;
+  flashNotice(msg);
+  addChatLine('System', msg);
+}
+
 // toolbar touch/sit buttons (added dynamically if not exist)
 let touchBtn = document.getElementById('touch-btn');
 if (!touchBtn) {
@@ -9490,12 +9516,14 @@ function sampleFlySpeed(p) {
 // world read as smaller/more distant than in the real client.
 let camDistance = 3.34;
 const CAM_DISTANCE_DEFAULT = 3.34;
-// Restore the default third-person view: rear boom, level pitch, default
-// distance. Yaw is deliberately kept — it's the direction of travel, and
-// resetting it would face the avatar somewhere arbitrary.
+// Restore the default third-person view: rear boom, default distance, a slight
+// upward tilt (positive pitch = looking up, same sign as mouse-up). Yaw is
+// deliberately kept — it's the direction of travel, and resetting it would
+// face the avatar somewhere arbitrary.
+const CAM_RESET_PITCH = 0.12;   // radians, ~7 degrees
 function resetCameraView() {
   cameraMode = 'rear';
-  pitchEuler = 0;
+  pitchEuler = CAM_RESET_PITCH;
   camDistance = CAM_DISTANCE_DEFAULT;
   altFocus = null;
   pickDirty = true;

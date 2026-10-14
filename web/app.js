@@ -7691,6 +7691,14 @@ function handleBridgeMessage(msg) {
         // self ObjectUpdate -- this is the path that actually runs while
         // walking, so it's the one that has to enforce SERVER_SNAP_DISTANCE.
         maybeSnapToServer(p);
+        // Keep the camera floor following the avatar on every terse tick.
+        // It was only refreshed by the rare full self ObjectUpdate, so walking
+        // down stairs left it at the height of the last full update and the
+        // boom/ground clamp held the camera up there.
+        if (!flying && haveRealWaterHeight && Math.abs((p.y - 0.8) - worldFloorY) > 0.05) {
+          worldFloorY = p.y - 0.8;
+          repositionGroundWater();
+        }
       }
       if (!haveRealWaterHeight) {
         // before the region handshake arrives, use the agent's own terrain
@@ -9808,6 +9816,8 @@ const MOVE_SPEED = 2.4576; // walk: must equal the sim's AgentControlMidVel
 // is authoritative past SERVER_SNAP_DISTANCE of drift, so predicting faster
 // than the sim walks into a rubber-band back on every key release.
 const EYE_HEIGHT = 1.62;
+// Camera focus above the agent centre: roughly the head (centre + 0.75 m).
+const CAMERA_FOCUS_ABOVE_CENTER = 0.75;
 // Flight speed is measured from the sim, not hardcoded: see assets/fly_speed.js.
 // Seeded with MOVE_SPEED so flight before the first measurement behaves exactly
 // as it did, then converging within a few 10Hz ticks of actually flying.
@@ -11012,8 +11022,12 @@ function animate() {
     // Camera goes first so the frustum test right after it, used below to
     // skip posing off-screen avatars, reflects *this* frame's camera pose
     // rather than lagging a frame behind.
+    // playerPos is the agent's CENTRE (~0.8 m above the feet, see
+    // AVATAR_HALF_HEIGHT), not its feet: adding the full EYE_HEIGHT aimed the
+    // boom ~0.7 m above the head, so on the ground the avatar was always seen
+    // from above with the head at the bottom of the screen. Aim at head height.
     const lookTarget = _animLook.copy(playerPos);
-    lookTarget.y += EYE_HEIGHT;
+    lookTarget.y += CAMERA_FOCUS_ABOVE_CENTER;
     // Anchor smoothing: playerPos carries sub-cm jitter (server-lift flicker
     // at probe boundaries, gravity sawtooth) that the eye reads as the whole
     // world vibrating -- table, chair and floor edges crawl. Flying looks

@@ -7724,7 +7724,11 @@ function stepAnimeshTargets(nowMs) {
     // Rig-capable parts, throttled: the script usually lives in a plain root
     // while the rigged mesh is a CHILD (tavern cats), so sampling only the
     // root leaves the pet frozen forever (see resolveAnimeshParts).
-    if (!target._parts || (target._parts.length === 0 && nowMs - (target._partsAt || 0) > 2000)) {
+    // Re-resolved every 3s even once some parts have rigs: a linkset's parts
+    // stream in one by one, and a part whose asset cached after the first
+    // resolve was never picked up -- it stayed a frozen bind-pose static bake
+    // beside its animated siblings (the horse with a stiff head/tail).
+    if (!target._parts || nowMs - (target._partsAt || 0) > (target._parts.length ? 3000 : 2000)) {
       target._parts = resolveAnimeshParts(target);
       target._partsAt = nowMs;
     }

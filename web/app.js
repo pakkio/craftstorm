@@ -10074,8 +10074,13 @@ function pickObject(force = false) {
 
           updateTargetHint(st, pickDist);
 
-          targetHint.style.top = `${lastMouseClientY + 16}px`;
-          targetHint.style.left = `${lastMouseClientX}px`;
+          // Mouselook aims at the screen centre (the crosshair), so the hint
+          // goes there; a free cursor gets it right under the pointer.
+          const locked = document.pointerLockElement === renderer.domElement;
+          const hx = locked ? window.innerWidth / 2 : lastMouseClientX;
+          const hy = locked ? window.innerHeight / 2 : lastMouseClientY;
+          targetHint.style.top = `${hy + 16}px`;
+          targetHint.style.left = `${hx}px`;
           targetHint.style.transform = 'translate(-50%, 0)';
 
           showTargetHint();
@@ -11510,22 +11515,24 @@ function animate() {
         ns.sprite.position.set(mesh.position.x, mesh.position.y + EYE_HEIGHT + 0.55, mesh.position.z);
         updateLabelScale(ns.sprite, ns.sprite.position.distanceTo(camera.position));
       }
-      // Shed: far posing pauses at level 1, all other-avatar posing at 2.
-      // Self avatar, movement and collision are never shed.
-      if (shedLevel >= 2) continue;
-      if (shedLevel >= 1 && dist > LOD_DISTANCE) continue;
+      // Shed throttles other-avatar posing to every 12th frame (far ones at
+      // level 1, everyone at 2) instead of skipping it outright: a skipped
+      // avatar never left its bind pose, so under constant load every NPC
+      // stood in a T-pose. Self avatar, movement and collision are never shed.
+      const ud = mesh.userData;
       const isFar = dist > LOD_DISTANCE;
-      if (isFar && frameCount % LOD_SKIP_FRAMES !== 0) continue;
+      const every = (shedLevel >= 2 || (shedLevel >= 1 && isFar)) ? 12 : (isFar ? LOD_SKIP_FRAMES : 1);
+      if (ud._posedOnce && (frameCount + lid) % every !== 0) continue;
       _cullSphere.center.copy(mesh.position);
       _cullSphere.center.y += EYE_HEIGHT * 0.5;
       _cullSphere.radius = AVATAR_CULL_RADIUS;
       if (!_cullFrustum.intersectsSphere(_cullSphere)) continue;
-      const ud = mesh.userData;
       const moved = ud._lastPos ? mesh.position.distanceTo(ud._lastPos) : 0;
       ud._lastPos = (ud._lastPos || new THREE.Vector3()).copy(mesh.position);
       const otherMoving = moved > 0.005;
-      ud._walkPhase = (ud._walkPhase || 0) + (otherMoving ? dt * 8 : 0);
+      ud._walkPhase = (ud._walkPhase || 0) + (otherMoving ? dt * 8 * every : 0);
       poseAvatar(ud.bones, ud._walkPhase, otherMoving ? 'walk' : 'idle');
+      ud._posedOnce = true;
       if (animTargets.size) {
         perfStarted = performance.now();
         applyAvatarAnims(mesh, lid, frameStamp);

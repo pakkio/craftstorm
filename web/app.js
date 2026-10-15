@@ -82,6 +82,10 @@ const SAFE_MODE = /[?&]safe=1/.test(location.search);
 // scene render nobody asked for here) -- ?shadows=1 restores full-quality
 // default; severe auto-rescue never re-enables shadows by itself.
 const SHADOWS_DEFAULT = /[?&]shadows=1/.test(location.search);
+// ?debug: log every bridge object/kill/avatar-texture message to the console.
+// Off by default -- DevTools keeps each logged object alive (no GC) and
+// logging is slow while the console is open.
+const DEBUG_LOG = /[?&]debug\b/.test(location.search);
 
 const renderer = new THREE.WebGLRenderer({
   // ?noaa: skip MSAA. At 0.5 render scale on a weak GPU, multisample resolve
@@ -6479,8 +6483,7 @@ function upsertObject(msg) {
   pickDirty = true;
   updateHudStats();
   updateSpatialHash(msg.localId);
-  // debug first object
-  if (objectState.size <= 3) console.log('[obj] upsert', msg.localId, msg);
+  if (DEBUG_LOG) console.log('[obj] upsert', msg.localId, msg);
 }
 
 // Terse UDP updates arrive as transform-only browser messages. Applying them
@@ -7894,8 +7897,7 @@ function handleBridgeMessage(msg) {
       applySunUpdate(msg);
       break;
     case 'object':
-      // console.log once per 20 objects to avoid spam
-      if (objectState.size < 5 || objectState.size % 20 === 0) console.log('[bridge object]', msg);
+      if (DEBUG_LOG) console.log('[bridge object]', msg);
       upsertObject(msg);
       break;
     case 'object_transform':
@@ -7910,7 +7912,7 @@ function handleBridgeMessage(msg) {
       window.dispatchEvent(new CustomEvent('craft-inv', { detail: msg }));
       break;
     case 'avatar_tex':
-      console.log('[bridge avatar_tex]', msg);
+      if (DEBUG_LOG) console.log('[bridge avatar_tex]', msg);
       applyAvatarTextures(msg);
       break;
     case 'display_name': {
@@ -7933,7 +7935,7 @@ function handleBridgeMessage(msg) {
       break;
     }
     case 'kill':
-      console.log('[bridge kill]', msg);
+      if (DEBUG_LOG) console.log('[bridge kill]', msg);
       killObject(msg.localId);
       break;
     case 'avatar_anim':

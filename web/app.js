@@ -26,6 +26,7 @@ import { bindShapeRootQuaternion } from './assets/anim_root.js';
 import { createFlySpeedEstimator, observeFlySample, resetFlySpeed } from './assets/fly_speed.js';
 import { restFromBind } from './assets/anim_rest.js';
 import { slAffineToThree } from './assets/anim_frame.js';
+import { createStaticBatcher } from './assets/static_batch.js';
 
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
@@ -33,7 +34,7 @@ import { slAffineToThree } from './assets/anim_frame.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.3.0 (2026-10-15) - cutout (on/off alpha) textures draw unblended via the bridge alpha=mask flag; cull pass sliced at 3ms/frame; perf probe reports per-frame phase cost, pinned resolution, and a franker at-target verdict';
+const APP_BUILD = 'v2.4.0 (2026-10-15) - static batching: still, opaque object faces merge per (material, 64m cell) into BatchedMeshes (?nobatch to disable); teleport aim sees instanced and batched objects';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -5574,6 +5575,40 @@ const dirtyInstanceGroups = new Set();
 const INSTANCE_CELL_SIZE = 64;
 const _proxyMaterial = new THREE.MeshBasicMaterial({ visible: false });
 
+// Static batching (assets/static_batch.js): whatever instancing cannot fold
+// -- mesh assets, sculpts, cut prims, multi-face objects -- is merged per
+// (material, 64m cell) into BatchedMeshes when it holds still, using the
+// same proxy-layer trick as instancing above. Kept in step by the cull pass
+// (syncStaticBatch); ?nobatch restores one draw per face.
+const STATIC_BATCHING_ENABLED = !/[?&]nobatch\b/.test(location.search);
+const staticBatcher = createStaticBatcher({ THREE, scene, proxyLayer: PROXY_LAYER });
+
+// Anything that moves on its own, or rides on something that does, is drawn
+// as a normal mesh: a batch instance only follows its source once per cull
+// pass. Selected objects too, so the editor sees edits live.
+function staticBatchEligible(lid, mesh, st) {
+  if (!STATIC_BATCHING_ENABLED || !mesh || !st) return false;
+  if (!mesh.isMesh || mesh.isSkinnedMesh || mesh.isInstancedMesh) return false;
+  const ud = mesh.userData;
+  if (ud._instanceKey || ud._hud || ud._light || ud._text || ud._particle || ud._flexible) return false;
+  if (st.isAvatar || st.animated || (st.attachPoint || 0) > 0 || isAvatarLocalId(st.parentId)) return false;
+  if (st.moveCount || spinSet.has(lid) || isSpinning(st.omega) || texAnimSet.has(lid) || flexSet.has(lid)) return false;
+  if (selectedLocalId === lid) return false;
+  if (st.parentId) {
+    const rootId = _linksetRootOf(lid);
+    const rs = rootId !== lid ? objectState.get(rootId) : null;
+    if (rs && (rs.isAvatar || rs.animated || rs.moveCount || (rs.attachPoint || 0) > 0
+               || spinSet.has(rootId) || isSpinning(rs.omega) || isAvatarLocalId(rs.parentId))) return false;
+  }
+  return true;
+}
+
+function syncStaticBatch(lid, mesh) {
+  try {
+    staticBatcher.sync(lid, mesh, staticBatchEligible(lid, mesh, objectState.get(lid)));
+  } catch {}
+}
+
 function unitPrimGeometry(shape) {
   let geo = unitGeometryCache.get(shape);
   if (geo) return geo;
@@ -6729,6 +6764,9 @@ function applyObjectTransform(msg) {
   }
   st.pos = msg.pos;
   st.moveCount = (st.moveCount || 0) + 1;   // see craftMovers()
+  // It moves, so from now on it (and its linked children) draw as normal
+  // meshes; moveCount keeps them out of the batches (staticBatchEligible).
+  if (!st.isAvatar) staticBatcher.releaseTree(mesh, (o) => o.userData && o.userData._localId);
   updateInstancedPlacement(msg.localId, mesh, msg.pos);
   updateSpatialHash(msg.localId);
   pickDirty = true;
@@ -6772,6 +6810,7 @@ function killObject(localId) {
   const killedFullId = objectState.get(localId)?.fullId;
   if (killedFullId) { worldAudio.removeObject(killedFullId); lidByFullId.delete(killedFullId); }
   releaseInstance(localId);
+  staticBatcher.release(localId);
   spinSet.delete(localId);
   texAnimSet.delete(localId);
   flexSet.delete(localId);
@@ -9647,6 +9686,10 @@ renderer.domElement.addEventListener('click', () => {
 // frame and depends on that one's `far` and layer mask, and teleporting has to
 // reach past TOUCH_RANGE.
 const tpRaycaster = new THREE.Raycaster();
+// Instanced and batched objects live on PROXY_LAYER (their source meshes are
+// not drawn); without it teleport aim and the landing probe went straight
+// through them.
+tpRaycaster.layers.enable(PROXY_LAYER);
 
 // Optional single-click teleport on bare terrain (/click on|off). Off by default:
 // the normal way is the SL-style double-click on land.
@@ -10218,7 +10261,7 @@ function collectDiagJson() {
     phases: phaseAvg,
     render: { draws, tris, pixelRatio: +renderPixelRatio.toFixed(2), gpu },
     tex: { issued: texIssued, settled: texSettled, cacheHits: texCacheHits, idbHits: texIdbHits, queue: textureFetchQueue.length, inFlight: activeTextureFetches, uploadsPending: pendingTextureUploads.length - drainTextureUploadHead, estBytes: Math.round(cacheStats.texBytes), budgetBytes: TEX_BUDGET_BYTES, evicted: cacheStats.texEvict, failedEvict: cacheStats.texFailedEvict, hit: cacheStats.texHit, miss: cacheStats.texMiss },
-    geo: { meshIssued, meshSettled, sculptPending: pendingSculptFetches.size, estBytes: Math.round(cacheStats.geoBytes), budgetBytes: GEO_BUDGET_BYTES, evicted: cacheStats.geoEvict, failedEvict: cacheStats.geoFailedEvict, bvhBuildMs: Math.round((bvhBuildStats && bvhBuildStats.buildMs) || 0), bvhFallback: (bvhBuildStats && bvhBuildStats.fallback) || 0 },
+    geo: { meshIssued, meshSettled, sculptPending: pendingSculptFetches.size, estBytes: Math.round(cacheStats.geoBytes), budgetBytes: GEO_BUDGET_BYTES, evicted: cacheStats.geoEvict, failedEvict: cacheStats.geoFailedEvict, bvhBuildMs: Math.round((bvhBuildStats && bvhBuildStats.buildMs) || 0), bvhFallback: (bvhBuildStats && bvhBuildStats.fallback) || 0, bvhWorkerMs: Math.round((bvhBuildStats && bvhBuildStats.workerMs) || 0), batch: STATIC_BATCHING_ENABLED ? staticBatcher.info() : null },
     workers: workerQueues,
     scene: { objects: objectMeshes.size, objCount: _objCount, avatars: _avatarCount, region: currentRegionName, drawDistance: DRAW_DISTANCE, particles: particleSystems.size },
     player: { pos: playerPos.toArray().map((n) => +n.toFixed(2)), yaw: +yawEuler.toFixed(2), pitch: +pitchEuler.toFixed(2), flying, sitting: selfSitting, camDistance: +camDistance.toFixed(2), cameraMode, camPos: camera.position.toArray().map((n) => +n.toFixed(2)), drift: haveServerPos ? +playerPos.distanceTo(serverPlayerPos).toFixed(2) : null, exposure: +renderer.toneMappingExposure.toFixed(2),
@@ -10722,9 +10765,9 @@ async function runPerfProbe() {
   const summary = `Perf: ${base.fps} fps (${base.ms}ms, p95 ${base.p95}) | low-res ${lowRes.fps} | no objects ${noObjects.fps} | `
     + `draws ${base.draws}, ${base.ktris}k tris, render ${base.renderMs}ms, gpu ${base.gpuMs ?? 'n/a'}ms, other ${base.otherMs}ms`;
   const d = rep.draws;
-  const census = d ? `Draws: ${d.instanced} instanced, ${d.single.prim} prim, ${d.single.sculpt} sculpt, ${d.single.mesh} mesh, `
+  const census = d ? `Draws: ${d.instanced} instanced, ${d.batched} batched, ${d.single.prim} prim, ${d.single.sculpt} sculpt, ${d.single.mesh} mesh, `
     + `${d.avatar + d.skinned} avatar, ${d.single.other} other; ${d.multiMaterialDraws} from ${d.multiMaterialObjs} multi-texture objects, `
-    + `${d.transparent} transparent. Static ${d.staticDraws} → ${d.staticMaterials} if batched by material.` : '';
+    + `${d.transparent} transparent. Still unbatched static ${d.staticDraws} → ${d.staticMaterials} materials.` : '';
   console.log('[craftstorm] perf probe', rep);
   lastPerfProbe = rep;
   send({ type: 'diag', text: JSON.stringify({ perfProbe: rep }) });
@@ -10740,7 +10783,7 @@ async function runPerfProbe() {
 // BatchedMesh per material). If `batchable` is close to `staticDraws`, the
 // materials are mostly unique and batching would not help much.
 function drawCallCensus() {
-  const out = { total: 0, instanced: 0, avatar: 0, skinned: 0, transparent: 0,
+  const out = { total: 0, instanced: 0, batched: 0, avatar: 0, skinned: 0, transparent: 0,
                 multiMaterialObjs: 0, multiMaterialDraws: 0, single: { prim: 0, sculpt: 0, mesh: 0, other: 0 },
                 staticDraws: 0, staticMaterials: 0 };
   const staticMats = new Set();
@@ -10756,6 +10799,10 @@ function drawCallCensus() {
     if (o.frustumCulled && !o.isInstancedMesh && o.geometry && !_cullFrustum.intersectsObject(o)) return;
     if (o.isInstancedMesh) {
       if (o.count > 0) { out.instanced++; out.total++; }
+      return;
+    }
+    if (o.isBatchedMesh) {   // one multi-draw call per static batch
+      out.batched++; out.total++;
       return;
     }
     const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -10785,6 +10832,7 @@ function drawCallCensus() {
     else if (o.material) staticMats.add(o.material.uuid);
   });
   out.staticMaterials = staticMats.size;
+  out.batching = STATIC_BATCHING_ENABLED ? staticBatcher.info() : 'off (?nobatch)';
   out.top = [...byTop].sort((a, b) => b[1].draws - a[1].draws).slice(0, 12).map(([o, r]) => {
     const lid = o.userData && o.userData._localId;
     const st = lid != null ? objectState.get(lid) : null;
@@ -11448,6 +11496,7 @@ function updatePrimCulling() {
   // are skipped by liveness check below. The animate loop keeps calling until
   // the cursor clears (see the cullTimer site).
   const t0 = performance.now();
+  staticBatcher.setDeadline(t0 + CULL_BUDGET_MS);   // new batch parts only within the slice
   if (!cullKeys) {
     cullKeys = [...objectMeshes.keys()];
     cullCursor = 0;
@@ -11479,113 +11528,120 @@ function updatePrimCulling() {
     // 500ms+ frame. The cursor resumes next frame.
     if ((cullCursor & 31) === 0 && cullCursor > 0 && performance.now() - t0 > CULL_BUDGET_MS) {
       _cullManaged = managed; _cullTiny = tinyCulled;
+      staticBatcher.flush();
       return;
     }
     const lid = cullKeys[cullCursor];
     const mesh = objectMeshes.get(lid);
-    if (!mesh) continue;
-    const st = objectState.get(lid);
-    if (st?.isAvatar) continue;
-    if (mesh.userData._hud) { mesh.visible = false; continue; }
-    // For child prims in a linkset, visibility is governed by the root prim
-    if (st?.parentId && st.parentId !== 0) {
-      mesh.visible = true;
-      pokeMeshTextureUpgrades(mesh);
-      // Linkset children are most of a build's mesh (walls, roofs, props).
-      if (mesh.userData._isMeshAsset) updateMeshAssetLod(mesh, mesh.getWorldPosition(_lodWorldPos).distanceTo(playerPos));
-      continue;
-    }
-    managed++;
-    const dist = mesh.position.distanceTo(playerPos);
-    // Anything near the avatar re-ranks its textures every pass, even when
-    // it is behind the camera or frustum/size-culled below: a boat beside
-    // you but off-screen otherwise keeps the stale far-away priority it was
-    // queued with and waits behind the whole scenery backlog.
-    const nearTex = dist <= NEAR_TEXTURE_POKE_DIST * lodFactor && !mesh.userData._instanceKey;
-    if (nearTex) pokeMeshTextureUpgrades(mesh);
-    if (mesh.userData._instanceKey) {
-      // The proxy is never drawn (it is off the camera's layer) and the
-      // instance is not hidden by it, so .visible must stay true here: turning
-      // it off would stop projectObject recursing and take any non-instanced
-      // mesh/sculpt child prims down with it. Distance is already gated by the
-      // bridge, and shared unit geometry has no LOD to swap. The shared
-      // InstancedMesh itself is still frustum-culled per group by three.js.
-      mesh.visible = true;
-      const rec = instanceOf.get(lid);
-      if (rec?.group.mesh && dist <= SHADOW_DISTANCE) rec.group.mesh.castShadow = true;
-      curRenderSet.add(lid);
-      continue;
-    }
-    let vis = dist <= DRAW_DISTANCE;
-    // A root's geometry bounds exclude its children. Keep roots with children
-    // traversable and let the renderer frustum-cull each mesh independently;
-    // hiding the root would also hide children that are still in view.
-    if (vis && mesh.isMesh && mesh.children.length === 0) {
-      mesh.updateWorldMatrix(true, false);
-      vis = _cullFrustum.intersectsObject(mesh);
-    }
-    // Screen-size gate: a distant speck that covers <2px costs a full draw
-    // (matrix, bounds, program state) for nothing. Estimate projected diameter
-    // from the cached bounding sphere; hysteresis (show again only above 4px)
-    // stops flicker on the boundary. Lights/text/particles/flex are markers,
-    // not geometry -- they stay. Collision ignores .visible, so gating never
-    // makes anything walk-through.
-    if (vis && mesh.isMesh && mesh.children.length === 0 &&
-        !mesh.userData._light && !mesh.userData._text && !mesh.userData._particle &&
-        !mesh.userData._flexible && selectedLocalId !== lid) {
-      const geo = mesh.geometry;
-      let radius = (mesh.userData._lodRadiusGeo === geo) ? mesh.userData._lodRadius : 0;
-      if (!(radius > 0)) {
-        if (!geo.boundingSphere) { try { geo.computeBoundingSphere(); } catch {} }
-        radius = geo.boundingSphere ? geo.boundingSphere.radius : 0;
-        const sc = mesh.userData._scale;
-        if (radius > 0 && Array.isArray(sc)) {
-          radius *= Math.max(Math.abs(sc[0]) || 0, Math.abs(sc[1]) || 0, Math.abs(sc[2]) || 0, 0.001);
+    // Static batching follows whatever this iteration decided (visibility,
+    // LOD geometry, materials) -- including on every `continue` below.
+    try {
+      if (!mesh) continue;
+      const st = objectState.get(lid);
+      if (st?.isAvatar) continue;
+      if (mesh.userData._hud) { mesh.visible = false; continue; }
+      // For child prims in a linkset, visibility is governed by the root prim
+      if (st?.parentId && st.parentId !== 0) {
+        mesh.visible = true;
+        pokeMeshTextureUpgrades(mesh);
+        // Linkset children are most of a build's mesh (walls, roofs, props).
+        if (mesh.userData._isMeshAsset) updateMeshAssetLod(mesh, mesh.getWorldPosition(_lodWorldPos).distanceTo(playerPos));
+        continue;
+      }
+      managed++;
+      const dist = mesh.position.distanceTo(playerPos);
+      // Anything near the avatar re-ranks its textures every pass, even when
+      // it is behind the camera or frustum/size-culled below: a boat beside
+      // you but off-screen otherwise keeps the stale far-away priority it was
+      // queued with and waits behind the whole scenery backlog.
+      const nearTex = dist <= NEAR_TEXTURE_POKE_DIST * lodFactor && !mesh.userData._instanceKey;
+      if (nearTex) pokeMeshTextureUpgrades(mesh);
+      if (mesh.userData._instanceKey) {
+        // The proxy is never drawn (it is off the camera's layer) and the
+        // instance is not hidden by it, so .visible must stay true here: turning
+        // it off would stop projectObject recursing and take any non-instanced
+        // mesh/sculpt child prims down with it. Distance is already gated by the
+        // bridge, and shared unit geometry has no LOD to swap. The shared
+        // InstancedMesh itself is still frustum-culled per group by three.js.
+        mesh.visible = true;
+        const rec = instanceOf.get(lid);
+        if (rec?.group.mesh && dist <= SHADOW_DISTANCE) rec.group.mesh.castShadow = true;
+        curRenderSet.add(lid);
+        continue;
+      }
+      let vis = dist <= DRAW_DISTANCE;
+      // A root's geometry bounds exclude its children. Keep roots with children
+      // traversable and let the renderer frustum-cull each mesh independently;
+      // hiding the root would also hide children that are still in view.
+      if (vis && mesh.isMesh && mesh.children.length === 0) {
+        mesh.updateWorldMatrix(true, false);
+        vis = _cullFrustum.intersectsObject(mesh);
+      }
+      // Screen-size gate: a distant speck that covers <2px costs a full draw
+      // (matrix, bounds, program state) for nothing. Estimate projected diameter
+      // from the cached bounding sphere; hysteresis (show again only above 4px)
+      // stops flicker on the boundary. Lights/text/particles/flex are markers,
+      // not geometry -- they stay. Collision ignores .visible, so gating never
+      // makes anything walk-through.
+      if (vis && mesh.isMesh && mesh.children.length === 0 &&
+          !mesh.userData._light && !mesh.userData._text && !mesh.userData._particle &&
+          !mesh.userData._flexible && selectedLocalId !== lid) {
+        const geo = mesh.geometry;
+        let radius = (mesh.userData._lodRadiusGeo === geo) ? mesh.userData._lodRadius : 0;
+        if (!(radius > 0)) {
+          if (!geo.boundingSphere) { try { geo.computeBoundingSphere(); } catch {} }
+          radius = geo.boundingSphere ? geo.boundingSphere.radius : 0;
+          const sc = mesh.userData._scale;
+          if (radius > 0 && Array.isArray(sc)) {
+            radius *= Math.max(Math.abs(sc[0]) || 0, Math.abs(sc[1]) || 0, Math.abs(sc[2]) || 0, 0.001);
+          }
+          if (radius > 0) { mesh.userData._lodRadius = radius; mesh.userData._lodRadiusGeo = geo; }
         }
-        if (radius > 0) { mesh.userData._lodRadius = radius; mesh.userData._lodRadiusGeo = geo; }
+        if (radius > 0 && dist > 1) {
+          const px = estimateScreenPx(radius, dist, window.innerHeight, camera.fov);
+          const prev = mesh.userData._tinyVisible !== false;
+          const now = tinyVisibility(prev, px, tinyPxScale / lodFactor);
+          mesh.userData._tinyVisible = now;
+          if (!now) { tinyCulled++; vis = false; }
+        }
       }
-      if (radius > 0 && dist > 1) {
-        const px = estimateScreenPx(radius, dist, window.innerHeight, camera.fov);
-        const prev = mesh.userData._tinyVisible !== false;
-        const now = tinyVisibility(prev, px, tinyPxScale / lodFactor);
-        mesh.userData._tinyVisible = now;
-        if (!now) { tinyCulled++; vis = false; }
+      mesh.visible = vis;
+      // Shadow-map rendering is a second full scene pass. Small/far prims add
+      // most of its draw calls but barely affect the image.
+      mesh.castShadow = vis && dist <= SHADOW_DISTANCE && !mesh.userData._flexible;
+      if (!vis) continue;   // no LOD rebuilds for what isn't drawn
+      if (!nearTex) pokeMeshTextureUpgrades(mesh);
+      curRenderSet.add(lid);
+      const deferredAsset = mesh.userData._deferredMeshAsset;
+      if (deferredAsset && dist <= MESH_ASSET_LOAD_DISTANCE) {
+        applyMeshAssetToMesh(mesh, deferredAsset.meshId, deferredAsset.scale,
+                             deferredAsset.textureIds, mesh.position, false);
       }
-    }
-    mesh.visible = vis;
-    // Shadow-map rendering is a second full scene pass. Small/far prims add
-    // most of its draw calls but barely affect the image.
-    mesh.castShadow = vis && dist <= SHADOW_DISTANCE && !mesh.userData._flexible;
-    if (!vis) continue;   // no LOD rebuilds for what isn't drawn
-    if (!nearTex) pokeMeshTextureUpgrades(mesh);
-    curRenderSet.add(lid);
-    const deferredAsset = mesh.userData._deferredMeshAsset;
-    if (deferredAsset && dist <= MESH_ASSET_LOAD_DISTANCE) {
-      applyMeshAssetToMesh(mesh, deferredAsset.meshId, deferredAsset.scale,
-                           deferredAsset.textureIds, mesh.position, false);
-    }
-    if (mesh.userData._isMeshAsset || mesh.userData._meshId) {
-      if (mesh.userData._isMeshAsset) updateMeshAssetLod(mesh, dist);
-      continue;
-    }
-    if (mesh.userData._volume) continue;   // swept geometry, not a stock shape
-    const shape = mesh.userData._shape;
-    const wantDetail = dist <= LOD_DISTANCE * lodFactor * lodSizeScale(mesh.userData._lodRadius) ? 'high' : 'low';
-    if (mesh.userData._detail === wantDetail) continue;
+      if (mesh.userData._isMeshAsset || mesh.userData._meshId) {
+        if (mesh.userData._isMeshAsset) updateMeshAssetLod(mesh, dist);
+        continue;
+      }
+      if (mesh.userData._volume) continue;   // swept geometry, not a stock shape
+      const shape = mesh.userData._shape;
+      const wantDetail = dist <= LOD_DISTANCE * lodFactor * lodSizeScale(mesh.userData._lodRadius) ? 'high' : 'low';
+      if (mesh.userData._detail === wantDetail) continue;
 
-    const scale = mesh.userData._scale || [1, 1, 1];
-    if (mesh.userData._sculptId && mesh.userData._sculptType && mesh.userData._sculptType !== 5 && mesh.userData._sculptType !== 6) {
-      applySculptToMesh(mesh, mesh.userData._sculptId, mesh.userData._sculptType, mesh.userData._sculptFlags, scale, wantDetail === 'low');
+      const scale = mesh.userData._scale || [1, 1, 1];
+      if (mesh.userData._sculptId && mesh.userData._sculptType && mesh.userData._sculptType !== 5 && mesh.userData._sculptType !== 6) {
+        applySculptToMesh(mesh, mesh.userData._sculptId, mesh.userData._sculptType, mesh.userData._sculptFlags, scale, wantDetail === 'low');
+        mesh.userData._detail = wantDetail;
+        continue;
+      }
+
+      if (shape !== 'cylinder' && shape !== 'sphere' && shape !== 'tree' && shape !== 'rock' && shape !== 'cone' && shape !== 'torus' && shape !== 'tube' && shape !== 'ring') continue;
+      const geom = makePrimGeometry(shape, scale, wantDetail);
+      disposeGeometry(mesh.geometry);
+      mesh.geometry = geom;
       mesh.userData._detail = wantDetail;
-      continue;
+      mesh.userData._scaleKey = `${shape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:${wantDetail}`;
+    } finally {
+      syncStaticBatch(lid, mesh);
     }
-
-    if (shape !== 'cylinder' && shape !== 'sphere' && shape !== 'tree' && shape !== 'rock' && shape !== 'cone' && shape !== 'torus' && shape !== 'tube' && shape !== 'ring') continue;
-    const geom = makePrimGeometry(shape, scale, wantDetail);
-    disposeGeometry(mesh.geometry);
-    mesh.geometry = geom;
-    mesh.userData._detail = wantDetail;
-    mesh.userData._scaleKey = `${shape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:${wantDetail}`;
   }
   // Entering/quitting the active render set, cumulative since login.
   lastTickIn = 0; lastTickOut = 0;
@@ -11596,6 +11652,7 @@ function updatePrimCulling() {
   renderManaged = managed;
   renderVisible = curRenderSet.size;
   tinyCulledLastTick = tinyCulled;
+  staticBatcher.flush();
   cullKeys = null; cullCursor = 0; // pass complete; next call starts a new sweep
   cullTimer = 0; // a chunked pass must not chain straight into the next one
 }

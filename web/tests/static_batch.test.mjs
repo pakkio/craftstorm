@@ -100,12 +100,23 @@ test('multi-material faces split per material, same-material faces share a part'
   assert.deepEqual(batchTris(batcher, blue), sourceTris(box, blue));
 });
 
-test('different 64m cells get different batches', () => {
+test('one batch per material across a region; separate cells beyond it', () => {
   const { scene, batcher } = setup();
   const mat = std();
   batcher.sync(1, place(scene, new THREE.Mesh(new THREE.BoxGeometry(), mat), 10, 0, 10), true);
-  batcher.sync(2, place(scene, new THREE.Mesh(new THREE.BoxGeometry(), mat), 100, 0, 10), true);
+  batcher.sync(2, place(scene, new THREE.Mesh(new THREE.BoxGeometry(), mat), 200, 0, 150), true);
+  assert.equal(batcher.batches.size, 1);
+  batcher.sync(3, place(scene, new THREE.Mesh(new THREE.BoxGeometry(), mat), 300, 0, 10), true);
   assert.equal(batcher.batches.size, 2);
+});
+
+test('batches reserve memory in proportion to what they hold', () => {
+  const { scene, batcher } = setup();
+  for (let i = 0; i < 50; i++) batcher.sync(i, place(scene, new THREE.Mesh(new THREE.BoxGeometry(), std()), i, 0, 0), true);
+  const inf = batcher.info();
+  assert.equal(inf.batches, 50);
+  assert.equal(inf.usedVertices, 50 * 24);
+  assert.ok(inf.reservedVertices <= 50 * 512, `reserved ${inf.reservedVertices}`);
 });
 
 test('a transparent face keeps the whole object out (it would vanish with the source)', () => {
@@ -237,7 +248,7 @@ test('batches grow past their initial instance and vertex capacity', () => {
   THREE.BatchedMesh.prototype.optimize = function () { optimized++; return realOptimize.call(this); };
   for (let i = 0; i < 300; i += 2) batcher.sync(i, meshes[i], false);
   for (let i = 0; i < 300; i += 2) {
-    meshes[i].geometry = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+    meshes[i].geometry = new THREE.SphereGeometry(0.3, 24, 16);   // bigger: forces the reclaim
     batcher.sync(i, meshes[i], true);
   }
   THREE.BatchedMesh.prototype.optimize = realOptimize;

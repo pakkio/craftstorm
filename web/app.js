@@ -34,7 +34,7 @@ import { createStaticBatcher } from './assets/static_batch.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.0 (2026-10-15) - static batching: still, opaque object faces merge per (material, 64m cell) into BatchedMeshes (?nobatch to disable); teleport aim sees instanced and batched objects';
+const APP_BUILD = 'v2.4.1 (2026-10-15) - static batches are region-wide per material and sized to their content (was 64m cells with a 4096-vertex floor: 408 batches, 2.6M reserved vertices on a 2k-object parcel); batch memory in the perf report';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin

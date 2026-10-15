@@ -28,7 +28,13 @@
 // against every other blended surface, and a batch spanning a 64m cell
 // sorts as one object.
 
-export const BATCH_CELL_SIZE = 64;
+// A region-sized cell. BatchedMesh frustum-culls every instance on its own
+// (perObjectFrustumCulled), so unlike InstancedMesh a batch need not be
+// spatially tight to cull well; small cells only split materials into many
+// near-empty batches (64m gave 408 batches for 711 faces on a 2k-object
+// parcel, ~1.7 faces per draw). The cell only stops one batch from spanning
+// a whole varregion.
+export const BATCH_CELL_SIZE = 256;
 // Big meshes are few draws and costly to copy; batching is for the swarm of
 // small ones. Also bounds the time one add can take inside a cull slice.
 export const BATCH_MAX_TRIS = 8000;
@@ -126,7 +132,10 @@ export function createStaticBatcher({ THREE, scene, cellSize = BATCH_CELL_SIZE, 
   function getBatch(key, material, vertices, indices) {
     let b = batches.get(key);
     if (b) return b;
-    const mesh = new THREE.BatchedMesh(64, Math.max(4096, vertices * 2), Math.max(8192, indices * 2), material);
+    // Sized to the first part plus headroom, then doubled on demand
+    // (addToBatch): a fixed floor per batch reserved millions of vertices
+    // for batches that ended up holding a single small face.
+    const mesh = new THREE.BatchedMesh(16, Math.max(512, Math.ceil(vertices * 1.5)), Math.max(1536, Math.ceil(indices * 1.5)), material);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.sortObjects = false;   // opaque only (see header)
@@ -164,7 +173,7 @@ export function createStaticBatcher({ THREE, scene, cellSize = BATCH_CELL_SIZE, 
     }
     b.members++;
     dirty.add(b);
-    return { batch: b, geometryId, instanceId };
+    return { batch: b, geometryId, instanceId, vertices: nv, indices: ni };
   }
 
   function removePart(part) {
@@ -347,10 +356,20 @@ export function createStaticBatcher({ THREE, scene, cellSize = BATCH_CELL_SIZE, 
   }
 
   function info() {
-    let vertices = 0, parts = 0;
-    for (const b of batches.values()) vertices += (b.mesh._maxVertexCount || 0);
-    for (const e of entries.values()) parts += e.parts.length;
-    return { batches: batches.size, objects: entries.size, parts, reservedVertices: vertices, ...stats };
+    let reservedVertices = 0, reservedIndices = 0, usedVertices = 0, parts = 0, bytes = 0;
+    for (const b of batches.values()) {
+      const g = b.mesh.geometry;
+      reservedVertices += b.mesh._maxVertexCount || 0;
+      reservedIndices += b.mesh._maxIndexCount || 0;
+      for (const name in g.attributes) bytes += g.attributes[name].array.byteLength;
+      if (g.index) bytes += g.index.array.byteLength;
+    }
+    for (const e of entries.values()) {
+      parts += e.parts.length;
+      for (const p of e.parts) usedVertices += p.vertices;
+    }
+    return { batches: batches.size, objects: entries.size, parts, usedVertices, reservedVertices,
+             reservedIndices, mb: +(bytes / 1048576).toFixed(1), ...stats };
   }
 
   function has(id) { return entries.has(id); }

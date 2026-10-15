@@ -32,7 +32,7 @@ import { slAffineToThree } from './assets/anim_frame.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.1.0 (2026-09-09) - animesh stands upright and is drawn with a skinned silhouette; ground no longer turns black; GPU timer actually measures; HUD rebuilt as labelled rows in a framed view';
+const APP_BUILD = 'v2.1.0 (2026-10-15) - animesh stands upright and is drawn with a skinned silhouette; ground no longer turns black; GPU timer actually measures; HUD rebuilt as labelled rows in a framed view';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -1381,6 +1381,10 @@ function loadTexture(textureId, onReady, priority = 9) {
   // instead of waiting out a full turnover behind the scenery.
   if (priority <= 1 && !tex.userData.ready && !tex.userData.failed && !downloadsPaused) {
     preemptTextureSlotFor(tex, priority);
+  } else if (priority <= 3 && !tex.userData.ready && !tex.userData.failed && !downloadsPaused) {
+    // Prims within ~45m of the avatar: take a slot from a fetch for something
+    // at least 3 tiers (45m) farther away instead of waiting out its turnover.
+    preemptTextureSlotFor(tex, priority, 3);
   }
   return tex;
 }
@@ -1390,7 +1394,7 @@ function loadTexture(textureId, onReady, priority = 9) {
 // eligible — upgrades (ready textures showing their old image meanwhile) and
 // fellow avatar fetches are never victims. The victim parks at the front of
 // the queue with its attempt intact, so nothing is lost or double-counted.
-function preemptTextureSlotFor(tex, priority) {
+function preemptTextureSlotFor(tex, priority, margin = 1) {
   if (activeTextureFetches < MAX_CONCURRENT_TEXTURE_FETCHES) return;
   let victimCtl = null, victimTex = null, victimPrio = -Infinity;
   // Eligibility first: only preempt when a strictly worse fetch holds a slot.
@@ -1399,7 +1403,7 @@ function preemptTextureSlotFor(tex, priority) {
     try {
       if (t.userData.ready || t.userData.preempted) continue;
       const p = t.userData.priority ?? 9;
-      if (p > priority && p > victimPrio) { victimPrio = p; victimCtl = ctl; victimTex = t; }
+      if (p >= priority + margin && p > victimPrio) { victimPrio = p; victimCtl = ctl; victimTex = t; }
     } catch {}
   }
   // Re-scan guard: the map may hold a controller whose fetch already settled
@@ -1420,6 +1424,7 @@ function preemptTextureSlotFor(tex, priority) {
 // stays blurry forever -- nothing ever calls loadTexture for it again.
 // loadTexture no-ops except when a bigger edge is both due and fetchable, so
 // this is cheap and self-retrying every pass until sharp.
+const NEAR_TEXTURE_POKE_DIST = 60;
 function pokeMeshTextureUpgrades(mesh) {
   const mats = mesh.material ? (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) : null;
   if (!mats) return;
@@ -1496,9 +1501,11 @@ function markTextureOpacity(tex, contentType) {
   tex.userData.opaque = !!contentType && contentType.indexOf('png') === -1;
 }
 
-function fetchTextureImage(textureId, tex, attempt = 0, edge = 512, isUpgrade = false) {
+function fetchTextureImage(textureId, tex, attempt = 0, edge = 512, isUpgrade = false, skipStore = false) {
   const format = textureWireFormat();
   const url = buildTextureUrl(textureId, edge, format);
+  // Manual refresh (R key): the stored copy is what is being distrusted.
+  if (skipStore) return fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, url);
   // Persistent-cache first: reloads and revisited regions skip the network
   // entirely. Failures fall through to HTTP (IDB miss is the common case).
   textureBlobStore.get(textureId, edge, format).then((cached) => {
@@ -2641,6 +2648,11 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
       const bones = geo.userData.jointNames.map((n) => byName.get(n));
       const mesh = new THREE.SkinnedMesh(geo, mat);
       mesh.castShadow = true; mesh.receiveShadow = true;
+      // three.js freezes a skinned mesh's culling sphere from the bind pose,
+      // so once the bones move away from it (walk, fly, sit, scaled shape) the
+      // body gets frustum-culled while it is plainly on screen -- the avatar
+      // blinking out. The per-avatar cull in the frame loop already gates it.
+      mesh.frustumCulled = false;
       mesh.bind(new THREE.Skeleton(bones));
       return mesh;
     }
@@ -4986,19 +4998,43 @@ function selfBakeId(slot) {
 // jacket's shoulders). Do what the alpha layer does: once any mesh face uses
 // the Bakes-on-Mesh placeholder for head/upper/lower, hide that system part.
 const BOM_SYSTEM_PART = { head: 'headMat', upper: 'upperMat', lower: 'lowerMat' };
+// Does one of OUR attachments (or a linked child of one) put this Bakes-on-Mesh
+// placeholder on a face? primMaterialKeysByTex cannot answer that: it lists
+// every material ever built on the texture, for any prim in the region and
+// including prims long since gone, so one far-off BOM outfit (or another
+// avatar's) used to hide our own body for good.
+function selfWearsPlaceholder(placeholder) {
+  if (!selfLocalId) return false;
+  const roots = new Set([selfLocalId]);
+  for (const [lid, st] of objectState) if (st.parentId === selfLocalId && !st.isAvatar) roots.add(lid);
+  for (const [lid, st] of objectState) {
+    if (st.isAvatar || !roots.has(st.parentId)) continue;
+    if (st.textureId === placeholder || (st.textureIds && st.textureIds.includes(placeholder))) return true;
+  }
+  return false;
+}
+let _bomCheckAt = 0;
 function hideSystemPartsForBom() {
   const ud = selfAvatarMesh && selfAvatarMesh.userData;
   if (!ud || !ud.isRealAvatar) return;
+  _bomCheckAt = performance.now();
   for (const [placeholder, slot] of BOM_PLACEHOLDERS) {
     const matName = BOM_SYSTEM_PART[slot];
     if (!matName || !ud[matName]) continue;
-    const used = (primMaterialKeysByTex.get(placeholder)?.size || 0) > 0;
-    if (used && ud[matName].visible) { ud[matName].visible = false; ud[matName].needsUpdate = true; }
+    const show = !selfWearsPlaceholder(placeholder);
+    if (ud[matName].visible !== show) { ud[matName].visible = show; ud[matName].needsUpdate = true; }
   }
-  // The stand-in hair and eyes belong to the system head.
-  if (ud.headMat && !ud.headMat.visible) {
-    if (ud.hairMesh) ud.hairMesh.visible = false;
-    for (const m of ud.eyeMats || []) m.visible = false;
+  // The stand-in hair and eyes belong to the system head: follow it, but only
+  // undo what this function did (a worn head attachment hides the hair too).
+  if (ud.headMat) {
+    if (!ud.headMat.visible) {
+      if (ud.hairMesh && ud.hairMesh.visible) { ud.hairMesh.visible = false; ud._bomHidHair = true; }
+      for (const m of ud.eyeMats || []) m.visible = false;
+    } else if (ud._bomHidHair) {
+      ud._bomHidHair = false;
+      if (ud.hairMesh) ud.hairMesh.visible = true;
+      for (const m of ud.eyeMats || []) m.visible = true;
+    }
   }
 }
 
@@ -9149,6 +9185,7 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
+  if (e.shiftKey && e.code === 'KeyA') { inspectSelfAvatar(); e.preventDefault(); return; }
   switch (e.code) {
     case 'Enter': chatInput.focus(); e.preventDefault(); break;
     case 'KeyW': case 'ArrowUp': setMoveKey('w', true); e.preventDefault(); break;
@@ -9164,6 +9201,7 @@ window.addEventListener('keydown', (e) => {
     case 'AltLeft': case 'AltRight': altFocus = null; break;
     case 'PageDown': case 'Numpad3': setMoveKey('pgdn', true); e.preventDefault(); break;
     case 'KeyF': setFlying(!flying); break;
+    case 'KeyR': if (!e.ctrlKey && !e.metaKey) { refreshObjectTextures(); e.preventDefault(); } break;
     case 'KeyC': toggleWireframe(scene); e.preventDefault(); break;
     case 'KeyH': { const hh = document.getElementById('hud-help'); if (hh) hh.open = !hh.open; e.preventDefault(); break; }
     case 'KeyI': if (!e.ctrlKey) { copyHintReport(); e.preventDefault(); } break;
@@ -9530,6 +9568,101 @@ function flashNotice(text) {
   el.classList.add('show');
   clearTimeout(flashNotice._t);
   flashNotice._t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+// R: re-download every texture of the object under the cursor (whole
+// linkset), bypassing the persistent cache, and say what happened.
+function refreshObjectTextures() {
+  const lid = selectedLocalId;
+  if (lid == null) { flashNotice('Refresh textures: point at an object first'); return; }
+  const roots = [lid];
+  for (const [cid, cst] of objectState) if (cst.parentId === lid && !cst.isAvatar) roots.push(cid);
+  const ids = new Set();
+  const addId = (id) => { if (id && id !== '00000000-0000-0000-0000-000000000000') ids.add(id); };
+  for (const id of roots) {
+    const m = objectMeshes.get(id);
+    if (!m) continue;
+    m.traverse((o) => {
+      for (const tid of (o.userData && o.userData._textureIds) || []) addId(tid);
+      const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+      for (const mt of mats) { const t = mt && mt.map; if (t && t.userData && t.userData.texId) addId(t.userData.texId); }
+    });
+  }
+  if (!ids.size) { flashNotice('Refresh textures: object has no textures'); return; }
+  const mesh = objectMeshes.get(lid);
+  const edge = Math.max(textureEdgeForPriority(2), 512);
+  let refetch = 0, requeue = 0, missing = 0;
+  for (const id of ids) {
+    const tex = textureCache.get(id);
+    if (!tex) {
+      // Never requested (or evicted): loadTexture builds it; the mesh picks it
+      // up on its next material pass / poke.
+      loadTexture(id, null, 1); missing++; continue;
+    }
+    if (tex.userData.upgrading) continue;
+    tex.userData.failed = false;
+    if (tex.userData.ready) {
+      tex.userData.upgrading = true;
+      activeTextureFetches++; texIssued++;
+      fetchTextureImage(id, tex, 0, Math.max(edge, tex.userData.edge || 0), true, true);
+      refetch++;
+    } else if (tex.userData.reqState !== 'inFlight') {
+      tex.userData.priority = 0;
+      tex.userData.reqState = 'queued';
+      enqueueTextureFetch(id, tex, 0, 0, edge);
+      requeue++;
+    }
+  }
+  if (mesh) pokeMeshTextureUpgrades(mesh);
+  const name = (objectState.get(lid) || {}).name || `object ${lid}`;
+  flashNotice(`Refreshing ${ids.size} texture${ids.size === 1 ? '' : 's'} of "${name}": ${refetch} reloading, ${requeue + missing} fetching`);
+}
+// Shift+A: snapshot of the player's own avatar -- why it might not be drawn.
+// Copies JSON to the clipboard, logs it, and flashes a one-line verdict.
+function inspectSelfAvatar() {
+  const m = selfAvatarMesh;
+  const ud = m.userData || {};
+  const fin = (v) => Number.isFinite(v);
+  const r2 = (v) => +Number(v).toFixed(2);
+  const wp = new THREE.Vector3(); m.getWorldPosition(wp);
+  const ws = new THREE.Vector3(); m.getWorldScale(ws);
+  const parts = [];
+  m.traverse((o) => {
+    if (!o.isMesh) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    parts.push({
+      type: o.type, vis: o.visible, frustumCulled: o.frustumCulled,
+      layer: o.layers.mask,
+      mats: mats.map((mt) => mt ? { vis: mt.visible, op: r2(mt.opacity), transp: !!mt.transparent,
+        map: mt.map ? (mt.map.userData?.ready ? 'ready' : (mt.map.userData?.failed ? 'failed' : 'pending')) : null } : null),
+    });
+  });
+  const anc = []; for (let o = m; o; o = o.parent) if (o.visible === false) anc.push(o.type);
+  const rep = {
+    visible: m.visible, hiddenAncestors: anc, inScene: m.parent === scene, ready: !!ud.ready,
+    bodyError: ud.bodyError || null, isRealAvatar: !!ud.isRealAvatar,
+    worldPos: wp.toArray().map(r2), worldScale: ws.toArray().map(r2),
+    posFinite: fin(wp.x) && fin(wp.y) && fin(wp.z) && fin(ws.x),
+    playerPos: playerPos.toArray().map(r2), displayPos: selfDisplayPos.toArray().map(r2),
+    camPos: camera.position.toArray().map(r2), camDist: r2(camera.position.distanceTo(wp)),
+    camMask: camera.layers.mask, inFrustum: _cullFrustum.intersectsSphere(new THREE.Sphere(wp.clone().setY(wp.y + 0.9), 1.2)),
+    flying, sitting: selfSitting, cameraMode, shedLevel,
+    sysParts: { head: ud.headMat?.visible, upper: ud.upperMat?.visible, lower: ud.lowerMat?.visible, hair: ud.hairMesh?.visible },
+    nameTag: selfNameSprite.visible, children: m.children.length, parts,
+  };
+  const bad = [];
+  if (!rep.visible) bad.push('mesh.visible=false');
+  if (anc.length) bad.push('hidden ancestor');
+  if (!rep.inScene) bad.push('not in scene');
+  if (!rep.ready) bad.push('body not ready');
+  if (rep.bodyError) bad.push('bodyError');
+  if (!rep.posFinite) bad.push('NaN position/scale');
+  if (rep.camDist < 0.3) bad.push('camera inside avatar');
+  if (!rep.inFrustum) bad.push('outside view frustum');
+  if (parts.length && parts.every((p) => !p.vis || p.mats.every((mt) => mt && !mt.vis))) bad.push('all parts hidden');
+  rep.verdict = bad.length ? bad.join(', ') : 'looks drawable';
+  console.log('[craftstorm] self avatar', rep);
+  copyText(JSON.stringify(rep, null, 1));
+  flashNotice(`Avatar: ${rep.verdict} (copied)`);
 }
 function copyHintReport() {
   const report = {
@@ -10112,6 +10245,7 @@ function updatePrimCulling() {
     cullCursor = 0;
     _cullManaged = 0; _cullTiny = 0;
     syncInstanceMatrices();
+    if (performance.now() - _bomCheckAt > 1500) hideSystemPartsForBom();   // outfit changed / detached
   // Cone gate: only roots inside the camera frustum stay rendered. three.js
   // would skip them at draw anyway, but that still pays matrix updates,
   // LOD rebuilds and (for skinned meshes) bone uploads -- hiding them here
@@ -10153,6 +10287,12 @@ function updatePrimCulling() {
     }
     managed++;
     const dist = mesh.position.distanceTo(playerPos);
+    // Anything near the avatar re-ranks its textures every pass, even when
+    // it is behind the camera or frustum/size-culled below: a boat beside
+    // you but off-screen otherwise keeps the stale far-away priority it was
+    // queued with and waits behind the whole scenery backlog.
+    const nearTex = dist <= NEAR_TEXTURE_POKE_DIST && !mesh.userData._instanceKey;
+    if (nearTex) pokeMeshTextureUpgrades(mesh);
     if (mesh.userData._instanceKey) {
       // The proxy is never drawn (it is off the camera's layer) and the
       // instance is not hidden by it, so .visible must stay true here: turning
@@ -10207,7 +10347,7 @@ function updatePrimCulling() {
     // most of its draw calls but barely affect the image.
     mesh.castShadow = vis && dist <= SHADOW_DISTANCE && !mesh.userData._flexible;
     if (!vis) continue;   // no LOD rebuilds for what isn't drawn
-    pokeMeshTextureUpgrades(mesh);
+    if (!nearTex) pokeMeshTextureUpgrades(mesh);
     curRenderSet.add(lid);
     const deferredAsset = mesh.userData._deferredMeshAsset;
     if (deferredAsset && dist <= MESH_ASSET_LOAD_DISTANCE) {

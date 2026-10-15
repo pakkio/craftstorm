@@ -1086,9 +1086,24 @@ let lastBlockLid = null, lastBlockDirX = 0, lastBlockDirZ = 0;
 // check, so in practice a client that desynced once (a bad start position, a
 // region crossing) stayed desynced for the rest of the session with no way
 // back short of a reload. Both paths call this now.
+// Walking/running direction this frame (xz unit vector) and its speed; 0 when
+// standing. Written by the animate loop.
+let moveDirX = 0, moveDirZ = 0, moveSpeedNow = 0, lastMoveT = 0;
 function maybeSnapToServer(serverPos) {
   const dist = playerPos.distanceTo(serverPos);
   if (dist <= SERVER_SNAP_DISTANCE) return false;
+  // While moving, the sim's position arrives ~0.5-1s old, so it trails the
+  // local prediction along the direction of travel by speed x latency (2-4m
+  // at walk/run). Pulling us back to it on every tick was the drag felt as
+  // input lag. Tolerate that along-track lag; sideways drift still snaps.
+  // ...and for a moment after stopping, while the sim's copy catches up.
+  if (moveSpeedNow > 0 && performance.now() - lastMoveT < 1200) {
+    const dx = serverPos.x - playerPos.x, dz = serverPos.z - playerPos.z;
+    const along = dx * moveDirX + dz * moveDirZ;          // < 0: sim behind us
+    const lateral = Math.abs(dx * moveDirZ - dz * moveDirX);
+    if (along < 0 && -along <= moveSpeedNow * 1.2 + 1 && lateral <= SERVER_SNAP_DISTANCE &&
+        Math.abs(serverPos.y - playerPos.y) <= SERVER_SNAP_DISTANCE) return false;
+  }
   // Pushing into a wall: local collision stopped us but the sim kept its own
   // differently-slid copy -- snapping would yank the avatar back through the
   // approach every few ticks. Stay stopped instead; only a teleport-scale
@@ -9294,7 +9309,7 @@ function noteMoveKeyDown(e) {
 }
 let lastEscTime = 0;
 window.addEventListener('keydown', (e) => {
-  noteMoveKeyDown(e);
+  if (!isTypingTarget(document.activeElement)) noteMoveKeyDown(e);
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyE') {
     window.craftEditor?.open(selectedLocalId);   // ui/editor.js: edit the hovered object
     e.preventDefault();
@@ -11238,7 +11253,11 @@ function animate() {
       // speed already accounts for AGENT_CONTROL_FAST_AT, which the key sender
       // includes while flying too.
       const speed = flying ? flySpeed.horizontal : MOVE_SPEED * (running ? RUN_MULTIPLIER : 1);
-      move.normalize().multiplyScalar(speed * dt);
+      move.normalize();
+      const hlen = Math.hypot(move.x, move.z);
+      if (hlen > 1e-6) { moveDirX = move.x / hlen; moveDirZ = move.z / hlen; moveSpeedNow = speed * hlen; lastMoveT = performance.now(); }
+      else moveSpeedNow = 0;
+      move.multiplyScalar(speed * dt);
       walkPhase += dt * (flying ? 4 : (running ? 12 : 8));
       if (flying) flyHeldH = true;
     }

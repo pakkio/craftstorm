@@ -87,21 +87,44 @@ const SHADOWS_DEFAULT = /[?&]shadows=1/.test(location.search);
 // logging is slow while the console is open.
 const DEBUG_LOG = /[?&]debug\b/.test(location.search);
 
+// Integrated / mobile GPU, sniffed from a throwaway context because MSAA has
+// to be decided before the real one exists. On these the pixel shader is the
+// bottleneck (UHD 620-class: 24ms of GPU per frame for a 162k-tri view at 1x),
+// so they start without MSAA, cap resolution at 1x and use a smaller shadow
+// map. ?aa forces MSAA back on; ?noaa forces it off everywhere.
+const GPU_RENDERER_NAME = (() => {
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    if (!gl) return '';
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const name = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+    const lose = gl.getExtension('WEBGL_lose_context');
+    if (lose) lose.loseContext();
+    return name;
+  } catch { return ''; }
+})();
+const WEAK_GPU = /intel|uhd|iris|mali|adreno|powervr|apple gpu|swiftshader|llvmpipe|software/i.test(GPU_RENDERER_NAME)
+  && !/nvidia|geforce|radeon|\barc\b/i.test(GPU_RENDERER_NAME);
 const renderer = new THREE.WebGLRenderer({
   // ?noaa: skip MSAA. At 0.5 render scale on a weak GPU, multisample resolve
   // alone can cost more than the whole scene draw — restart-only by nature
   // (the drawing buffer is fixed at context creation).
-  antialias: !/[?&]noaa\b/.test(location.search),
+  antialias: /[?&]aa\b/.test(location.search) || (!WEAK_GPU && !/[?&]noaa\b/.test(location.search)),
   powerPreference: 'high-performance',
 });
 renderer.setSize(window.innerWidth, window.innerHeight);
-const MAX_PIXEL_RATIO = Math.min(window.devicePixelRatio, 1.5);
-const MIN_PIXEL_RATIO = 0.75;
+const MAX_PIXEL_RATIO = Math.min(window.devicePixelRatio, WEAK_GPU ? 1.0 : 1.5);
+const MIN_PIXEL_RATIO = WEAK_GPU ? 0.6 : 0.75;
 let renderPixelRatio = 0.5; // half resolution default; climbs back only while frames stay healthy
 let renderScaleCooldown = 0;
 renderer.setPixelRatio(renderPixelRatio);
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+// PCF, not PCFSoft: same 3x3-ish footprint for a fraction of the taps. The
+// map itself is refreshed every SHADOW_UPDATE_EVERY frames (see animate).
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false;
+const SHADOW_UPDATE_EVERY = 2;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;   // replaced by SCENE_EXPOSURE once the HUD block below runs
@@ -126,6 +149,7 @@ window.addEventListener('resize', () => {
 // scene shimmers (every table, chair and floor edge crawls), which reads
 // exactly as "everything vibrates slightly".
 let renderScaleGoodT = 0;
+let renderScaleEmaMs = 16;
 // Manual resolution (HUD "Resolution" select): 'auto' keeps the adaptive
 // scaler below; anything else pins the pixel ratio so the picture stays sharp
 // even when frames are slow.
@@ -153,7 +177,7 @@ function updateRenderScale(dt, frameMs) {
   // dozens of bad frames to reach the floor. Snap straight to the floor now
   // (one setPixelRatio+setSize, no cooldown) so the very next frame is cheap.
   if (frameMs > 500) {
-    const floor = shedLevel >= 2 ? 0.5 : Math.max(MIN_PIXEL_RATIO, 0.75);
+    const floor = shedLevel >= 2 ? 0.5 : MIN_PIXEL_RATIO;
     if (renderPixelRatio !== floor) {
       renderPixelRatio = floor;
       renderer.setPixelRatio(renderPixelRatio);
@@ -163,10 +187,16 @@ function updateRenderScale(dt, frameMs) {
     renderScaleCooldown = 0.5;
     return;
   }
-  if (frameMs > 45) {
+  // Decide on a smoothed frame time, aimed at 50 fps (20ms). The old 22-45ms
+  // dead zone parked a 24 fps GPU-bound view at full resolution forever: 41ms
+  // frames were never "bad enough" to cut. One-off spikes (a texture upload,
+  // a GC) don't move the EMA enough to cost resolution.
+  renderScaleEmaMs += (Math.min(frameMs, 200) - renderScaleEmaMs) * 0.1;
+  const slow = renderScaleEmaMs > 26;
+  if (slow) {
     renderScaleGoodT = 0;
     if (renderScaleCooldown > 0) return;
-  } else if (frameMs < 22) {
+  } else if (renderScaleEmaMs < 19) {
     renderScaleGoodT += dt;
     if (renderScaleGoodT < 5 || renderScaleCooldown > 0) return;
   } else {
@@ -175,15 +205,15 @@ function updateRenderScale(dt, frameMs) {
   }
   // In severe shed the floor drops to half resolution: 0.75 still kills weak
   // laptops when a heavy sim triggers shedLevel 2.
-  const floor = shedLevel >= 2 ? 0.5 : Math.max(MIN_PIXEL_RATIO, 0.75);
+  const floor = shedLevel >= 2 ? 0.5 : MIN_PIXEL_RATIO;
   let next = renderPixelRatio;
-  if (frameMs > 45) next = Math.max(floor, renderPixelRatio - 0.1);
+  if (slow) next = Math.max(floor, renderPixelRatio - 0.1);
   else next = Math.min(MAX_PIXEL_RATIO, renderPixelRatio + 0.05);
   if (next === renderPixelRatio) return;
   renderPixelRatio = Math.round(next * 20) / 20;
   renderer.setPixelRatio(renderPixelRatio);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
-  renderScaleCooldown = frameMs > 45 ? 0.5 : 2.0;
+  renderScaleCooldown = slow ? 1.0 : 2.0;
 }
 
 // Lights — hemisphere + sun with shadows
@@ -192,7 +222,7 @@ scene.add(hemiLight);
 const sun = new THREE.DirectionalLight(0xfff8e8, 1.4);
 sun.position.set(120, 180, 80);
 sun.castShadow = SHADOWS_DEFAULT && !SAFE_MODE;
-sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.mapSize.set(WEAK_GPU ? 1024 : 2048, WEAK_GPU ? 1024 : 2048);
 sun.shadow.camera.near = 0.5;
 sun.shadow.camera.far = 600;
 sun.shadow.camera.left = -300;
@@ -657,7 +687,7 @@ repositionGroundWater();
 // --------------------------------------------------------------------
 let terrainPatchSize = 16;
 const terrainPatches = new Map();   // "pi,pj" -> {pi,pj,size,heights}
-const terrainMeshes = new Map();    // "pi,pj" -> THREE.Mesh
+const terrainMeshes = new Map();    // "ci,cj" -> THREE.Mesh (merged chunk, see TERRAIN_CHUNK)
 const terrainGroup = new THREE.Group();
 scene.add(terrainGroup);
 // From here on the terrain maps exist, so the water heightmap may paint.
@@ -955,15 +985,68 @@ function buildTerrainPatchGeometry(pi, pj, size, heights) {
   return geo;
 }
 
-function updatePatchMeshGeometry(pi, pj) {
-  const key = `${pi},${pj}`;
-  const patch = terrainPatches.get(key);
-  const mesh = terrainMeshes.get(key);
-  if (!patch || !mesh) return;
-  const newGeo = buildTerrainPatchGeometry(patch.pi, patch.pj, patch.size, patch.heights);
-  newGeo.userData.size = patch.size;
-  mesh.geometry.dispose();
-  mesh.geometry = newGeo;
+// Patches are drawn merged into TERRAIN_CHUNK x TERRAIN_CHUNK chunks (128m at
+// the usual 16m patch), one mesh and one draw call each. One mesh per patch
+// was 4096 meshes on a 1024m var-region, ~2900 draw calls after frustum
+// culling -- more than every prim in view put together. terrainMeshes is
+// keyed by chunk ("ci,cj"). A chunk is rebuilt from whatever patches it has
+// whenever one of them, or a neighbour along its border, changes; rebuilds
+// are coalesced and run from the per-frame deferred queue.
+const TERRAIN_CHUNK = 8;
+const dirtyTerrainChunks = new Set();
+
+function markTerrainChunkDirty(ci, cj) {
+  const key = `${ci},${cj}`;
+  if (dirtyTerrainChunks.has(key)) return;
+  dirtyTerrainChunks.add(key);
+  deferFrameWork(() => { dirtyTerrainChunks.delete(key); rebuildTerrainChunk(ci, cj); });
+}
+
+function rebuildTerrainChunk(ci, cj) {
+  const parts = [];
+  let verts = 0, idx = 0;
+  for (let dj = 0; dj < TERRAIN_CHUNK; dj++) {
+    for (let di = 0; di < TERRAIN_CHUNK; di++) {
+      const patch = terrainPatches.get(`${ci * TERRAIN_CHUNK + di},${cj * TERRAIN_CHUNK + dj}`);
+      if (!patch) continue;
+      const g = buildTerrainPatchGeometry(patch.pi, patch.pj, patch.size, patch.heights);
+      parts.push(g);
+      verts += g.attributes.position.count;
+      idx += g.index.count;
+    }
+  }
+  if (!parts.length) return;
+  const pos = new Float32Array(verts * 3), uv = new Float32Array(verts * 2), nrm = new Float32Array(verts * 3);
+  const index = new Uint32Array(idx);
+  let vo = 0, io = 0;
+  for (const g of parts) {
+    pos.set(g.attributes.position.array, vo * 3);
+    uv.set(g.attributes.uv.array, vo * 2);
+    nrm.set(g.attributes.normal.array, vo * 3);
+    const src = g.index.array;
+    for (let i = 0; i < src.length; i++) index[io + i] = src[i] + vo;
+    vo += g.attributes.position.count;
+    io += src.length;
+    g.dispose();
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  geo.setIndex(new THREE.BufferAttribute(index, 1));
+  geo.computeBoundingSphere();
+  geo.computeBoundingBox();
+  const key = `${ci},${cj}`;
+  let mesh = terrainMeshes.get(key);
+  if (mesh) {
+    mesh.geometry.dispose();
+    mesh.geometry = geo;
+  } else {
+    mesh = new THREE.Mesh(geo, terrainMaterial);
+    mesh.receiveShadow = true;
+    terrainMeshes.set(key, mesh);
+    terrainGroup.add(mesh);
+  }
 }
 
 function applyTerrainPatch(msg) {
@@ -987,31 +1070,14 @@ function applyTerrainPatch(msg) {
   minTerrainHeight = minTerrainHeight === null ? patchMinY : Math.min(minTerrainHeight, patchMinY);
   repositionGroundWater();
 
-  let mesh = terrainMeshes.get(key);
-  const geo = buildTerrainPatchGeometry(msg.pi, msg.pj, msg.size, msg.heights);
-  geo.userData.size = msg.size;
-  if (mesh) {
-    mesh.geometry.dispose();
-    mesh.geometry = geo;
-  } else {
-    mesh = new THREE.Mesh(geo, terrainMaterial);
-    mesh.receiveShadow = true;
-    terrainMeshes.set(key, mesh);
-    terrainGroup.add(mesh);
-  }
-
-  // When a new patch arrives, refresh its adjacent neighbors (which previously
-  // may have extrapolated heights along their shared boundaries). Deferred to
-  // the per-frame queue: a burst of patches would otherwise rebuild up to 9
-  // geometries per message synchronously, inside the ws handler.
+  // Rebuild this patch's chunk, plus any chunk holding one of its neighbours
+  // (their shared edge may have been extrapolated before this patch came).
+  // Coalesced: a burst of 64 patches into one chunk rebuilds it once.
   const npi = msg.pi, npj = msg.pj;
   for (let dy = -1; dy <= 1; dy++) {
     for (let dx = -1; dx <= 1; dx++) {
-      if (dx === 0 && dy === 0) continue;
-      const k = `${npi + dx},${npj + dy}`;
-      if (!terrainPatches.has(k)) continue;
-      const cpi = npi + dx, cpj = npj + dy;
-      deferFrameWork(() => updatePatchMeshGeometry(cpi, cpj));
+      if ((dx || dy) && !terrainPatches.has(`${npi + dx},${npj + dy}`)) continue;
+      markTerrainChunkDirty(Math.floor((npi + dx) / TERRAIN_CHUNK), Math.floor((npj + dy) / TERRAIN_CHUNK));
     }
   }
 }
@@ -1080,6 +1146,12 @@ function resolveSeatRelative(seat, simRot, outPos, outQuat) {
   return false;
 }
 const selfSitQuat = new THREE.Quaternion();
+// A sim avatar faces its local +X; our avatar mesh faces its local -Z (the
+// body is turned 90 deg inside makeAvatarMesh to match the camera's yaw=0).
+// The bridge already sends our yaw as sim yaw = yaw + 90 deg (send_agent_update);
+// this is the same 90 deg the other way, for rotations coming FROM the sim.
+// Without it every other avatar faced 90 deg left of where the sim has it.
+const AVATAR_FACING_FIX = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -Math.PI / 2);
 let haveSelfSitQuat = false;
 // Only a gross desync (teleport, region cross) justifies yanking the camera.
 // Anything smaller is absorbed by the floor rule below: hard-snapping on every
@@ -2898,6 +2970,7 @@ function placeAvatarOrPrim(mesh, isAvatar, simPos, simRot, seat) {
   if (isAvatar) pos.y -= 0.8;
   mesh.position.copy(pos);
   if (simRot && !rotDone) mesh.quaternion.set(simRot[0], simRot[2], -simRot[1], simRot[3]);
+  if (isAvatar && simRot) mesh.quaternion.multiply(AVATAR_FACING_FIX);
 }
 
 function reconcileChildren(parentLocalId) {
@@ -4899,28 +4972,83 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = [], sourcePos = 
   pendingMeshFetches.get(meshId).add(mesh); updateHudStats();
 }
 
+// Prim lights share a fixed pool of PRIM_LIGHT_SLOTS PointLights instead of
+// one each. three.js shades every lit pixel against every light in the scene,
+// so N light prims cost N light evaluations on every wall, floor and avatar
+// pixel -- and every time N changed, every material's program was rebuilt
+// (a hitch per light streaming in or out of range). The pool keeps the light
+// count constant; updatePrimLights hands the slots to the lights nearest the
+// camera and parks the rest at intensity 0 (still counted, so no recompile).
+// ?lights=<n> overrides the slot count (0 disables prim lights).
+const PRIM_LIGHT_SLOTS = (() => {
+  const v = parseInt(new URLSearchParams(location.search).get('lights'), 10);
+  return Number.isFinite(v) && v >= 0 ? Math.min(v, 16) : (WEAK_GPU ? 4 : 8);
+})();
+const primLightMeshes = new Set();
+const primLightPool = [];
+for (let i = 0; i < PRIM_LIGHT_SLOTS; i++) {
+  const pl = new THREE.PointLight(0xffffff, 0, 1, 2);
+  pl.castShadow = false;
+  scene.add(pl);
+  primLightPool.push({ light: pl, mesh: null });
+}
+const _primLightPos = new THREE.Vector3();
+let primLightPickT = 0;
+
 function applyLightToMesh(mesh, lightData) {
   if (!lightData) {
-    if (mesh.userData._pointLight) {
-      mesh.remove(mesh.userData._pointLight);
-      mesh.userData._pointLight.dispose();
-      mesh.userData._pointLight = null;
-    }
+    if (mesh.userData._light) { mesh.userData._light = null; primLightMeshes.delete(mesh); }
     return;
   }
-  let pl = mesh.userData._pointLight;
-  const col = new THREE.Color(lightData.color[0], lightData.color[1], lightData.color[2]);
   const rad = Math.max(lightData.radius || 8, 1);
   const intensity = Math.min(Math.max((lightData.falloff || 1) * 2.2, 0.6), 6.0);
-  if (!pl) {
-    pl = new THREE.PointLight(col, intensity, rad, 2);
-    pl.castShadow = false;
-    mesh.add(pl);
-    mesh.userData._pointLight = pl;
-  } else {
-    pl.color.copy(col);
-    pl.distance = rad;
-    pl.intensity = intensity;
+  const l = mesh.userData._light || (mesh.userData._light = { color: new THREE.Color(), radius: 1, intensity: 0 });
+  l.color.setRGB(lightData.color[0], lightData.color[1], lightData.color[2]);
+  l.radius = rad;
+  l.intensity = intensity;
+  primLightMeshes.add(mesh);
+}
+
+// Reassign the pool to the lights whose reach comes closest to the camera
+// (4x/s), and keep assigned lights glued to their prims every frame so a
+// moving lamp doesn't trail. A light on a culled or detached prim is skipped,
+// matching what three did when the PointLight was the prim's child.
+function updatePrimLights(dt) {
+  if (!PRIM_LIGHT_SLOTS) return;
+  primLightPickT -= dt;
+  if (primLightPickT <= 0) {
+    primLightPickT = 0.25;
+    const best = [];
+    for (const mesh of primLightMeshes) {
+      if (!mesh.parent) { primLightMeshes.delete(mesh); continue; }
+      if (!mesh.visible) continue;
+      mesh.getWorldPosition(_primLightPos);
+      const reach = _primLightPos.distanceTo(camera.position) - mesh.userData._light.radius;
+      if (reach > DRAW_DISTANCE) continue;
+      if (best.length < PRIM_LIGHT_SLOTS) best.push({ mesh, reach });
+      else {
+        let worst = 0;
+        for (let i = 1; i < best.length; i++) if (best[i].reach > best[worst].reach) worst = i;
+        if (reach < best[worst].reach) best[worst] = { mesh, reach };
+      }
+    }
+    // Keep a light in the slot it already has, so nothing jumps between slots.
+    const chosen = new Set(best.map((b) => b.mesh));
+    const free = [];
+    for (const slot of primLightPool) {
+      if (slot.mesh && chosen.has(slot.mesh)) chosen.delete(slot.mesh);
+      else { slot.mesh = null; free.push(slot); }
+    }
+    for (const mesh of chosen) free.shift().mesh = mesh;
+  }
+  for (const slot of primLightPool) {
+    const pl = slot.light;
+    const l = slot.mesh && slot.mesh.userData._light;
+    if (!l || !slot.mesh.parent) { slot.mesh = null; pl.intensity = 0; continue; }
+    slot.mesh.getWorldPosition(pl.position);
+    pl.color.copy(l.color);
+    pl.distance = l.radius;
+    pl.intensity = l.intensity;
   }
 }
 
@@ -6099,7 +6227,10 @@ function upsertObject(msg) {
         // Same frame problem as position had: the sit rotation is
         // seat-relative too. Compose it now; the frame loop renders it while
         // seated (see selfAvatarMesh facing below).
-        if (resolveSeatRelative(seat, msg.rot, serverPos, selfSitQuat)) haveSelfSitQuat = true;
+        if (resolveSeatRelative(seat, msg.rot, serverPos, selfSitQuat)) {
+          selfSitQuat.multiply(AVATAR_FACING_FIX);
+          haveSelfSitQuat = true;
+        }
       } else {
         haveSelfSitQuat = false;
       }
@@ -6516,10 +6647,16 @@ function applyObjectTransform(msg) {
   const mesh = objectMeshes.get(msg.localId);
   const st = objectState.get(msg.localId);
   if (!mesh || !st || !msg.pos) return;
-  const pos = simToThree(msg.pos);
-  if (st.isAvatar) pos.y -= 0.8;
-  mesh.position.copy(pos);
-  if (msg.rot) mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
+  if (st.isAvatar) {
+    // Same seat resolution and facing fix as a full update; terse updates
+    // keep the avatar's ParentID, so a seated avatar's are seat-relative too.
+    const seat = st.parentId ? objectMeshes.get(st.parentId) : null;
+    placeAvatarOrPrim(mesh, true, msg.pos, msg.rot, seat);
+    if (msg.rot) st.rot = msg.rot;
+  } else {
+    mesh.position.copy(simToThree(msg.pos));
+    if (msg.rot) mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
+  }
   if (mesh.userData._flexible) {   // the sim's transform is the new rest pose to sway around
     mesh.userData._flexBase = mesh.quaternion.clone();
     mesh.userData._flexBasePos = mesh.position.clone();
@@ -6597,6 +6734,7 @@ function killObject(localId) {
     if (mesh.parent) mesh.parent.remove(mesh);
     // avatar body-part geometries are shared across instances -- never free them here
     mesh.traverse((n) => {
+      if (n.userData && n.userData._light) primLightMeshes.delete(n);
       if (n.geometry && !n.geometry.userData.shared) n.geometry.dispose();
       if (n.material) disposePrimMaterial(n.material);
       if (n.isSkinnedMesh && n.skeleton) n.skeleton.dispose();
@@ -9383,9 +9521,9 @@ window.addEventListener('keydown', (e) => {
     case 'KeyH': { const hh = document.getElementById('hud-help'); if (hh) hh.open = !hh.open; e.preventDefault(); break; }
     case 'KeyI': if (!e.ctrlKey) { copyHintReport(); e.preventDefault(); } break;
     case 'KeyN': showNamePrompt(); e.preventDefault(); break;
-    case 'KeyT': if (selectedLocalId != null) touchObject(selectedLocalId); break;
+    case 'KeyT': touchUnderPointer(); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
-    case 'KeyE': if (selectedLocalId != null) touchObject(selectedLocalId); break;
+    case 'KeyE': touchUnderPointer(); break;
     case 'Escape':
       // Stand up, release the mouse and bring the camera back to a sane
       // third-person view of the avatar (behind it, slightly looking up).
@@ -9857,11 +9995,24 @@ async function runPerfProbe() {
   const r1 = (v) => (v == null ? null : +Number(v).toFixed(1));
   const measure = (label) => new Promise((resolve) => {
     const gaps = [];
-    let last = 0;
+    let last = 0, off0 = null;
     const t0 = performance.now();
     const step = (t) => {
-      if (t - t0 >= WARM_MS) { if (last) gaps.push(t - last); last = t; }
+      if (t - t0 >= WARM_MS) { if (last) gaps.push(t - last); else off0 = offFrameTotals(); last = t; }
       if (t - t0 < WARM_MS + SAMPLE_MS) { requestAnimationFrame(step); return; }
+      // Main-thread work between frames, per frame: names the "other" bucket.
+      // Whatever is still unnamed after this is the browser waiting -- on the
+      // GPU or on vsync (a 17ms frame on a 60Hz screen waits to 33ms).
+      const offPerFrame = {};
+      let offSum = 0;
+      if (off0 && gaps.length) {
+        const off1 = offFrameTotals();
+        for (const k in off1) {
+          const v = (off1[k] - (off0[k] || 0)) / gaps.length;
+          offSum += v;
+          if (v >= 0.1) offPerFrame[k] = r1(v);
+        }
+      }
       gaps.sort((a, b) => a - b);
       const ms = gaps.length ? gaps.reduce((s, g) => s + g, 0) / gaps.length : 0;
       let phaseSum = 0;
@@ -9871,6 +10022,8 @@ async function runPerfProbe() {
       resolve({ label, fps: ms ? r1(1000 / ms) : 0, ms: r1(ms),
                 p95: r1(gaps[Math.floor(gaps.length * 0.95)] || 0),
                 renderMs: r1(perfStats.render), otherMs: r1(Math.max(0, ms - phaseSum)), phases,
+                offFrame: offPerFrame, waitMs: r1(Math.max(0, ms - phaseSum - offSum)),
+                minGapMs: r1(gaps[0] || 0), slowFrames: gaps.filter((g) => g > 20).length, frames: gaps.length,
                 gpuMs: g.exact ? g.ms : null, draws: renderer.info.render.calls,
                 ktris: Math.round(renderer.info.render.triangles / 1000),
                 pixelRatio: +renderPixelRatio.toFixed(2) });
@@ -9895,6 +10048,8 @@ async function runPerfProbe() {
   const hidden = [];
   const rep = { build: APP_BUILD.split(' - ')[0], gpu: gpuName, software, shedLevel,
                 drawDistance: DRAW_DISTANCE, objects: objectMeshes.size,
+                weakGpu: WEAK_GPU, msaa: renderer.getContext().getContextAttributes().antialias,
+                primLights: primLightMeshes.size, lightSlots: PRIM_LIGHT_SLOTS,
                 screen: [window.innerWidth, window.innerHeight] };
   const startRatio = renderPixelRatio;
   try {
@@ -9971,6 +10126,9 @@ function drawCallCensus() {
                 multiMaterialObjs: 0, multiMaterialDraws: 0, single: { prim: 0, sculpt: 0, mesh: 0, other: 0 },
                 staticDraws: 0, staticMaterials: 0 };
   const staticMats = new Set();
+  // Draws per top-level scene child, so a blow-up names its owner.
+  const byTop = new Map();
+  const topOf = (o) => { let t = o; while (t.parent && t.parent !== scene) t = t.parent; return t; };
   const shown = (o) => {
     for (let p = o; p; p = p.parent) if (!p.visible) return false;
     return o.layers.test(camera.layers);
@@ -9990,6 +10148,12 @@ function drawCallCensus() {
       out.multiMaterialObjs++; out.multiMaterialDraws += n;
     }
     out.total += n;
+    const top = topOf(o);
+    const rec = byTop.get(top) || { draws: 0, ktris: 0 };
+    rec.draws += n;
+    const gi = o.geometry && (o.geometry.index ? o.geometry.index.count : (o.geometry.attributes.position ? o.geometry.attributes.position.count : 0));
+    rec.ktris += (gi || 0) / 3000;
+    byTop.set(top, rec);
     if (mats.some((m) => m && m.transparent)) out.transparent += n;
     let owner = o; while (owner && owner.userData._localId == null && owner.parent && owner.parent !== scene) owner = owner.parent;
     const st = owner && objectState.get(owner.userData._localId);
@@ -10003,6 +10167,13 @@ function drawCallCensus() {
     else if (o.material) staticMats.add(o.material.uuid);
   });
   out.staticMaterials = staticMats.size;
+  out.top = [...byTop].sort((a, b) => b[1].draws - a[1].draws).slice(0, 12).map(([o, r]) => {
+    const lid = o.userData && o.userData._localId;
+    const st = lid != null ? objectState.get(lid) : null;
+    return { draws: r.draws, ktris: Math.round(r.ktris), lid: lid ?? null,
+             what: o === selfAvatarMesh ? 'self' : st ? (st.isAvatar ? 'avatar' : (st.name || st.pcode)) : (o.name || o.type),
+             kids: o.children.length };
+  });
   return out;
 }
 let lastPerfProbe = null;
@@ -10196,6 +10367,16 @@ renderer.domElement.addEventListener('mousemove', (e) => {
   }
   pickDirty = true;
 });
+
+// T / E: touch whatever is under the pointer (the crosshair in mouselook)
+// right now. The hover pick is throttled (15Hz, every 3rd frame under load)
+// and can bail on its budget, so the selection it left may be stale or empty;
+// re-pick synchronously at the moment of the key press instead.
+function touchUnderPointer() {
+  pickObject(true);
+  if (selectedLocalId != null) touchObject(selectedLocalId);
+  else flashNotice('Nothing touchable under the pointer');
+}
 
 function pickObject(force = false) {
   const now = performance.now();
@@ -10492,9 +10673,21 @@ function resetPerfPeaks() {
 // and reported next to `other` on red frames, so that bucket has names.
 const offFrameMs = { ws: 0, meshDress: 0, meshWorker: 0, sculptWorker: 0, bvh: 0 };
 let _offBvhBase = 0, _offWsBase = 0;
+// Never reset: the perf probe diffs these over its own sample window.
+const offFrameTotalMs = { meshDress: 0, meshWorker: 0, sculptWorker: 0 };
 function offFrame(name, fn) {
   const t0 = performance.now();
-  try { return fn(); } finally { offFrameMs[name] += performance.now() - t0; }
+  try { return fn(); } finally {
+    const ms = performance.now() - t0;
+    offFrameMs[name] += ms;
+    if (name in offFrameTotalMs) offFrameTotalMs[name] += ms;
+  }
+}
+function offFrameTotals() {
+  const out = Object.assign({}, offFrameTotalMs);
+  try { out.ws = bridge.recvMs || 0; } catch { out.ws = 0; }
+  try { out.bvh = bvhBuildStats.buildMs || 0; } catch { out.bvh = 0; }
+  return out;
 }
 function takeOffFrameMs() {
   try {
@@ -10903,6 +11096,17 @@ function sendSceneDiag() {
       kids: m ? m.children.length : 0,
       err: m ? (m.userData.bodyError || null) : null,
       inScene: m ? m.parent === scene : null,
+      // Sit/facing triage: what the sim says (parent seat, raw rot) next to
+      // what we render (yaw), and which clips are playing with data loaded.
+      parentId: st.parentId || 0,
+      rot: st.rot ? st.rot.map((n) => +(+n).toFixed(3)) : null,
+      yawDeg: m ? Math.round(new THREE.Euler().setFromQuaternion(m.quaternion, 'YXZ').y * 180 / Math.PI) : null,
+      anims: (() => {
+        const t = findAnimTargetForLid(lid, st.fullId);
+        if (!t) return [];
+        return [...t.tracks].map(([id, tr]) => ({ id: id.slice(0, 8), clip: !!tr.clip,
+          pri: tr.clip ? tr.clip.priority : null, joints: tr.clip ? Object.keys(tr.clip.joints).length : 0 }));
+      })(),
     };
     avatars.push(hot ? base : Object.assign(base, {
       // Attachments hang off the avatar group; a giant one is the usual
@@ -11793,6 +11997,8 @@ function animate() {
   try { if (gpuTimer) gpuTimer.poll(); } catch {}
   try { if (gpuTimer) gpuTimer.beginFrame(); } catch {}
   perfStarted = performance.now();
+  updatePrimLights(dt);
+  if (sun.castShadow && frameCount % SHADOW_UPDATE_EVERY === 0) renderer.shadowMap.needsUpdate = true;
   renderer.render(scene, camera);
   lastDrawCalls = renderer.info.render.calls;
   updateTriBudget(renderer.info.render.triangles);

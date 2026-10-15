@@ -33,7 +33,7 @@ import { slAffineToThree } from './assets/anim_frame.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.2.1 (2026-10-15) - worker BVH builds are indirect (worker trees no longer mismatch the live index); vendored three-mesh-bvh imports three relatively so the module worker loads; per-mesh hit cap and three.js fallback restored';
+const APP_BUILD = 'v2.3.0 (2026-10-15) - cutout (on/off alpha) textures draw unblended via the bridge alpha=mask flag; cull pass sliced at 3ms/frame; perf probe reports per-frame phase cost, pinned resolution, and a franker at-target verdict';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -1671,8 +1671,22 @@ function pumpTextureFetchQueue() {
 // question the pixels alone cannot answer once decoded. Everything used to be
 // marked transparent, which costs early-z rejection and forces a back-to-front
 // sort of every textured prim each frame.
+// "image/png; alpha=mask" goes one step further: the alpha is only ever hole
+// or solid (foliage, fences, manes), so the face is drawn as a cutout --
+// alphaTest, no blending, no sort, no blended overdraw -- instead of as a
+// translucency (see _alpha_is_mask in bridge.py).
 function markTextureOpacity(tex, contentType) {
   tex.userData.opaque = !!contentType && contentType.indexOf('png') === -1;
+  tex.userData.alphaMask = !tex.userData.opaque && /alpha=mask/i.test(contentType || '');
+}
+
+// Blending state for a material whose map just resolved. faceAlpha < 1 is a
+// prim colour translucency, which needs blending whatever the texture is.
+function applyTextureAlpha(mat, tex, faceAlpha) {
+  const ud = tex.userData || {};
+  const blend = !ud.opaque && !ud.alphaMask;
+  mat.transparent = blend || faceAlpha < 1;
+  mat.alphaTest = ud.alphaMask ? 0.5 : (blend ? 0.05 : 0);
 }
 
 function fetchTextureImage(textureId, tex, attempt = 0, edge = 512, isUpgrade = false, skipStore = false) {
@@ -1683,7 +1697,12 @@ function fetchTextureImage(textureId, tex, attempt = 0, edge = 512, isUpgrade = 
   // Persistent-cache first: reloads and revisited regions skip the network
   // entirely. Failures fall through to HTTP (IDB miss is the common case).
   textureBlobStore.get(textureId, edge, format).then((cached) => {
-    if (cached && cached.blob) {
+    // A PNG stored before the bridge named its alpha mode (bare "image/png")
+    // would stay a blend forever: refetch it once, its JPEG peers are fine.
+    // Keyed on the header, not on when it was stored, so a page that loads
+    // this code before the bridge restarts keeps refetching until it does.
+    const legacyPng = cached && /png/i.test(cached.contentType || '') && !/alpha=/i.test(cached.contentType || '');
+    if (cached && cached.blob && !legacyPng) {
       texIdbHits++;
       markTextureOpacity(tex, cached.contentType);
       return decodeTextureBlob(cached.blob, tex, edge, isUpgrade);
@@ -5394,9 +5413,7 @@ function refreshBomMaterials() {
       const mat = primMaterialCache.get(key);
       if (!mat) continue;
       loadTexture(bakeId, (ready) => {
-        const blend = !ready.userData.opaque;
-        mat.transparent = blend || mat.opacity < 1;
-        mat.alphaTest = blend ? 0.05 : 0;
+        applyTextureAlpha(mat, ready, mat.opacity);
         mat.map = ready;
         if (mat.userData.bomFallback) { mat.color.set(0xffffff); mat.userData.bomFallback = false; }
         mat.needsUpdate = true;
@@ -5439,10 +5456,8 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
     // must not clobber a clone the callback already installed synchronously
     // for an asset that was cached and ready.
     const t = loadTexture(loadId, (ready) => {
-      const texNeedsBlend = !ready.userData.opaque;
       if (ready.userData.invisible) mat.visible = false;   // see isFullyTransparentBitmap
-      mat.transparent = texNeedsBlend || alpha < 1;
-      mat.alphaTest = texNeedsBlend ? 0.05 : 0;
+      applyTextureAlpha(mat, ready, alpha);
       mat.map = xf ? cloneWithTexXform(ready, xf) : ready;
       mat.needsUpdate = true;
     }, priority);
@@ -7314,8 +7329,11 @@ function drainDeferredWork() {
 const UI_YIELD_MS = 50;
 // Sub-budget for the cull pass specifically: it runs ahead of render in the
 // same frame, so letting it use the full 50ms leaves nothing for the draw.
-// 12ms/frame still finishes an 11k sweep in a few frames via its cursor.
-const CULL_BUDGET_MS = 12;
+// 3ms/frame: a whole pass in one go was a ~6ms hitch four times a second on
+// a 4k-object scene (weak laptop, perf probe); sliced, it costs the same in
+// total but spreads over 2-3 frames. An 11k sweep still lands well inside
+// one CULL_INTERVAL via the cursor.
+const CULL_BUDGET_MS = 3;
 // Sub-budget for hover picking: intersectObjectsAccelerated over thousands of
 // roots can itself take 100s of ms on dense regions. Abort back to the old
 // selection when the budget trips; the next throttled pass retries.
@@ -10568,10 +10586,14 @@ async function runPerfProbe() {
   const r1 = (v) => (v == null ? null : +Number(v).toFixed(1));
   const measure = (label) => new Promise((resolve) => {
     const gaps = [];
-    let last = 0, off0 = null;
+    let last = 0, off0 = null, ph0 = null;
     const t0 = performance.now();
     const step = (t) => {
-      if (t - t0 >= WARM_MS) { if (last) gaps.push(t - last); else off0 = offFrameTotals(); last = t; }
+      if (t - t0 >= WARM_MS) {
+        if (last) gaps.push(t - last);
+        else { off0 = offFrameTotals(); ph0 = { ...perfTotals }; }
+        last = t;
+      }
       if (t - t0 < WARM_MS + SAMPLE_MS) { requestAnimationFrame(step); return; }
       // Main-thread work between frames, per frame: names the "other" bucket.
       // Whatever is still unnamed after this is the browser waiting -- on the
@@ -10588,13 +10610,25 @@ async function runPerfProbe() {
       }
       gaps.sort((a, b) => a - b);
       const ms = gaps.length ? gaps.reduce((s, g) => s + g, 0) / gaps.length : 0;
+      // Per-frame cost of each phase over the window (total / frames), so
+      // phases add up against the frame time and "other" is what is left.
       let phaseSum = 0;
       const phases = {};
-      for (const k in perfStats) { phaseSum += perfStats[k]; if (perfStats[k] >= 0.5) phases[k] = r1(perfStats[k]); }
+      const perFrame = {};
+      for (const k in perfTotals) {
+        const v = gaps.length && ph0 ? (perfTotals[k] - (ph0[k] || 0)) / gaps.length : 0;
+        perFrame[k] = v;
+        phaseSum += v;
+        if (v >= 0.5) phases[k] = r1(v);
+      }
+      // A phase that runs in bursts (cull) can be cheap per frame yet still
+      // hitch the frames it lands on; report the worst single call too.
+      const peaks = {};
+      for (const k in perfStats) if (perfStats[k] >= 2 && perfStats[k] > (perFrame[k] || 0) * 1.5) peaks[k] = r1(perfStats[k]);
       const g = gpuDiagSnapshot();
       resolve({ label, fps: ms ? r1(1000 / ms) : 0, ms: r1(ms),
                 p95: r1(gaps[Math.floor(gaps.length * 0.95)] || 0),
-                renderMs: r1(perfStats.render), otherMs: r1(Math.max(0, ms - phaseSum)), phases,
+                renderMs: r1(perFrame.render ?? perfStats.render), otherMs: r1(Math.max(0, ms - phaseSum)), phases, perCall: peaks,
                 offFrame: offPerFrame, waitMs: r1(Math.max(0, ms - phaseSum - offSum)),
                 minGapMs: r1(gaps[0] || 0), slowFrames: gaps.filter((g) => g > 20).length, frames: gaps.length,
                 gpuMs: g.exact ? g.ms : null, draws: renderer.info.render.calls,
@@ -10622,6 +10656,9 @@ async function runPerfProbe() {
   const rep = { build: APP_BUILD.split(' - ')[0], gpu: gpuName, software, shedLevel,
                 drawDistance: DRAW_DISTANCE, objects: objectMeshes.size,
                 weakGpu: WEAK_GPU, msaa: renderer.getContext().getContextAttributes().antialias,
+                // 'auto' = the adaptive scaler; anything else is the HUD
+                // Resolution menu pinning the ratio, which disables it.
+                resolution: resolutionChoice,
                 primLights: primLightMeshes.size, lightSlots: PRIM_LIGHT_SLOTS,
                 screen: [window.innerWidth, window.innerHeight] };
   const startRatio = renderPixelRatio;
@@ -10651,12 +10688,20 @@ async function runPerfProbe() {
   const objGain = noObjects.ms ? base.ms / noObjects.ms : 1;
   rep.resGain = r1(resGain); rep.objGain = r1(objGain);
   let verdict;
+  const pinned = fixedPixelRatio() != null;
+  const autoHint = pinned ? ` Resolution is pinned at "${resolutionChoice}" in the HUD; Auto would lower it under load by itself.` : '';
   if (software) {
     verdict = `SOFTWARE rendering (${gpuName}): the GPU is not used. Turn on hardware acceleration in the browser / check chrome://gpu.`;
   } else if (base.fps >= 30 && base.p95 <= 40 && !shedLevel) {
-    verdict = `${base.fps} fps here — already at target.`;
+    // "At target" alone hid a scene that only just made it: 34 fps with
+    // 2 frames in 3 over 20ms is one heavy parcel away from dropping under.
+    const slowShare = base.frames ? base.slowFrames / base.frames : 0;
+    verdict = `${base.fps} fps here — at target`;
+    if (base.fps < 45 && slowShare > 0.5) verdict += `, but only just: ${Math.round(slowShare * 100)}% of frames take over 20ms`;
+    verdict += '.';
+    if (resGain >= 1.25) verdict += ` ${r1(resGain)}x faster at lower resolution.${autoHint}`;
   } else if (resGain >= 1.25) {
-    verdict = `GPU pixel-bound: ${r1(resGain)}x faster at lower resolution. Pick a lower Resolution, or reload with ?noaa.`;
+    verdict = `GPU pixel-bound: ${r1(resGain)}x faster at lower resolution. Pick a lower Resolution, or reload with ?noaa.${autoHint}`;
   } else if (objGain >= 1.4) {
     if (base.gpuMs != null && base.gpuMs > base.ms * 0.7) {
       verdict = `GPU geometry-bound: objects cost ${r1(base.ms - noObjects.ms)}ms, GPU ${base.gpuMs}ms for ${base.ktris}k tris. Lower draw distance or ?triBudget=0.8.`;
@@ -11231,8 +11276,14 @@ const perfPeak = {};
 for (const k in perfStats) perfPeak[k] = 0;
 let perfPeakOther = 0;
 let framePhaseMs = 0;   // measured phases in the frame now running
+// Running totals per phase, never reset. perfStats is an EMA over the calls
+// themselves, so for a phase that does not run every frame (cull: one pass
+// per CULL_INTERVAL) it is the cost of ONE call, not the cost per frame; the
+// perf probe diffs these totals over its sample window instead.
+const perfTotals = {};
 function recordPerf(name, started) {
   const ms = performance.now() - started;
+  perfTotals[name] = (perfTotals[name] || 0) + ms;
   perfStats[name] += (ms - perfStats[name]) * 0.15;
   if (ms > perfPeak[name]) perfPeak[name] = ms;
   framePhaseMs += ms;
@@ -11423,7 +11474,7 @@ function updatePrimCulling() {
     // normal path, where the whole pass finishes in milliseconds. (Was every
     // 128 roots at 200ms: 128 LOD rebuilds / texture pokes back-to-back is
     // itself a >100ms block on dense regions.)
-    // Uses CULL_BUDGET_MS (12ms), not the global 50ms: cull runs ahead of
+    // Uses CULL_BUDGET_MS (3ms), not the global 50ms: cull runs ahead of
     // render in the same frame, so the full 50ms here + a heavy draw = a
     // 500ms+ frame. The cursor resumes next frame.
     if ((cullCursor & 31) === 0 && cullCursor > 0 && performance.now() - t0 > CULL_BUDGET_MS) {

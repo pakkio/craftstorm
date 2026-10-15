@@ -2027,7 +2027,7 @@ async function serveTexture(textureId, res, edge, format) {
   if (local) {
     _log(`texture local default ${textureId.slice(0, 8)} ${local.length} bytes`);
     res.writeHead(200, {
-      'Content-Type': 'image/png',
+      'Content-Type': 'image/png; alpha=blend',   // no cutout detection here; see bridge.py
       'Cache-Control': 'max-age=86400',
       'Content-Length': local.length,
       Connection: 'close',
@@ -2079,7 +2079,7 @@ async function serveTexture(textureId, res, edge, format) {
     _log(`texture cache hit ${textureId.slice(0, 8)}`);
   }
   res.writeHead(200, {
-    'Content-Type': 'image/png',
+    'Content-Type': 'image/png; alpha=blend',   // no cutout detection here; see bridge.py
     'Cache-Control': 'max-age=86400',
     'Content-Length': png.length,
     Connection: 'close',

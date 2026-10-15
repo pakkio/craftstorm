@@ -56,7 +56,7 @@ import shutil
 import subprocess
 import tempfile
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 import imagecodecs
 import numpy as np
 import time
@@ -113,7 +113,10 @@ CACHE_DIR = os.path.expanduser(os.environ.get("CRAFTSTORM_CACHE_DIR", "~/.crafts
 # smaller than the original full-resolution PNG output.
 MAX_TEXTURE_EDGE = int(os.environ.get("CRAFTSTORM_TEXTURE_SIZE", "512"))
 JPEG_QUALITY = int(os.environ.get("CRAFTSTORM_TEXTURE_QUALITY", "88"))
-TEXTURE_CACHE_VERSION = f"v2-{MAX_TEXTURE_EDGE}q{JPEG_QUALITY}"
+# v3: alpha PNGs carry the cutout marker (see _alpha_is_mask). v2 entries are
+# migrated on first read instead of refetched (_texture_cache_load).
+TEXTURE_CACHE_VERSION = f"v3-{MAX_TEXTURE_EDGE}q{JPEG_QUALITY}"
+TEXTURE_CACHE_PREV_DIR = os.path.join(CACHE_DIR, "textures", f"v2-{MAX_TEXTURE_EDGE}q{JPEG_QUALITY}")
 MESH_CACHE_VERSION = "v3"     # bump whenever _decode_mesh_asset's output changes (v3: joint overrides)
 ANIM_CACHE_VERSION = "v1"      # bump whenever _decode_anim_asset's output changes
 TEXTURE_CACHE_DIR = os.path.join(CACHE_DIR, "textures", TEXTURE_CACHE_VERSION)
@@ -188,6 +191,41 @@ def _texture_cache_load(texture_id):
         except OSError:
             continue
         _cache_touch(path)
+        return data
+    return _texture_cache_migrate(texture_id)
+
+
+def _texture_cache_migrate(texture_id):
+    """Carry a v2 entry into v3: JPEGs unchanged, PNGs re-marked if cutout.
+
+    The v2 PNG is already downscaled, so a cutout whose seam LANCZOS softened
+    past the tolerance stays a blend -- exactly what v2 served. Refetching
+    every cached texture from the grid instead would be far costlier.
+    """
+    for ext in ("jpg", "png"):
+        old = os.path.join(TEXTURE_CACHE_PREV_DIR, texture_id[:2], f"{texture_id}.{ext}")
+        try:
+            with open(old, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        if ext == "png":
+            try:
+                im = Image.open(io.BytesIO(data))
+                im.load()
+                if im.mode == "RGBA" and _alpha_is_mask(im.getchannel("A")):
+                    info = PngImagePlugin.PngInfo()
+                    info.add_text(PNG_ALPHA_MASK_KEY, "mask")
+                    out = io.BytesIO()
+                    im.save(out, format="PNG", optimize=True, pnginfo=info)
+                    data = out.getvalue()
+            except Exception:
+                pass   # serve the old bytes; worst case it stays a blend
+        _texture_cache_store(texture_id, data)
+        try:
+            os.remove(old)
+        except OSError:
+            pass
         return data
     return None
 
@@ -4352,9 +4390,53 @@ def _decode_jpeg2000_partial(raw):
 WEBP_QUALITY = int(os.environ.get("CRAFTSTORM_WEBP_QUALITY", "85"))
 
 
+# Alpha that is only ever "hole" or "solid" (foliage, fences, manes, lace) is
+# a cutout, not a translucency: the browser can draw it with alphaTest and no
+# blending, so it skips the per-frame back-to-front sort and the overdraw of
+# blended layers. Such PNGs carry a tEXt marker and are served as
+# "image/png; alpha=mask" (see _texture_content_type). Classified on the
+# ORIGINAL alpha: the LANCZOS downscale softens every cutout edge, which the
+# client's alphaTest re-thresholds anyway. A little soft fringe is tolerated
+# (anti-aliased edges), real gradients are not.
+PNG_ALPHA_MASK_KEY = "craftstorm-alpha"
+ALPHA_MASK_MAX_MID_FRACTION = 0.005
+
+
+def _alpha_is_mask(alpha):
+    hist = alpha.histogram()
+    total = sum(hist)
+    if not total:
+        return False
+    mid = sum(hist[9:247])
+    return mid <= total * ALPHA_MASK_MAX_MID_FRACTION
+
+
+def _png_is_alpha_mask(png):
+    """True when an encoded PNG carries the cutout marker (written before IDAT)."""
+    end = png.find(b"IDAT")
+    head = png[:end] if end > 0 else png[:1024]
+    return (PNG_ALPHA_MASK_KEY.encode() + b"\x00mask") in head
+
+
+def _texture_content_type(data):
+    # Sniff the bytes: PNG magic => png, RIFF....WEBP => webp, else jpeg.
+    # Hardcoding would mislabel and break strict ImageBitmap paths.
+    if data[:4] == b"\x89PNG":
+        # Always name the alpha mode: a bare "image/png" is what bridges
+        # from before cutout detection sent, and the client refetches those
+        # once from its IndexedDB cache to pick up the flag.
+        return "image/png; alpha=mask" if _png_is_alpha_mask(data) else "image/png; alpha=blend"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
 def _encode_for_browser(im, max_edge=MAX_TEXTURE_EDGE, format="auto"):
     """Downscale to max_edge and encode as PNG (alpha) / WebP or JPEG (opaque)."""
     w, h = im.size
+    src_alpha = im.getchannel("A") if im.mode == "RGBA" else None
+    is_mask = (format != "sculpt" and src_alpha is not None
+               and src_alpha.getextrema()[0] < 255 and _alpha_is_mask(src_alpha))
     if max(w, h) > max_edge:
         scale = max_edge / float(max(w, h))
         im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
@@ -4372,7 +4454,11 @@ def _encode_for_browser(im, max_edge=MAX_TEXTURE_EDGE, format="auto"):
         # it here so what the browser sees is exactly the RGB the map holds.
         im.convert("RGB").save(out, format="PNG", optimize=True)
     elif alpha is not None and alpha.getextrema()[0] < 255:
-        im.save(out, format="PNG", optimize=True)
+        info = None
+        if is_mask:
+            info = PngImagePlugin.PngInfo()
+            info.add_text(PNG_ALPHA_MASK_KEY, "mask")
+        im.save(out, format="PNG", optimize=True, pnginfo=info)
     elif format == "webp":
         try:
             im.convert("RGB").save(out, format="WEBP", quality=WEBP_QUALITY, method=4)
@@ -5503,14 +5589,7 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
             return
     else:
         _log(f"texture cache hit {texture_id[:8]}")
-    # Sniff the bytes: PNG magic => png, RIFF....WEBP => webp, else jpeg.
-    # Hardcoding would mislabel and break strict ImageBitmap paths.
-    if png[:4] == b"\x89PNG":
-        ctype = "image/png"
-    elif png[:4] == b"RIFF" and png[8:12] == b"WEBP":
-        ctype = "image/webp"
-    else:
-        ctype = "image/jpeg"
+    ctype = _texture_content_type(png)
     header = (
         f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n"
         f"Cache-Control: max-age=86400\r\nContent-Length: {len(png)}\r\nConnection: close\r\n\r\n"

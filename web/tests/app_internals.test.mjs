@@ -349,3 +349,47 @@ test('isClickableObject identifies clickAction, touchName, handleTouch and links
   assert.equal(isClickable(objectState.get(101), 101), true, 'child of touch-handled root inherits clickability');
 });
 
+
+// Cutout textures ("image/png; alpha=mask" from the bridge) draw with
+// alphaTest and no blending; plain PNG still blends; JPEG/WebP are opaque;
+// a translucent face colour forces blending whatever the texture is.
+test('texture alpha mode from Content-Type drives material blending', () => {
+  const c = vm.createContext({});
+  vm.runInContext(['markTextureOpacity', 'applyTextureAlpha'].map(fn).join('\n'), c);
+  const mode = (ctype, faceAlpha = 1) => {
+    const tex = { userData: {} };
+    c.markTextureOpacity(tex, ctype);
+    const mat = { transparent: null, alphaTest: null };
+    c.applyTextureAlpha(mat, tex, faceAlpha);
+    return [mat.transparent, mat.alphaTest];
+  };
+  assert.deepEqual(mode('image/jpeg'), [false, 0]);
+  assert.deepEqual(mode('image/webp'), [false, 0]);
+  assert.deepEqual(mode('image/png'), [true, 0.05]);
+  assert.deepEqual(mode('image/png; alpha=mask'), [false, 0.5]);
+  assert.deepEqual(mode('image/png; alpha=mask', 0.5), [true, 0.5]);
+  assert.deepEqual(mode('image/jpeg', 0.5), [true, 0]);
+  assert.deepEqual(mode(null), [true, 0.05]);
+});
+
+// A PNG cached in IndexedDB under a bare "image/png" predates the bridge
+// naming its alpha mode: refetch it once. Labelled PNGs and JPEGs are hits.
+test('legacy unlabelled PNGs in the texture store are refetched, others are hits', async () => {
+  const run = async (contentType) => {
+    const calls = { network: 0, decode: 0 };
+    const c = vm.createContext({
+      textureWireFormat: () => 'auto', buildTextureUrl: () => 'u', texIdbHits: 0,
+      textureBlobStore: { get: async () => ({ blob: {}, contentType }) },
+      fetchTextureNetwork: () => { calls.network++; },
+      decodeTextureBlob: () => { calls.decode++; },
+    });
+    vm.runInContext(['markTextureOpacity', 'fetchTextureImage'].map(fn).join('\n'), c);
+    c.fetchTextureImage('t', { userData: {} });
+    await new Promise((r) => setTimeout(r, 0));
+    return calls.network ? 'network' : (calls.decode ? 'hit' : 'none');
+  };
+  assert.equal(await run('image/png'), 'network');
+  assert.equal(await run('image/png; alpha=blend'), 'hit');
+  assert.equal(await run('image/png; alpha=mask'), 'hit');
+  assert.equal(await run('image/jpeg'), 'hit');
+});

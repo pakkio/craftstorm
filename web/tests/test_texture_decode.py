@@ -50,6 +50,96 @@ class SculptEncode(unittest.TestCase):
         self.assertEqual(bridge._encode_for_browser(Image.fromarray(gradient_rgba(255), "RGBA"))[:2], b"\xff\xd8")
 
 
+def cutout_rgba(edge_fraction=0.0, size=128):
+    """Left half solid, right half hole; optionally a soft column at the seam."""
+    arr = gradient_rgba(255)
+    arr = np.resize(arr, (size, size, 4)).copy()
+    arr[:, :, 3] = 255
+    arr[:, size // 2:, 3] = 0
+    soft = int(round(edge_fraction * size))
+    if soft:
+        arr[:, size // 2:size // 2 + soft, 3] = 128
+    return arr
+
+
+class AlphaMaskEncode(unittest.TestCase):
+    def ctype(self, arr, **kw):
+        return bridge._texture_content_type(bridge._encode_for_browser(Image.fromarray(arr, "RGBA"), **kw))
+
+    def test_cutout_alpha_is_served_as_mask(self):
+        self.assertEqual(self.ctype(cutout_rgba()), "image/png; alpha=mask")
+
+    def test_cutout_downscaled_still_mask(self):
+        # Classified on the source alpha, before LANCZOS softens the seam.
+        self.assertEqual(self.ctype(cutout_rgba(size=256), max_edge=64), "image/png; alpha=mask")
+
+    def test_gradient_alpha_stays_blend(self):
+        arr = gradient_rgba(255)
+        arr[:, :, 3] = np.linspace(0, 255, 64, dtype=np.uint8)[None, :]
+        self.assertEqual(self.ctype(arr), "image/png; alpha=blend")
+
+    def test_wide_soft_edge_stays_blend(self):
+        # 1/128 of every row semi-transparent = 0.8% > tolerance.
+        self.assertEqual(self.ctype(cutout_rgba(edge_fraction=1 / 128)), "image/png; alpha=blend")
+
+    def test_uniform_translucency_stays_blend(self):
+        self.assertEqual(self.ctype(gradient_rgba(128)), "image/png; alpha=blend")
+
+    def test_opaque_and_sculpt_unchanged(self):
+        self.assertEqual(self.ctype(gradient_rgba(255)), "image/jpeg")
+        self.assertEqual(self.ctype(cutout_rgba(), format="sculpt"), "image/png; alpha=blend")
+
+    def test_mask_png_decodes_with_alpha_intact(self):
+        src = cutout_rgba()
+        back = np.asarray(Image.open(io.BytesIO(bridge._encode_for_browser(Image.fromarray(src, "RGBA")))))
+        np.testing.assert_array_equal(back[:, :, 3], src[:, :, 3])
+
+
+class TextureCacheMigration(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self._saved = (bridge.TEXTURE_CACHE_DIR, bridge.TEXTURE_CACHE_PREV_DIR)
+        bridge.TEXTURE_CACHE_DIR = os.path.join(self.tmp, "v3")
+        bridge.TEXTURE_CACHE_PREV_DIR = os.path.join(self.tmp, "v2")
+
+    def tearDown(self):
+        bridge.TEXTURE_CACHE_DIR, bridge.TEXTURE_CACHE_PREV_DIR = self._saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def put_v2(self, tid, ext, data):
+        d = os.path.join(bridge.TEXTURE_CACHE_PREV_DIR, tid[:2])
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, f"{tid}.{ext}"), "wb") as f:
+            f.write(data)
+        return os.path.join(d, f"{tid}.{ext}")
+
+    def plain_png(self, arr):
+        out = io.BytesIO()
+        Image.fromarray(arr, "RGBA").save(out, format="PNG")
+        return out.getvalue()
+
+    def test_v2_cutout_png_is_marked_and_moved(self):
+        old = self.put_v2("aa11", "png", self.plain_png(cutout_rgba()))
+        data = bridge._texture_cache_load("aa11")
+        self.assertEqual(bridge._texture_content_type(data), "image/png; alpha=mask")
+        self.assertFalse(os.path.exists(old))
+        self.assertEqual(bridge._texture_cache_load("aa11"), data)   # now a v3 hit
+
+    def test_v2_blend_png_and_jpeg_carry_over_unchanged(self):
+        arr = gradient_rgba(255)
+        arr[:, :, 3] = np.linspace(0, 255, 64, dtype=np.uint8)[None, :]
+        png = self.plain_png(arr)
+        self.put_v2("bb22", "png", png)
+        self.assertEqual(bridge._texture_cache_load("bb22"), png)
+        jpg = bridge._encode_for_browser(Image.fromarray(gradient_rgba(255), "RGBA"))
+        self.put_v2("cc33", "jpg", jpg)
+        self.assertEqual(bridge._texture_cache_load("cc33"), jpg)
+
+    def test_miss_everywhere_is_none(self):
+        self.assertIsNone(bridge._texture_cache_load("dd44"))
+
+
 class PartialJpeg2000(unittest.TestCase):
     def test_magic_sniff(self):
         self.assertTrue(bridge._is_jpeg2000(b"\xff\x4f\xff\x51" + b"\0" * 8))

@@ -37,6 +37,7 @@ export class BridgeClient {
       };
       socket.onmessage = (event) => {
         if (this.socket !== socket) return;
+        const t0 = performance.now();
         try {
           const message = JSON.parse(event.data);
           // The bridge batches wire traffic, then the client expands it here
@@ -60,6 +61,9 @@ export class BridgeClient {
           }
         }
         catch { console.warn('[craftstorm] dropping malformed bridge message'); }
+        // Parse + expand time runs between frames; app.js reports it as
+        // off-frame "ws" work in the red-frame phases.
+        this.recvMs = (this.recvMs || 0) + (performance.now() - t0);
       };
       socket.onclose = (event) => {
         if (this.socket !== socket) return;

@@ -111,6 +111,15 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
   const _normal = new THREE.Vector3();
   const _moveOut = new THREE.Vector3();
   const _meshes = [];
+  // Mesh -> owning localId for this frame's candidates, so a blocking hit can
+  // be traced back to the object that stopped us.
+  const _meshLid = new Map();
+  // Objects the sim has shown to be walk-through (we were stopped by them
+  // locally while the sim carried us past): their render triangles are not
+  // their physics shape -- foliage, alpha-cut leaves, a convex-hull-less
+  // mesh -- so they stop blocking movement for the rest of the session.
+  const nonSolid = new Set();
+  let lastBlockerLid = null;
   // A player standing on a static floor does not need two triangle raycasts on
   // every display refresh. Refresh this contact only when movement, gravity,
   // or a short watchdog interval asks for it.
@@ -134,7 +143,9 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
   function collectCandidates(playerPos) {
     spatialHash.query(playerPos.x, playerPos.z, QUERY_RADIUS, candidates);
     _meshes.length = 0;
+    _meshLid.clear();
     for (const lid of candidates) {
+      if (nonSolid.has(lid)) continue;
       const st = objectState.get(lid);
       const mesh = objectMeshes.get(lid);
       // Render culling must not make offscreen walls or floors non-solid.
@@ -150,8 +161,9 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
       }
       if (mesh.isMesh) {
         _meshes.push(mesh);
+        _meshLid.set(mesh, lid);
       } else {
-        mesh.traverse((o) => { if (o.isMesh) _meshes.push(o); });
+        mesh.traverse((o) => { if (o.isMesh) { _meshes.push(o); _meshLid.set(o, lid); } });
       }
     }
     return _meshes;
@@ -186,6 +198,7 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
         break;
       }
       if (!blocked) break;
+      lastBlockerLid = _meshLid.get(blocked.object) ?? null;
       const n = worldNormal(blocked);
       n.y = 0;
       if (n.lengthSq() < 1e-8) { out.set(0, 0, 0); break; }
@@ -227,6 +240,7 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
     if (!hasHorizontalMove && !wantsFloor && !checkCeiling) {
       return { move, floorY: cachedFloorY, hitCeiling: false };
     }
+    lastBlockerLid = null;
     const meshes = collectCandidates(playerPos);
     if (!meshes.length) {
       if (wantsFloor) cachedFloorY = null;
@@ -238,8 +252,11 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
       move: allowed,
       floorY: cachedFloorY,
       hitCeiling: checkCeiling && probeCeiling(playerPos, meshes),
+      blockerLid: lastBlockerLid,
     };
   }
 
-  return { updateSpatialHash, removeFromSpatialHash, checkCollision, bvhStats };
+  function markNonSolid(lid) { if (lid != null) nonSolid.add(lid); }
+
+  return { updateSpatialHash, removeFromSpatialHash, checkCollision, markNonSolid, bvhStats };
 }

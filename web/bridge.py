@@ -4238,7 +4238,7 @@ def _vec2_coords(val, default):
     return default
 
 
-def _decode_mesh_asset(raw_bytes):
+def _decode_mesh_asset(raw_bytes, lod="high"):
     if not raw_bytes:
         return None
 
@@ -4296,9 +4296,13 @@ def _decode_mesh_asset(raw_bytes):
             except Exception:
                 return None
 
-    # Extract highest available LOD slice
+    # Extract the requested LOD slice: the highest by default; lod="low" asks
+    # for the cheap far-away version (low, then lowest, then whatever exists)
+    # that the browser swaps in beyond its mesh LOD distance.
     lod_model = None
-    for lod_key in ("high_lod", "medium_lod", "low_lod", "lowest_lod", "lod"):
+    lod_order = (("low_lod", "lowest_lod", "medium_lod", "high_lod", "lod") if lod == "low"
+                 else ("high_lod", "medium_lod", "low_lod", "lowest_lod", "lod"))
+    for lod_key in lod_order:
         if lod_key in parsed_header:
             val = parsed_header[lod_key]
             if isinstance(val, dict) and "size" in val:
@@ -4491,7 +4495,7 @@ def _decode_mesh_weights(wb, num_verts):
     return skin_index, skin_weight
 
 
-def _fetch_and_decode_mesh(session, mesh_id):
+def _fetch_and_decode_mesh(session, mesh_id, lod="high"):
     urls_to_try = []
     if getattr(session, "get_mesh_url", None):
         urls_to_try.append((session.get_mesh_url, f"?mesh_id={mesh_id}", True))
@@ -4509,7 +4513,7 @@ def _fetch_and_decode_mesh(session, mesh_id):
             raw = resp.read()
             conn.close()
             if resp.status == 200:
-                decoded = _decode_mesh_asset(raw)
+                decoded = _decode_mesh_asset(raw, lod)
                 if decoded and decoded.get("faces"):
                     return json.dumps(decoded).encode("utf-8")
                 elif is_mesh_cap:
@@ -4894,15 +4898,18 @@ async def serve_anim(anim_id, writer, agent_id=None):
     await writer.drain()
 
 
-async def serve_mesh(mesh_id, writer, agent_id=None):
-    json_bytes = _mem_cache_get(MESH_JSON_CACHE, mesh_id, MESH_CACHE_MAX_ENTRIES)
+async def serve_mesh(mesh_id, writer, agent_id=None, lod="high"):
+    lod = "low" if lod == "low" else "high"
+    # High keeps the bare id as its cache key so existing disk caches stay valid.
+    cache_id = mesh_id if lod == "high" else f"{mesh_id}_low"
+    json_bytes = _mem_cache_get(MESH_JSON_CACHE, cache_id, MESH_CACHE_MAX_ENTRIES)
     if json_bytes is None:
         # Decoded LLSD mesh geometry is expensive to rebuild and was previously
         # memory-only, so every restart re-fetched and re-decoded every asset.
         json_bytes = await asyncio.get_event_loop().run_in_executor(
-            MESH_EXECUTOR, _mesh_cache_load, mesh_id)
+            MESH_EXECUTOR, _mesh_cache_load, cache_id)
         if json_bytes:
-            _mem_cache_put(MESH_JSON_CACHE, mesh_id, json_bytes, MESH_CACHE_MAX_ENTRIES)
+            _mem_cache_put(MESH_JSON_CACHE, cache_id, json_bytes, MESH_CACHE_MAX_ENTRIES)
             _log(f"mesh disk hit {mesh_id[:8]} {len(json_bytes)} bytes")
     if json_bytes is None:
         session = _active_session(agent_id)
@@ -4913,27 +4920,27 @@ async def serve_mesh(mesh_id, writer, agent_id=None):
             return
 
         loop = asyncio.get_event_loop()
-        future = IN_FLIGHT_MESHES.get(mesh_id)
+        future = IN_FLIGHT_MESHES.get(cache_id)
         if future is None:
             future = loop.create_future()
-            IN_FLIGHT_MESHES[mesh_id] = future
+            IN_FLIGHT_MESHES[cache_id] = future
             async def _do_mesh_fetch():
                 try:
                     _log(f"mesh fetch {mesh_id[:8]}...")
                     data = await asyncio.wait_for(
-                        loop.run_in_executor(MESH_EXECUTOR, _fetch_and_decode_mesh, session, mesh_id),
+                        loop.run_in_executor(MESH_EXECUTOR, _fetch_and_decode_mesh, session, mesh_id, lod),
                         TEXTURE_FETCH_TIMEOUT,
                     )
-                    _mem_cache_put(MESH_JSON_CACHE, mesh_id, data, MESH_CACHE_MAX_ENTRIES)
+                    _mem_cache_put(MESH_JSON_CACHE, cache_id, data, MESH_CACHE_MAX_ENTRIES)
                     _log(f"mesh ok {mesh_id[:8]} {len(data)} bytes")
-                    loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_store, mesh_id, data)
+                    loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_store, cache_id, data)
                     if not future.done():
                         future.set_result(data)
                 except Exception as ex:
                     if not future.done():
                         future.set_exception(ex)
                 finally:
-                    IN_FLIGHT_MESHES.pop(mesh_id, None)
+                    IN_FLIGHT_MESHES.pop(cache_id, None)
             asyncio.create_task(_do_mesh_fetch())
 
         try:
@@ -5810,7 +5817,8 @@ async def handle_conn(reader, writer):
                         writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         await writer.drain()
                     else:
-                        await serve_mesh(mesh_id, writer, _query_param(path, "agent_id"))
+                        await serve_mesh(mesh_id, writer, _query_param(path, "agent_id"),
+                                         _query_param(path, "lod") or "high")
                 else:
                     await serve_static(path, writer)
             finally:

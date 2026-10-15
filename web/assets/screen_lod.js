@@ -21,8 +21,11 @@ export function estimateScreenPx(radiusWorld, distWorld, viewportHeightPx, fovDe
 export const TINY_HIDE_PX = 2;
 export const TINY_SHOW_PX = 4;
 
-export function tinyVisibility(prevVisible, px) {
-  if (px < TINY_HIDE_PX) return false;
-  if (px > TINY_SHOW_PX) return true;
+// `scale` raises both thresholds together: the triangle budget in app.js
+// grows it while the scene is over budget, so the smallest on-screen objects
+// go first and the big, near ones stay.
+export function tinyVisibility(prevVisible, px, scale = 1) {
+  if (px < TINY_HIDE_PX * scale) return false;
+  if (px > TINY_SHOW_PX * scale) return true;
   return prevVisible;
 }

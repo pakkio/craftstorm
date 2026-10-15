@@ -333,7 +333,69 @@ export function getGeometryBVH(geometry, opts) {
 // entry via the WeakMap, so one build serves every user.
 const bvhBuildQueue = [];
 const bvhBuildQueued = new Set();
-export const bvhBuildStats = { buildMs: 0, queued: 0, fallback: 0 };
+export const bvhBuildStats = { buildMs: 0, workerMs: 0, queued: 0, fallback: 0 };
+
+// Worker path: builds run in assets/bvh_worker.js so the UI thread never pays
+// them. Falls back to the idle-callback path below when workers are missing
+// (tests, old browsers) or the worker dies.
+let bvhWorker = null;
+let bvhWorkerOk = typeof Worker !== 'undefined';
+let bvhWorkerSeq = 0;
+const bvhWorkerPending = new Map(); // id -> geometry
+function getBvhWorker() {
+  if (!bvhWorkerOk) return null;
+  if (bvhWorker) return bvhWorker;
+  try {
+    bvhWorker = new Worker(new URL('./bvh_worker.js', import.meta.url), { type: 'module' });
+  } catch {
+    bvhWorkerOk = false;
+    return null;
+  }
+  bvhWorker.onmessage = ({ data }) => {
+    const geo = bvhWorkerPending.get(data.id);
+    bvhWorkerPending.delete(data.id);
+    if (!geo || !bvhBuildQueued.has(geo)) return;   // cancelled / disposed meanwhile
+    bvhBuildQueued.delete(geo);
+    bvhBuildStats.workerMs += data.ms || 0;
+    const b = data.bvh;
+    if (b) {
+      b.positions = positionsOf(geo);
+      b.geometry = geo;
+      stats.builds++;
+    }
+    bvhCache.set(geo, b || null);
+  };
+  bvhWorker.onerror = () => {
+    // Dead worker: hand everything still waiting to the idle path.
+    bvhWorkerOk = false;
+    try { bvhWorker.terminate(); } catch {}
+    bvhWorker = null;
+    const geos = [...bvhWorkerPending.values()];
+    bvhWorkerPending.clear();
+    for (const g of geos) { bvhBuildQueued.delete(g); queueGeometryBVH(g); }
+  };
+  return bvhWorker;
+}
+function postToBvhWorker(geometry) {
+  const w = getBvhWorker();
+  if (!w) return false;
+  const pos = positionsOf(geometry);
+  if (!pos) return false;
+  const idx = geometry.index;
+  let index = null;
+  if (idx && idx.array) index = idx.array.slice();
+  else if (Array.isArray(idx)) index = Uint32Array.from(idx);
+  const positions = pos.slice();
+  const id = ++bvhWorkerSeq;
+  bvhWorkerPending.set(id, geometry);
+  try {
+    w.postMessage({ id, positions, index }, index ? [positions.buffer, index.buffer] : [positions.buffer]);
+  } catch {
+    bvhWorkerPending.delete(id);
+    return false;
+  }
+  return true;
+}
 let bvhBuildScheduled = false;
 
 export function peekGeometryBVH(geometry) {
@@ -353,6 +415,14 @@ export function queueGeometryBVH(geometry) {
   if (!geometry || bvhCache.has(geometry) || bvhBuildQueued.has(geometry)) return;
   if (triCountOfGeometry(geometry) < BVH_MIN_TRIS) {
     bvhCache.set(geometry, null);
+    return;
+  }
+  if (triCountOfGeometry(geometry) > BVH_MAX_TRIS) {
+    bvhCache.set(geometry, null);
+    return;
+  }
+  if (postToBvhWorker(geometry)) {
+    bvhBuildQueued.add(geometry);
     return;
   }
   bvhBuildQueue.push(geometry);

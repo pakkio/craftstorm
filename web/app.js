@@ -1076,6 +1076,9 @@ const SERVER_SNAP_TELEPORT_DISTANCE = 10;
 // on different cadences (frame vs 10Hz terse ticks), so a timestamp, not a
 // boolean, carries the state across.
 let lastCollisionBlockT = 0;
+// What stopped us and which way we were pushing (xz unit vector), for the
+// walk-through check in maybeSnapToServer.
+let lastBlockLid = null, lastBlockDirX = 0, lastBlockDirZ = 0;
 // Enforces SERVER_SNAP_DISTANCE against whichever self-position message just
 // arrived. Terse 'self_pos' updates (~10Hz, the common case while walking)
 // used to only ever borrow the server's Y and left horizontal drift
@@ -1090,7 +1093,21 @@ function maybeSnapToServer(serverPos) {
   // differently-slid copy -- snapping would yank the avatar back through the
   // approach every few ticks. Stay stopped instead; only a teleport-scale
   // disagreement (no wall explains 10m) overrides a fresh block.
-  if (dist <= SERVER_SNAP_TELEPORT_DISTANCE && performance.now() - lastCollisionBlockT < 500) return false;
+  if (dist <= SERVER_SNAP_TELEPORT_DISTANCE && performance.now() - lastCollisionBlockT < 500) {
+    // ...unless the sim carried us on through the very thing that stopped us
+    // (it is ahead of us in the direction we were pushing): then the local
+    // triangles are not that object's physics shape -- willow fronds,
+    // alpha-cut leaves -- and refusing the snap froze the avatar for a second
+    // or two while the sim walked on. Believe the sim and stop treating that
+    // object as solid.
+    const ahead = (serverPos.x - playerPos.x) * lastBlockDirX + (serverPos.z - playerPos.z) * lastBlockDirZ;
+    if (lastBlockLid == null || ahead < 1.0) return false;
+    markNonSolid(lastBlockLid);
+    const st = objectState.get(lastBlockLid);
+    send({ type: 'diag', text: JSON.stringify({ walkThrough: { lid: lastBlockLid, name: (st && st.name) || null, ahead: +ahead.toFixed(1) } }) });
+    lastBlockLid = null;
+    lastCollisionBlockT = 0;
+  }
   send({ type: 'diag', text: JSON.stringify({
     serverSnap: { from: playerPos.toArray().map(n => +n.toFixed(1)),
                   to: serverPos.toArray().map(n => +n.toFixed(1)),
@@ -3235,7 +3252,7 @@ function unregisterPickRoot(localId) {
   }
   pickRootIndex.delete(localId);
 }
-const { updateSpatialHash, removeFromSpatialHash, checkCollision } =
+const { updateSpatialHash, removeFromSpatialHash, checkCollision, markNonSolid } =
   createCollisionSystem({ objectMeshes, objectState });
 // llTargetOmega: localIds with a nonzero sim angular velocity. A Set (not a
 // per-frame scan of all objects) because spinning objects are rare and the
@@ -3541,7 +3558,7 @@ function updateHudStats() {
       // Worst single occurrence of each phase since the last tick, plus the
       // frame time no phase accounted for. Averages alone could not say
       // where a multi-second frame went; these can.
-      const phases = { other: +perfPeakOther.toFixed(0) };
+      const phases = { other: +perfPeakOther.toFixed(0), offFrame: takeOffFrameMs() };
       for (const k in perfPeak) if (perfPeak[k] >= 1) phases[k] = +perfPeak[k].toFixed(0);
       let mem = null;
       try { mem = renderer && renderer.info ? renderer.info.memory : null; } catch {}
@@ -4083,6 +4100,94 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
 // --------------------------------------------------------------------
 const meshAssetCache = new Map();
 const pendingMeshFetches = new Map();
+
+// Mesh LOD: SL mesh assets ship several detail levels and this viewer used to
+// draw the highest one at every distance -- a region of it is millions of
+// triangles the GPU then spends most of the frame on. Static (unrigged) mesh
+// objects beyond MESH_LOD_FAR switch to the asset's low LOD (bridge
+// /mesh/<id>?lod=low) and back inside MESH_LOD_NEAR; the gap is hysteresis so
+// nothing flips on the boundary. Collision only probes a few metres out, so
+// the swap never changes what you can walk into.
+const MESH_LOD_FAR = 35, MESH_LOD_NEAR = 28;
+const MESH_LOD_MAX_INFLIGHT = 4;
+const meshAssetLowCache = new Map();   // meshId -> low-LOD mesh data
+const meshLowFetches = new Map();      // meshId -> Promise<data|null>
+const meshLowUseless = new Set();      // rigged, no real low LOD, or face-count mismatch
+const meshLodStats = { low: 0, swaps: 0 };
+function meshDataTris(data) {
+  let n = 0;
+  for (const f of (data && data.faces) || []) n += f.indices ? f.indices.length / 3 : (f.positions?.length || 0) / 9;
+  return n;
+}
+function fetchLowMesh(meshId) {
+  let p = meshLowFetches.get(meshId);
+  if (p) return p;
+  p = fetch(`/mesh/${meshId}?fmt=${MESH_FORMAT}&lod=low`)
+    .then((res) => (res.ok ? res.json() : null))
+    .catch(() => null)
+    .then((data) => {
+      meshLowFetches.delete(meshId);
+      const high = meshAssetCache.get(meshId);
+      // Rigged assets follow their wearer's skeleton and stay full detail; an
+      // asset whose "low" LOD saves little is not worth a second geometry.
+      if (!data || !data.faces || data.skin ||
+          (high && (data.faces.length !== high.faces.length || meshDataTris(data) > meshDataTris(high) * 0.7))) {
+        meshLowUseless.add(meshId);
+        return null;
+      }
+      meshAssetLowCache.set(meshId, data);
+      return data;
+    });
+  meshLowFetches.set(meshId, p);
+  return p;
+}
+function swapMeshLodGeometry(mesh, data, lod) {
+  const ud = mesh.userData;
+  const matCount = Array.isArray(mesh.material) ? mesh.material.length : 1;
+  if (data.faces.length !== matCount) { meshLowUseless.add(ud._meshId); return; }
+  const token = Symbol('mesh-lod');
+  ud._meshLodToken = token;
+  ud._meshLodPending = true;
+  requestStaticMeshGeometry(data, ud._scale || [1, 1, 1]).then((geo) => {
+    if (ud._meshLodToken === token) ud._meshLodPending = false;
+    if (!geo) return;
+    if (ud._meshLodToken !== token || objectMeshes.get(ud._localId) !== mesh ||
+        ud._riggedMesh || ud._animRig || ud._animRigPending) {
+      disposeGeometry(geo);
+      return;
+    }
+    const old = mesh.geometry;
+    mesh.geometry = geo;
+    disposeGeometry(old);
+    if (ud._meshLod === 'low' && lod === 'high') meshLodStats.low--;
+    if (ud._meshLod !== 'low' && lod === 'low') meshLodStats.low++;
+    ud._meshLod = lod;
+    meshLodStats.swaps++;
+    if (lod === 'high') { try { queueGeometryBVH(geo); } catch {} }
+    updateSpatialHash(ud._localId);
+  }).catch(() => { if (ud._meshLodToken === token) ud._meshLodPending = false; });
+}
+function updateMeshAssetLod(mesh, dist) {
+  const ud = mesh.userData;
+  const meshId = ud._meshId;
+  if (!meshId || ud._meshLodPending || ud._riggedHost || ud._riggedMesh || ud._animRig || ud._animRigPending) return;
+  // Still on its placeholder or mid-build (empty geometry): nothing to swap yet.
+  if (ud._deferredMeshAsset || !(mesh.geometry?.attributes?.position?.count > 0)) return;
+  const cur = ud._meshLod || 'high';
+  const want = cur === 'high' ? (dist > MESH_LOD_FAR ? 'low' : 'high') : (dist < MESH_LOD_NEAR ? 'high' : 'low');
+  if (want === cur) return;
+  if (want === 'high') {
+    const high = meshAssetCache.get(meshId);
+    if (high) swapMeshLodGeometry(mesh, high, 'high');
+    return;
+  }
+  if (meshLowUseless.has(meshId)) return;
+  const low = meshAssetLowCache.get(meshId);
+  if (low) { swapMeshLodGeometry(mesh, low, 'low'); return; }
+  if (!meshLowFetches.has(meshId) && meshLowFetches.size >= MESH_LOD_MAX_INFLIGHT) return;
+  // Next cull pass picks the cached data up; no callback fan-out here.
+  fetchLowMesh(meshId);
+}
 // Session-cumulative asset download accounting (mesh + sculpt share a counter).
 let meshIssued = 0, meshSettled = 0;
 const MESH_ASSET_LOAD_DISTANCE = 96;
@@ -4096,7 +4201,8 @@ let meshBuildWorker = null;
 if (typeof Worker !== 'undefined') {
   try {
     meshBuildWorker = new Worker('./assets/mesh_worker.js', { type: 'module' });
-    meshBuildWorker.onmessage = ({ data }) => {
+    meshBuildWorker.onmessage = (ev) => offFrame('meshWorker', () => onMeshWorkerMessage(ev));
+    const onMeshWorkerMessage = ({ data }) => {
       const job = meshWorkerPending.get(data.id);
       if (!job) return;
       meshWorkerPending.delete(data.id);
@@ -4220,7 +4326,8 @@ if (typeof Worker !== 'undefined') {
     } catch { w = null; }
     if (!w) continue;
     w._stat = { jobs: 0, busy: 0, pct: 0 };
-    w.onmessage = ({ data }) => {
+    w.onmessage = (ev) => offFrame('sculptWorker', () => onGeoWorkerMessage(ev));
+    const onGeoWorkerMessage = ({ data }) => {
       const sjob = sculptWorkerPending.get(data.id);
       if (sjob) {
         sculptWorkerPending.delete(data.id);
@@ -4631,6 +4738,11 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
   }
   targetMesh.userData._riggedHost = host;
   targetMesh.userData._isMeshAsset = true;
+  // A full re-dress builds from the high-LOD data: forget any LOD swap.
+  if (targetMesh.userData._meshLod === 'low') meshLodStats.low--;
+  targetMesh.userData._meshLod = 'high';
+  targetMesh.userData._meshLodToken = null;
+  targetMesh.userData._meshLodPending = false;
 }
 
 // Re-skin (or un-skin) a mesh object when what it is attached to changes:
@@ -4683,7 +4795,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = [], sourcePos = 
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
       })
-      .then(meshData => {
+      .then(meshData => offFrame('meshDress', () => {
         meshAssetCache.set(meshId, meshData);
         const waiting = pendingMeshFetches.get(meshId) || [];
         pendingMeshFetches.delete(meshId); meshSettled++; updateHudStats();
@@ -4720,7 +4832,7 @@ function applyMeshAssetToMesh(mesh, meshId, scale, textureIds = [], sourcePos = 
             });
           }
         }
-      })
+      }))
       .catch(err => {
         pendingMeshFetches.delete(meshId); meshSettled++; updateHudStats();
       });
@@ -9160,8 +9272,29 @@ function isTypingTarget(el) {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
 }
 
+// Input-lag probe: how long from the key event being created by the browser to
+// the first frame that actually moves the avatar, and how long the event sat
+// in the queue before our handler ran (main thread busy). Reported to the
+// bridge log as `inputLag` whenever it exceeds 150ms, plus any long task
+// (>150ms) the page itself sees, so a "moves after 5s" report has numbers.
+let _inputLagT0 = 0, _inputQueueMs = 0;
+try {
+  new PerformanceObserver((list) => {
+    for (const en of list.getEntries()) {
+      if (en.duration > 150) send({ type: 'diag', text: JSON.stringify({ longTask: Math.round(en.duration), at: Math.round(en.startTime) }) });
+    }
+  }).observe({ entryTypes: ['longtask'] });
+} catch {}
+function noteMoveKeyDown(e) {
+  if (_inputLagT0 && performance.now() - _inputLagT0 < 10000) return;
+  if (['ArrowUp', 'ArrowDown', 'KeyW', 'KeyS'].includes(e.code)) {
+    _inputLagT0 = e.timeStamp || performance.now();
+    _inputQueueMs = performance.now() - _inputLagT0;
+  }
+}
 let lastEscTime = 0;
 window.addEventListener('keydown', (e) => {
+  noteMoveKeyDown(e);
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyE') {
     window.craftEditor?.open(selectedLocalId);   // ui/editor.js: edit the hovered object
     e.preventDefault();
@@ -10132,6 +10265,26 @@ function recordPerf(name, started) {
 function resetPerfPeaks() {
   for (const k in perfPeak) perfPeak[k] = 0;
   perfPeakOther = 0;
+  takeOffFrameMs();   // start the next HUD tick's off-frame ledger from zero
+}
+// Off-frame ledger: main-thread work that runs BETWEEN animation frames
+// (socket parsing, fetch/worker callbacks building geometry, idle BVH
+// builds) and so lands in "other" instead of any phase. Summed per HUD tick
+// and reported next to `other` on red frames, so that bucket has names.
+const offFrameMs = { ws: 0, meshDress: 0, meshWorker: 0, sculptWorker: 0, bvh: 0 };
+let _offBvhBase = 0, _offWsBase = 0;
+function offFrame(name, fn) {
+  const t0 = performance.now();
+  try { return fn(); } finally { offFrameMs[name] += performance.now() - t0; }
+}
+function takeOffFrameMs() {
+  try {
+    offFrameMs.bvh = (bvhBuildStats.buildMs || 0) - _offBvhBase; _offBvhBase = bvhBuildStats.buildMs || 0;
+    const ws = bridge.recvMs || 0; offFrameMs.ws = ws - _offWsBase; _offWsBase = ws;
+  } catch {}
+  const out = {};
+  for (const k in offFrameMs) { if (offFrameMs[k] >= 1) out[k] = Math.round(offFrameMs[k]); offFrameMs[k] = 0; }
+  return out;
 }
 // Adaptive shed: when frames run hot, deferrable work is skipped to protect
 // input responsiveness (mouse look, keys) -- the load light must stay out of
@@ -10151,13 +10304,13 @@ let lastDrawCalls = 0;
 // After 5 s below ~4 fps: first drop a >1x resolution to 1x, then shrink the
 // draw distance by a quarter per step (10 s apart) down to AUTO_DD_FLOOR.
 // Never raises anything back -- the user stays in charge of that.
-const AUTO_DD_FLOOR = 64;
+const AUTO_DD_FLOOR = 32;
 let autoGuardLowT = 0, autoGuardCooldown = 0;
 function autoReduceLoad(dt) {
   if (!loggedIn) { autoGuardLowT = 0; return; }
   autoGuardCooldown = Math.max(0, autoGuardCooldown - dt);
-  if (loadAvgMs > 250) autoGuardLowT += dt; else autoGuardLowT = 0;
-  if (autoGuardLowT < 5 || autoGuardCooldown > 0) return;
+  if (loadAvgMs > 100) autoGuardLowT += dt; else autoGuardLowT = 0;
+  if (autoGuardLowT < 3 || autoGuardCooldown > 0) return;
   const fixed = fixedPixelRatio();
   if (fixed != null && fixed > 1) {
     resolutionChoice = '1';
@@ -10167,7 +10320,7 @@ function autoReduceLoad(dt) {
     applyResolutionChoice();
     addChatLine('System', 'Very slow frames: resolution lowered to 1x.');
   } else if (DRAW_DISTANCE > AUTO_DD_FLOOR) {
-    const next = Math.max(AUTO_DD_FLOOR, Math.round(DRAW_DISTANCE * 0.75));
+    const next = Math.max(AUTO_DD_FLOOR, Math.round(DRAW_DISTANCE * 0.7));
     drawDistanceInput.value = String(next);
     sendDrawDistance();
     addChatLine('System', `Very slow frames: draw distance lowered to ${next}m (raise it again in the HUD if you want).`);
@@ -10175,7 +10328,7 @@ function autoReduceLoad(dt) {
     return;
   }
   autoGuardLowT = 0;
-  autoGuardCooldown = 10;
+  autoGuardCooldown = 6;
 }
 
 function updateShedLevel(dt) {
@@ -10233,6 +10386,22 @@ function updateShedLevel(dt) {
 // call, so duplicating it here would only cost CPU without changing what
 // actually gets drawn.
 let cullKeys = null, cullCursor = 0, _cullManaged = 0, _cullTiny = 0;
+const _lodWorldPos = new THREE.Vector3();
+// Triangle budget: past TRI_BUDGET drawn triangles the screen-size gate below
+// tightens (tinyPxScale up to 24x: hide anything under ~48px across) until the
+// frame fits again, and relaxes slowly once well under. Smallest-on-screen
+// first, so it trims clutter, not the building you are looking at.
+// ?triBudget=<millions> overrides; 0 disables.
+const TRI_BUDGET = (() => {
+  const v = parseFloat(new URLSearchParams(location.search).get('triBudget'));
+  return Number.isFinite(v) ? v * 1e6 : 1.5e6;
+})();
+let tinyPxScale = 1;
+function updateTriBudget(tris) {
+  if (!(TRI_BUDGET > 0)) { tinyPxScale = 1; return; }
+  if (tris > TRI_BUDGET) tinyPxScale = Math.min(24, tinyPxScale * 1.12);
+  else if (tris < TRI_BUDGET * 0.7) tinyPxScale = Math.max(1, tinyPxScale / 1.03);
+}
 function updatePrimCulling() {
   // Chunked pass state lives outside: a full sweep over 11k+ objects must
   // never hold the main thread past UI_YIELD_MS. Keys are snapshotted at pass
@@ -10283,6 +10452,8 @@ function updatePrimCulling() {
     if (st?.parentId && st.parentId !== 0) {
       mesh.visible = true;
       pokeMeshTextureUpgrades(mesh);
+      // Linkset children are most of a build's mesh (walls, roofs, props).
+      if (mesh.userData._isMeshAsset) updateMeshAssetLod(mesh, mesh.getWorldPosition(_lodWorldPos).distanceTo(playerPos));
       continue;
     }
     managed++;
@@ -10337,7 +10508,7 @@ function updatePrimCulling() {
       if (radius > 0 && dist > 1) {
         const px = estimateScreenPx(radius, dist, window.innerHeight, camera.fov);
         const prev = mesh.userData._tinyVisible !== false;
-        const now = tinyVisibility(prev, px);
+        const now = tinyVisibility(prev, px, tinyPxScale);
         mesh.userData._tinyVisible = now;
         if (!now) { tinyCulled++; vis = false; }
       }
@@ -10354,7 +10525,10 @@ function updatePrimCulling() {
       applyMeshAssetToMesh(mesh, deferredAsset.meshId, deferredAsset.scale,
                            deferredAsset.textureIds, mesh.position, false);
     }
-    if (mesh.userData._isMeshAsset || mesh.userData._meshId) continue;
+    if (mesh.userData._isMeshAsset || mesh.userData._meshId) {
+      if (mesh.userData._isMeshAsset) updateMeshAssetLod(mesh, dist);
+      continue;
+    }
     if (mesh.userData._volume) continue;   // swept geometry, not a stock shape
     const shape = mesh.userData._shape;
     const wantDetail = dist <= LOD_DISTANCE ? 'high' : 'low';
@@ -10910,7 +11084,10 @@ function animate() {
   // than the sim's (70% speed at 14 fps), fell behind and got yanked forward
   // by the drift snap, then back -- the "keeps pushing me back" walk. 0.1
   // still guards against a long hitch teleporting through walls.
-  const dt = Math.min(clock.getDelta(), 0.1);
+  // 0.25 not 0.1: at 4-8 fps a 0.1 cap made local movement run in slow motion
+  // (a third of the speed the sim moves us), so the prediction fell behind and
+  // the sim kept snapping us back.
+  const dt = Math.min(clock.getDelta(), 0.25);
   // Sea state: the shader animates its normals off this clock.
   waterTime += dt;
   waterUniforms.uTime.value = waterTime;
@@ -11099,6 +11276,11 @@ function animate() {
       coll = UNCOLLIDED;
     }
     playerPos.add(coll.move);
+    if (_inputLagT0 && coll.move.lengthSq() > 0) {
+      const total = performance.now() - _inputLagT0;
+      if (total > 150) send({ type: 'diag', text: JSON.stringify({ inputLag: { totalMs: Math.round(total), queueMs: Math.round(_inputQueueMs), frameDt: +dt.toFixed(3), shed: shedLevel, blockedRecently: performance.now() - lastCollisionBlockT < 2000 } }) });
+      _inputLagT0 = 0;
+    }
     // Blocked-push detection for the server snap below: when the wall slide
     // eats most of the requested move we are pushing into a wall, and the
     // sim's differently-slid copy must not yank us back through the approach.
@@ -11107,7 +11289,11 @@ function animate() {
     {
       const want = Math.hypot(move.x, move.z);
       const got = Math.hypot(coll.move.x, coll.move.z);
-      if (want > 1e-4 && got < want * 0.35) lastCollisionBlockT = performance.now();
+      if (want > 1e-4 && got < want * 0.35) {
+        lastCollisionBlockT = performance.now();
+        lastBlockLid = coll.blockerLid ?? null;
+        lastBlockDirX = move.x / want; lastBlockDirZ = move.z / want;
+      }
     }
     const AVATAR_HALF_HEIGHT = 0.8;
     let groundY = terrainHeightAt(playerPos.x, -playerPos.z) + AVATAR_HALF_HEIGHT;
@@ -11178,7 +11364,10 @@ function animate() {
     } else if (flying || verticalVel !== 0) {
       selfDisplayPos.copy(playerPos);
     } else {
-      selfDisplayPos.lerp(playerPos, 1 - Math.exp(-dt * 12));
+      // Horizontal follows input exactly (any smoothing there reads as input
+      // lag); only height is damped, which is where the server jitter lives.
+      selfDisplayPos.x = playerPos.x; selfDisplayPos.z = playerPos.z;
+      selfDisplayPos.y += (playerPos.y - selfDisplayPos.y) * (1 - Math.exp(-dt * 12));
     }
     // While seated the sim owns our facing (sit rotation); rendering the
     // stale walk yaw instead is the 90°-off sit. Standing/flying keep yaw.
@@ -11221,7 +11410,10 @@ function animate() {
       smoothLook.copy(lookTarget);
       smoothLookInit = true;
     } else {
-      smoothLook.lerp(lookTarget, 1 - Math.exp(-dt * 8));
+      // X/Z track the avatar with no lag so the camera never trails a move
+      // or stop; Y keeps its damping against sub-cm jitter.
+      smoothLook.x = lookTarget.x; smoothLook.z = lookTarget.z;
+      smoothLook.y += (lookTarget.y - smoothLook.y) * (1 - Math.exp(-dt * 8));
     }
     if (cameraMode === 'front') {
       // Camera in front of the avatar looking back at their face -- fixed to
@@ -11377,6 +11569,7 @@ function animate() {
   perfStarted = performance.now();
   renderer.render(scene, camera);
   lastDrawCalls = renderer.info.render.calls;
+  updateTriBudget(renderer.info.render.triangles);
   recordPerf('render', perfStarted);
   try { if (gpuTimer) gpuTimer.endFrame(); } catch {}
   // Both of these call gl.readPixels, which stalls the pipeline until the GPU

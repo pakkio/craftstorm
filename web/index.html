@@ -635,9 +635,17 @@
        shipped, which is exactly how a v2.0.13 banner came to be read off
        lines all labelled app.js?v=2.0.10. It is also the only defence left
        if a caching proxy is ever put in front of the bridge. -->
-  <script type="module" src="ui/windows.js?v=2.1.0"></script>
-  <script type="module" src="ui/inventory.js?v=2.1.0"></script>
-  <script type="module" src="ui/editor.js?v=2.1.0"></script>
-  <script type="module" src="app.js?v=2.1.0"></script>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "./vendor/three.module.js",
+      "three-mesh-bvh": "./vendor/three-mesh-bvh.module.js"
+    }
+  }
+  </script>
+  <script type="module" src="ui/windows.js?v=2.2.0"></script>
+  <script type="module" src="ui/inventory.js?v=2.2.0"></script>
+  <script type="module" src="ui/editor.js?v=2.2.0"></script>
+  <script type="module" src="app.js?v=2.2.0"></script>
 </body>
 </html>

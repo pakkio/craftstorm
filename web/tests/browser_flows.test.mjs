@@ -11,6 +11,7 @@ import { triCountOf, isHeavyGeometry, filterPickRoots, distSqToSphere } from '..
 import { buildTextureUrl } from '../assets/texture_format.js';
 import { createTextureBlobStore, textureBlobKey } from '../assets/idb_texture_store.js';
 import { buildBVH, raycastBVH, getGeometryBVH, intersectObjectsAccelerated, stats as bvhStats, resetStats as bvhResetStats } from '../assets/bvh.js';
+import { MeshBVH } from '../vendor/three-mesh-bvh.module.js';
 import { BenchRecorder, formatBenchSummary, BENCH_DEFAULT_SECONDS, BENCH_WARMUP_MS } from '../assets/benchmark.js';
 import { spinStep, isSpinning, OMEGA_MIN_MAG_SQ } from '../assets/object_spin.js';
 import { texAnimFrame, isTexAnimActive, texAnimFaceIndices } from '../assets/texture_anim.js';
@@ -19,10 +20,18 @@ import { createAnimTarget, reconcileTracks, jointContributors, trackStatus, targ
 import { sculptGridResolution } from '../assets/sculpt_grid.js';
 
 const asDataModule = (source) => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
-const threeModule = asDataModule(fs.readFileSync(new URL('../vendor/three.module.js', import.meta.url), 'utf8'));
+// three r186 ships split (three.module.js re-exports ./three.core.js) and the
+// vendored three-mesh-bvh bundle imports bare 'three': inline both so the
+// data-URL collision module below has no relative or bare imports left.
+const threeCoreModule = asDataModule(fs.readFileSync(new URL('../vendor/three.core.js', import.meta.url), 'utf8'));
+const threeModule = asDataModule(fs.readFileSync(new URL('../vendor/three.module.js', import.meta.url), 'utf8')
+  .replaceAll(`from './three.core.js'`, `from '${threeCoreModule}'`));
+const bvhVendorModule = asDataModule(fs.readFileSync(new URL('../vendor/three-mesh-bvh.module.js', import.meta.url), 'utf8')
+  .replace(`} from 'three';`, `} from '${threeModule}';`));
 const spatialHashModule = asDataModule(fs.readFileSync(new URL('../spatial_hash.js', import.meta.url), 'utf8'));
 const bvhModule = asDataModule(fs.readFileSync(new URL('../assets/bvh.js', import.meta.url), 'utf8')
-  .replace('../vendor/three.module.js', threeModule));
+  .replace(`'../vendor/three.module.js'`, `'${threeModule}'`)
+  .replace(`'../vendor/three-mesh-bvh.module.js'`, `'${bvhVendorModule}'`));
 const collisionSource = fs.readFileSync(new URL('../collision.js', import.meta.url), 'utf8')
   .replace('./vendor/three.module.js', threeModule)
   .replace('./spatial_hash.js', spatialHashModule)
@@ -264,20 +273,8 @@ test('bvh core agrees with brute force on random tri soup', () => {
   for (let i = 0; i < positions.length; i++) positions[i] = rand() * 4 - 2;
   const geo = { attributes: { position: { array: positions } }, index: null };
   const bvh = buildBVH(geo, { maxLeafTris: 4 });
-  assert.ok(bvh && bvh.triCount > 0);
-  // Every valid triangle must be reachable through the leaves exactly once.
-  let leafTris = 0;
-  const seen = new Set();
-  const stack = [0];
-  while (stack.length) {
-    const n = stack.pop();
-    if (bvh.left[n] === -1) {
-      leafTris += bvh.count[n];
-      for (let i = 0; i < bvh.count[n]; i++) seen.add(bvh.order[bvh.start[n] + i]);
-    } else stack.push(bvh.left[n], bvh.right[n]);
-  }
-  assert.equal(leafTris, bvh.triCount);
-  assert.equal(seen.size, bvh.triCount);
+  assert.ok(bvh instanceof MeshBVH);
+  assert.ok(bvh.triCount > 0);
   for (let r = 0; r < 40; r++) {
     const ox = rand() * 10 - 5, oy = rand() * 10 - 5, oz = rand() * 10 - 5;
     let dx = rand() - 0.5, dy = rand() - 0.5, dz = rand() - 0.5;

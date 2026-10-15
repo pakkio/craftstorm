@@ -3,7 +3,8 @@ import test from 'node:test';
 import * as THREE from '../vendor/three.module.js';
 import { BridgeClient } from '../runtime/bridge_client.js';
 import { VoiceClient } from '../voice/voice_client.js';
-import { intersectObjectsAccelerated, peekGeometryBVH, queueGeometryBVH, bvhBuildStats } from '../assets/bvh.js';
+import { intersectObjectsAccelerated, peekGeometryBVH, queueGeometryBVH, bvhBuildStats, buildBVH } from '../assets/bvh.js';
+import { MeshBVH } from '../vendor/three-mesh-bvh.module.js';
 
 class FakeSocket {
   static OPEN = 1;
@@ -77,6 +78,23 @@ test('heavy sphere at scale 0.05 hits identically via BVH and three.js', () => {
   const accelerated = intersectObjectsAccelerated(ray, [mesh], false);
   assert.equal(accelerated.length, expected.length);
   assert.ok(Math.abs(accelerated[0].distance - expected[0].distance) < 1e-3);
+});
+
+// Worker protocol: bvh_worker.js posts MeshBVH.serialize() and bvh.js
+// deserializes onto the live geometry. Prove the round-trip keeps hits.
+test('MeshBVH serialize/deserialize round-trip keeps raycast hits', () => {
+  const geo = new THREE.SphereGeometry(1, 16, 12);
+  const bvh = buildBVH(geo);
+  assert.ok(bvh instanceof MeshBVH);
+  const serialized = MeshBVH.serialize(bvh);
+  const back = MeshBVH.deserialize(serialized, geo, { setIndex: false });
+  assert.ok(back instanceof MeshBVH);
+  const ray = new THREE.Ray(new THREE.Vector3(0, 0, 5), new THREE.Vector3(0, 0, -1));
+  const a = bvh.raycast(ray, THREE.DoubleSide, 0, 10);
+  const c = back.raycast(ray, THREE.DoubleSide, 0, 10);
+  assert.ok(a.length > 0);
+  assert.equal(c.length, a.length);
+  assert.ok(Math.abs(c[0].distance - a[0].distance) < 1e-6);
 });
 
 test('unbuilt heavy geometry falls back until the queued build lands', async () => {

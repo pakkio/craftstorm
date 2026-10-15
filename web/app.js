@@ -33,7 +33,7 @@ import { slAffineToThree } from './assets/anim_frame.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.1.0 (2026-10-15) - animesh stands upright and is drawn with a skinned silhouette; ground no longer turns black; GPU timer actually measures; HUD rebuilt as labelled rows in a framed view';
+const APP_BUILD = 'v2.2.0 (2026-10-15) - three r186 + three-mesh-bvh MeshBVH (custom flat BVH retired); instancing stays dense, BVH builds stay in bvh_worker.js';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin

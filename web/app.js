@@ -9899,7 +9899,7 @@ async function runPerfProbe() {
   let verdict;
   if (software) {
     verdict = `SOFTWARE rendering (${gpuName}): the GPU is not used. Turn on hardware acceleration in the browser / check chrome://gpu.`;
-  } else if (base.fps >= 30) {
+  } else if (base.fps >= 30 && base.p95 <= 40 && !shedLevel) {
     verdict = `${base.fps} fps here — already at target.`;
   } else if (resGain >= 1.25) {
     verdict = `GPU pixel-bound: ${r1(resGain)}x faster at lower resolution. Pick a lower Resolution, or reload with ?noaa.`;
@@ -9915,6 +9915,10 @@ async function runPerfProbe() {
     if (top && base.phases[top] > base.ms * 0.25) verdict = `CPU-bound in "${top}": ${base.phases[top]}ms of ${base.ms}ms per frame.`;
     else verdict = `Main thread busy outside the frame phases: ${base.otherMs}ms of ${base.ms}ms unaccounted (GC, network messages, decoding).`;
   }
+  // Shedding skips animation, picking and culling work, so the measured frame
+  // is lighter than the scene really is; say so instead of a clean bill.
+  if (shedLevel) verdict += ` (load shedding ${shedLevel} active — the full scene costs more than this)`;
+  if (base.p95 > 40) verdict += ` Stutter: 1 frame in 20 takes ${base.p95}ms.`;
   rep.verdict = verdict;
   const summary = `Perf: ${base.fps} fps (${base.ms}ms, p95 ${base.p95}) | low-res ${lowRes.fps} | no objects ${noObjects.fps} | `
     + `draws ${base.draws}, ${base.ktris}k tris, render ${base.renderMs}ms, gpu ${base.gpuMs ?? 'n/a'}ms, other ${base.otherMs}ms`;

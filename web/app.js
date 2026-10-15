@@ -34,7 +34,7 @@ import { createStaticBatcher } from './assets/static_batch.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.1 (2026-10-15) - static batches are region-wide per material and sized to their content (was 64m cells with a 4096-vertex floor: 408 batches, 2.6M reserved vertices on a 2k-object parcel); batch memory in the perf report';
+const APP_BUILD = 'v2.4.2 (2026-10-15) - other avatars and NPCs stand on the floor (dropped the extra 0.8m that sank them)';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -3033,7 +3033,11 @@ function placeAvatarOrPrim(mesh, isAvatar, simPos, simRot, seat) {
   const pos = simToThree(simPos);
   let rotDone = false;
   if (seat) rotDone = resolveSeatRelative(seat, simRot, pos, mesh.quaternion);
-  if (isAvatar) pos.y -= 0.8;
+  // No height offset: the sim's agent position is what selfAvatarMesh is
+  // drawn at too (playerPos = server pos, see the self branch of animate),
+  // and both use the same body. The old `pos.y -= 0.8` here put every other
+  // avatar -- NPCs included -- 0.8m lower than the same position drawn for
+  // ourselves, i.e. sunk into the floor.
   mesh.position.copy(pos);
   if (simRot && !rotDone) mesh.quaternion.set(simRot[0], simRot[2], -simRot[1], simRot[3]);
   if (isAvatar && simRot) mesh.quaternion.multiply(AVATAR_FACING_FIX);

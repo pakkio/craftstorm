@@ -1059,6 +1059,26 @@ let selfSitting = false;
 // seated instead of the stale walk yaw (that stomp is the 90°-off sit).
 const _seatWorldQ = new THREE.Quaternion();
 const _sitRelQ = new THREE.Quaternion();
+const _seatWorldP = new THREE.Vector3();
+
+// A seated avatar's pos/rot arrive relative to its seat prim. Resolve them
+// through the seat's world position and rotation only: an instanced seat is a
+// unit-box proxy whose real size lives in mesh.scale, so localToWorld would
+// stretch the sit offset by the prim's size. Writes into outPos / outQuat
+// (outQuat skipped when null or no rot); outPos holds the raw sim pos in
+// three.js axes on entry.
+function resolveSeatRelative(seat, simRot, outPos, outQuat) {
+  seat.updateWorldMatrix(true, false);
+  seat.getWorldQuaternion(_seatWorldQ);
+  seat.getWorldPosition(_seatWorldP);
+  outPos.applyQuaternion(_seatWorldQ).add(_seatWorldP);
+  if (outQuat && simRot) {
+    _sitRelQ.set(simRot[0], simRot[2], -simRot[1], simRot[3]);
+    outQuat.copy(_seatWorldQ).multiply(_sitRelQ);
+    return true;
+  }
+  return false;
+}
 const selfSitQuat = new THREE.Quaternion();
 let haveSelfSitQuat = false;
 // Only a gross desync (teleport, region cross) justifies yanking the camera.
@@ -2869,16 +2889,36 @@ function prepareParentForChildren(parentLocalId, parentMesh) {
   if (parentMesh && parentMesh.userData._instanceKey) unInstance(parentLocalId, parentMesh);
 }
 
+// World placement for a prim or avatar from its sim pos/rot. `seat` is the
+// seat mesh for a seated avatar (pos/rot seat-relative), else null.
+function placeAvatarOrPrim(mesh, isAvatar, simPos, simRot, seat) {
+  const pos = simToThree(simPos);
+  let rotDone = false;
+  if (seat) rotDone = resolveSeatRelative(seat, simRot, pos, mesh.quaternion);
+  if (isAvatar) pos.y -= 0.8;
+  mesh.position.copy(pos);
+  if (simRot && !rotDone) mesh.quaternion.set(simRot[0], simRot[2], -simRot[1], simRot[3]);
+}
+
 function reconcileChildren(parentLocalId) {
   const kids = pendingChildren.get(parentLocalId);
   if (!kids) return;
   const parentMesh = avatarMeshForLocalId(parentLocalId);
   if (!parentMesh) return;
-  prepareParentForChildren(parentLocalId, parentMesh);
   const parentIsAvatar = isAvatarLocalId(parentLocalId);
   for (const childId of kids) {
     const childMesh = objectMeshes.get(childId);
     if (!childMesh) continue;
+    const childSt = objectState.get(childId);
+    if (childSt && childSt.isAvatar) {
+      // Avatar that sat down before its seat streamed in: it was placed at
+      // the raw seat-relative offset; resolve it now that the seat exists.
+      if (childSt.parentId === parentLocalId && childSt.pos) {
+        placeAvatarOrPrim(childMesh, true, childSt.pos, childSt.rot, parentMesh);
+      }
+      continue;
+    }
+    prepareParentForChildren(parentLocalId, parentMesh);
     if (parentIsAvatar) attachToAvatar(childId, childMesh, parentLocalId, parentMesh, objectState.get(childId)?.attachPoint || 0);
     else if (childMesh.parent !== parentMesh) parentMesh.add(childMesh);
   }
@@ -6056,17 +6096,10 @@ function upsertObject(msg) {
     if (selfSitting) {
       const seat = objectMeshes.get(msg.parentId);
       if (seat) {
-        seat.updateWorldMatrix(true, false);
-        serverPos = seat.localToWorld(serverPos);
         // Same frame problem as position had: the sit rotation is
         // seat-relative too. Compose it now; the frame loop renders it while
         // seated (see selfAvatarMesh facing below).
-        if (msg.rot) {
-          _sitRelQ.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
-          seat.getWorldQuaternion(_seatWorldQ);
-          selfSitQuat.copy(_seatWorldQ).multiply(_sitRelQ);
-          haveSelfSitQuat = true;
-        }
+        if (resolveSeatRelative(seat, msg.rot, serverPos, selfSitQuat)) haveSelfSitQuat = true;
       } else {
         haveSelfSitQuat = false;
       }
@@ -6324,9 +6357,13 @@ function upsertObject(msg) {
     if (msg.text) applyTextToMesh(mesh, msg.text, msg.scale);
   }
 
-  // Parenting for linked sets / seated avatars / attachments
+  // Parenting for linked sets / attachments. A seated avatar is never put
+  // under its seat in the scene graph: its placement below resolves the
+  // seat-relative pos/rot to world, and nesting it as well applied the seat
+  // transform twice (NPCs sitting near a chair rendered off somewhere else,
+  // standing, with the name tag left floating over the empty seat).
   const parentMeshNow = msg.parentId ? avatarMeshForLocalId(msg.parentId) : null;
-  if (parentMeshNow) prepareParentForChildren(msg.parentId, parentMeshNow);
+  if (parentMeshNow && !isAvatar) prepareParentForChildren(msg.parentId, parentMeshNow);
 
   // A prim built while wireframe is on has to be born wireframed; the
   // scene-wide traverse in toggleWireframe only ever saw what already existed.
@@ -6343,7 +6380,7 @@ function upsertObject(msg) {
   if (parentMeshNow && !isAvatar && isAvatarLocalId(msg.parentId)) {
     attachToAvatar(msg.localId, mesh, msg.parentId, parentMeshNow, msg.attachPoint || 0);
   } else {
-    const desiredParent = parentMeshNow || scene;
+    const desiredParent = (!isAvatar && parentMeshNow) || scene;
     if (mesh.parent !== desiredParent) desiredParent.add(mesh);
   }
   if (msg.parentId && !parentMeshNow) {
@@ -6356,22 +6393,7 @@ function upsertObject(msg) {
   // seat-relative quaternion applied as world facing is off by the seat's own
   // yaw — typically a chair turned 90° to its table.
   const seatedParent = (isAvatar && msg.parentId) ? objectMeshes.get(msg.parentId) : null;
-  if (seatedParent) seatedParent.updateWorldMatrix(true, false);
-  const pos = simToThree(msg.pos);
-  if (seatedParent) seatedParent.localToWorld(pos); // seat-relative -> world
-  if (isAvatar) {
-    pos.y -= 0.8;
-  }
-  mesh.position.copy(pos);
-  if (msg.rot) {
-    if (seatedParent) {
-      _sitRelQ.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
-      seatedParent.getWorldQuaternion(_seatWorldQ);
-      mesh.quaternion.copy(_seatWorldQ).multiply(_sitRelQ);
-    } else {
-      mesh.quaternion.set(msg.rot[0], msg.rot[2], -msg.rot[1], msg.rot[3]);
-    }
-  }
+  placeAvatarOrPrim(mesh, isAvatar, msg.pos, msg.rot, seatedParent);
   updateInstancedPlacement(msg.localId, mesh, msg.pos);
 
   // Particles attachment
@@ -6439,6 +6461,7 @@ function upsertObject(msg) {
     light: msg.light,
     flexible: msg.flexible
     ,pos: msg.pos
+    ,rot: msg.rot || prev?.rot
     // llTargetOmega angular velocity (rad/s, object-local). Absent key keeps
     // whatever the object had: terse/partial updates don't carry it.
     ,omega: msg.omega !== undefined ? msg.omega : prev?.omega

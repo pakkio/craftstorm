@@ -9875,6 +9875,7 @@ async function runPerfProbe() {
   try {
     addChatLine('System', `Perf probe 1/3: measuring as is${gpuName ? ` on ${gpuName}` : ''} (≈3s, keep the view still)…`);
     rep.base = await measure('base');
+    rep.draws = drawCallCensus();
     const lowRatio = Math.max(0.25, Math.round(startRatio * 0.6 * 20) / 20);
     addChatLine('System', `Perf probe 2/3: resolution ${startRatio} → ${lowRatio}…`);
     setRatio(lowRatio);
@@ -9922,6 +9923,10 @@ async function runPerfProbe() {
   rep.verdict = verdict;
   const summary = `Perf: ${base.fps} fps (${base.ms}ms, p95 ${base.p95}) | low-res ${lowRes.fps} | no objects ${noObjects.fps} | `
     + `draws ${base.draws}, ${base.ktris}k tris, render ${base.renderMs}ms, gpu ${base.gpuMs ?? 'n/a'}ms, other ${base.otherMs}ms`;
+  const d = rep.draws;
+  const census = d ? `Draws: ${d.instanced} instanced, ${d.single.prim} prim, ${d.single.sculpt} sculpt, ${d.single.mesh} mesh, `
+    + `${d.avatar + d.skinned} avatar, ${d.single.other} other; ${d.multiMaterialDraws} from ${d.multiMaterialObjs} multi-texture objects, `
+    + `${d.transparent} transparent. Static ${d.staticDraws} → ${d.staticMaterials} if batched by material.` : '';
   console.log('[craftstorm] perf probe', rep);
   lastPerfProbe = rep;
   send({ type: 'diag', text: JSON.stringify({ perfProbe: rep }) });
@@ -9929,7 +9934,51 @@ async function runPerfProbe() {
   // activation has expired); Shift+P copies the kept report on a fresh one.
   const copied = await copyText(JSON.stringify(rep, null, 1));
   addChatLine('System', summary);
+  if (census) addChatLine('System', census);
   addChatLine('System', `Verdict: ${verdict} ${copied ? '(full report copied to clipboard)' : '(clipboard blocked — press Shift+P to copy the report)'}`);
+}
+// What the draw calls of the current view are made of, and how many would be
+// left if everything static that shares a material were drawn together (a
+// BatchedMesh per material). If `batchable` is close to `staticDraws`, the
+// materials are mostly unique and batching would not help much.
+function drawCallCensus() {
+  const out = { total: 0, instanced: 0, avatar: 0, skinned: 0, transparent: 0,
+                multiMaterialObjs: 0, multiMaterialDraws: 0, single: { prim: 0, sculpt: 0, mesh: 0, other: 0 },
+                staticDraws: 0, staticMaterials: 0 };
+  const staticMats = new Set();
+  const shown = (o) => {
+    for (let p = o; p; p = p.parent) if (!p.visible) return false;
+    return o.layers.test(camera.layers);
+  };
+  scene.traverse((o) => {
+    if (!(o.isMesh || o.isPoints || o.isLine || o.isSprite) || !shown(o)) return;
+    if (o.frustumCulled && !o.isInstancedMesh && o.geometry && !_cullFrustum.intersectsObject(o)) return;
+    if (o.isInstancedMesh) {
+      if (o.count > 0) { out.instanced++; out.total++; }
+      return;
+    }
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    let n = 1;
+    if (Array.isArray(o.material)) {
+      const groups = (o.geometry && o.geometry.groups) || [];
+      n = groups.filter((g) => { const m = o.material[g.materialIndex]; return m && m.visible; }).length || 1;
+      out.multiMaterialObjs++; out.multiMaterialDraws += n;
+    }
+    out.total += n;
+    if (mats.some((m) => m && m.transparent)) out.transparent += n;
+    let owner = o; while (owner && owner.userData._localId == null && owner.parent && owner.parent !== scene) owner = owner.parent;
+    const st = owner && objectState.get(owner.userData._localId);
+    if (o.isSkinnedMesh) { out.skinned += n; return; }
+    if (st && (st.isAvatar || (st.attachPoint || 0) > 0 || isAvatarLocalId(st.parentId))) { out.avatar += n; return; }
+    if (!st) { out.single.other += n; return; }
+    const kind = st.sculptType === 5 ? 'mesh' : (st.sculptType ? 'sculpt' : 'prim');
+    out.single[kind] += n;
+    out.staticDraws += n;
+    if (Array.isArray(o.material)) for (const g of o.geometry.groups || []) { const m = o.material[g.materialIndex]; if (m && m.visible) staticMats.add(m.uuid); }
+    else if (o.material) staticMats.add(o.material.uuid);
+  });
+  out.staticMaterials = staticMats.size;
+  return out;
 }
 let lastPerfProbe = null;
 async function copyLastPerfProbe() {

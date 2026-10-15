@@ -143,7 +143,7 @@ function applyResolutionChoice() {
   renderer.setSize(window.innerWidth, window.innerHeight, false);
 }
 function updateRenderScale(dt, frameMs) {
-  if (fixedPixelRatio() != null) return;
+  if (fixedPixelRatio() != null || perfProbeRunning) return;
   renderScaleCooldown -= dt;
   // Huge hitch (>500ms: the 4000ms freezes): the gradual -0.1 step would need
   // dozens of bad frames to reach the floor. Snap straight to the floor now
@@ -9371,6 +9371,7 @@ window.addEventListener('keydown', (e) => {
     case 'Home': case 'Numpad7': cameraMode = 'front'; break;
     case 'End': case 'Numpad1': cameraMode = 'rear'; break;
     case 'F9': toggleBenchmark(); e.preventDefault(); break;
+    case 'KeyP': if (!e.ctrlKey && !e.metaKey) { if (e.shiftKey) copyLastPerfProbe(); else runPerfProbe(); e.preventDefault(); } break;
   }
 });
 window.addEventListener('keyup', (e) => {
@@ -9815,6 +9816,122 @@ function inspectSelfAvatar() {
   console.log('[craftstorm] self avatar', rep);
   copyText(JSON.stringify(rep, null, 1));
   flashNotice(`Avatar: ${rep.verdict} (copied)`);
+}
+// P: performance probe. Measures the frame three ways -- as is, at a lower
+// resolution, and with every scene object hidden -- and names the bottleneck
+// from the differences: a big gain from fewer pixels means the GPU is
+// fill-bound; a big gain from no objects means the scene itself, split into
+// GPU geometry vs CPU draw-call cost by the GPU timer and the render phase.
+// The adaptive resolution and draw-distance guards pause meanwhile so they
+// cannot change the workload between runs.
+let perfProbeRunning = false;
+async function runPerfProbe() {
+  if (perfProbeRunning) return;
+  perfProbeRunning = true;
+  const WARM_MS = 600, SAMPLE_MS = 2500;
+  const r1 = (v) => (v == null ? null : +Number(v).toFixed(1));
+  const measure = (label) => new Promise((resolve) => {
+    const gaps = [];
+    let last = 0;
+    const t0 = performance.now();
+    const step = (t) => {
+      if (t - t0 >= WARM_MS) { if (last) gaps.push(t - last); last = t; }
+      if (t - t0 < WARM_MS + SAMPLE_MS) { requestAnimationFrame(step); return; }
+      gaps.sort((a, b) => a - b);
+      const ms = gaps.length ? gaps.reduce((s, g) => s + g, 0) / gaps.length : 0;
+      let phaseSum = 0;
+      const phases = {};
+      for (const k in perfStats) { phaseSum += perfStats[k]; if (perfStats[k] >= 0.5) phases[k] = r1(perfStats[k]); }
+      const g = gpuDiagSnapshot();
+      resolve({ label, fps: ms ? r1(1000 / ms) : 0, ms: r1(ms),
+                p95: r1(gaps[Math.floor(gaps.length * 0.95)] || 0),
+                renderMs: r1(perfStats.render), otherMs: r1(Math.max(0, ms - phaseSum)), phases,
+                gpuMs: g.exact ? g.ms : null, draws: renderer.info.render.calls,
+                ktris: Math.round(renderer.info.render.triangles / 1000),
+                pixelRatio: +renderPixelRatio.toFixed(2) });
+    };
+    requestAnimationFrame(step);
+  });
+  const setRatio = (r) => {
+    renderPixelRatio = r;
+    renderer.setPixelRatio(r);
+    renderer.setSize(window.innerWidth, window.innerHeight, false);
+  };
+  let gpuName = '';
+  try {
+    const gl = renderer.getContext();
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    gpuName = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+  } catch {}
+  const software = /swiftshader|llvmpipe|softpipe|basic render|software/i.test(gpuName);
+  // Everything that is not the world itself: kept drawn in the no-objects run.
+  const keep = new Set([ground, water, skyDome, terrainGroup, selfAvatarMesh]);
+  for (const lid of avatarLids) { const m = objectMeshes.get(lid); if (m) keep.add(m); }
+  const hidden = [];
+  const rep = { build: APP_BUILD.split(' - ')[0], gpu: gpuName, software, shedLevel,
+                drawDistance: DRAW_DISTANCE, objects: objectMeshes.size,
+                screen: [window.innerWidth, window.innerHeight] };
+  const startRatio = renderPixelRatio;
+  try {
+    addChatLine('System', `Perf probe 1/3: measuring as is${gpuName ? ` on ${gpuName}` : ''} (≈3s, keep the view still)…`);
+    rep.base = await measure('base');
+    const lowRatio = Math.max(0.25, Math.round(startRatio * 0.6 * 20) / 20);
+    addChatLine('System', `Perf probe 2/3: resolution ${startRatio} → ${lowRatio}…`);
+    setRatio(lowRatio);
+    rep.lowRes = await measure('lowRes');
+    setRatio(startRatio);
+    addChatLine('System', 'Perf probe 3/3: all objects hidden…');
+    // Layers, not .visible: the culling pass rewrites .visible every tick.
+    for (const o of scene.children) {
+      if (o.isLight || o.isSprite || keep.has(o)) continue;
+      o.traverse((c) => { hidden.push([c, c.layers.mask]); c.layers.set(31); });
+    }
+    rep.noObjects = await measure('noObjects');
+  } finally {
+    for (const [c, mask] of hidden) c.layers.mask = mask;
+    if (renderPixelRatio !== startRatio) setRatio(startRatio);
+    perfProbeRunning = false;
+  }
+  const { base, lowRes, noObjects } = rep;
+  const resGain = lowRes.ms ? base.ms / lowRes.ms : 1;
+  const objGain = noObjects.ms ? base.ms / noObjects.ms : 1;
+  rep.resGain = r1(resGain); rep.objGain = r1(objGain);
+  let verdict;
+  if (software) {
+    verdict = `SOFTWARE rendering (${gpuName}): the GPU is not used. Turn on hardware acceleration in the browser / check chrome://gpu.`;
+  } else if (base.fps >= 30) {
+    verdict = `${base.fps} fps here — already at target.`;
+  } else if (resGain >= 1.25) {
+    verdict = `GPU pixel-bound: ${r1(resGain)}x faster at lower resolution. Pick a lower Resolution, or reload with ?noaa.`;
+  } else if (objGain >= 1.4) {
+    if (base.gpuMs != null && base.gpuMs > base.ms * 0.7) {
+      verdict = `GPU geometry-bound: objects cost ${r1(base.ms - noObjects.ms)}ms, GPU ${base.gpuMs}ms for ${base.ktris}k tris. Lower draw distance or ?triBudget=0.8.`;
+    } else {
+      verdict = `CPU draw-call bound: ${base.draws} draws, render ${base.renderMs}ms of ${base.ms}ms, objects cost ${r1(base.ms - noObjects.ms)}ms. Lower draw distance helps now; batching is the real fix.`;
+    }
+  } else {
+    let top = null;
+    for (const k in base.phases) if (k !== 'render' && (!top || base.phases[k] > base.phases[top])) top = k;
+    if (top && base.phases[top] > base.ms * 0.25) verdict = `CPU-bound in "${top}": ${base.phases[top]}ms of ${base.ms}ms per frame.`;
+    else verdict = `Main thread busy outside the frame phases: ${base.otherMs}ms of ${base.ms}ms unaccounted (GC, network messages, decoding).`;
+  }
+  rep.verdict = verdict;
+  const summary = `Perf: ${base.fps} fps (${base.ms}ms, p95 ${base.p95}) | low-res ${lowRes.fps} | no objects ${noObjects.fps} | `
+    + `draws ${base.draws}, ${base.ktris}k tris, render ${base.renderMs}ms, gpu ${base.gpuMs ?? 'n/a'}ms, other ${base.otherMs}ms`;
+  console.log('[craftstorm] perf probe', rep);
+  lastPerfProbe = rep;
+  send({ type: 'diag', text: JSON.stringify({ perfProbe: rep }) });
+  // The clipboard may refuse a write this long after the keypress (the user
+  // activation has expired); Shift+P copies the kept report on a fresh one.
+  const copied = await copyText(JSON.stringify(rep, null, 1));
+  addChatLine('System', summary);
+  addChatLine('System', `Verdict: ${verdict} ${copied ? '(full report copied to clipboard)' : '(clipboard blocked — press Shift+P to copy the report)'}`);
+}
+let lastPerfProbe = null;
+async function copyLastPerfProbe() {
+  if (!lastPerfProbe) { flashNotice('No perf report yet — press P first'); return; }
+  const ok = await copyText(JSON.stringify(lastPerfProbe, null, 1));
+  flashNotice(ok ? 'Perf report copied to clipboard' : 'Copy failed (browser refused the clipboard)');
 }
 function copyHintReport() {
   const report = {
@@ -10332,6 +10449,7 @@ const AUTO_DD_FLOOR = 32;
 let autoGuardLowT = 0, autoGuardCooldown = 0;
 function autoReduceLoad(dt) {
   if (!loggedIn) { autoGuardLowT = 0; return; }
+  if (perfProbeRunning) return;
   autoGuardCooldown = Math.max(0, autoGuardCooldown - dt);
   if (loadAvgMs > 100) autoGuardLowT += dt; else autoGuardLowT = 0;
   if (autoGuardLowT < 3 || autoGuardCooldown > 0) return;

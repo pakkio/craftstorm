@@ -82,8 +82,12 @@ PORT = 8088  # single port for both the static page and the WebSocket
 #   BRIDGE_TLS_CERT=/etc/letsencrypt/live/<host>/fullchain.pem
 #   BRIDGE_TLS_KEY=/etc/letsencrypt/live/<host>/privkey.pem
 # then open https://<host>:8443/ (BRIDGE_TLS_PORT overrides the port).
+# Several host names: comma-separated, cert and key lists in the same order;
+# the certificate whose names match the browser's SNI is served, the first
+# one otherwise.
 TLS_CERT = os.environ.get("BRIDGE_TLS_CERT", "")
 TLS_KEY = os.environ.get("BRIDGE_TLS_KEY", "")
+TLS_PAIRS = [(c.strip(), k.strip()) for c, k in zip(TLS_CERT.split(","), TLS_KEY.split(",")) if c.strip() and k.strip()]
 TLS_PORT = int(os.environ.get("BRIDGE_TLS_PORT", "8443"))
 
 # --------------------------------------------------------------------------
@@ -6025,14 +6029,28 @@ async def main():
         except Exception as e:
             _log(f"could not bind port {p}: {e}")
     tasks = []
-    if TLS_CERT and TLS_KEY:
+    if TLS_PAIRS:
         try:
-            ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-            ctx.load_cert_chain(TLS_CERT, TLS_KEY)
-            s = await asyncio.start_server(handle_conn, "0.0.0.0", TLS_PORT, ssl=ctx)
+            ctxs = []          # [(ctx, cert, key, names)]
+            for cert, key in TLS_PAIRS:
+                c = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+                c.load_cert_chain(cert, key)
+                ctxs.append((c, cert, key, _cert_names(cert)))
+            default_ctx = ctxs[0][0]
+            if len(ctxs) > 1:
+                def _pick(sock, server_name, _ctx):
+                    name = (server_name or "").lower()
+                    for c, _, _, names in ctxs:
+                        if name in names:
+                            sock.context = c
+                            return None
+                    return None
+                default_ctx.sni_callback = _pick
+            s = await asyncio.start_server(handle_conn, "0.0.0.0", TLS_PORT, ssl=default_ctx)
             servers.append(s)
-            tasks.append(_tls_reload_loop(ctx))
-            _log(f"serving page + websocket on https://0.0.0.0:{TLS_PORT}/")
+            tasks.append(_tls_reload_loop(ctxs))
+            names = ", ".join(sorted({n for *_, ns in ctxs for n in ns}))
+            _log(f"serving page + websocket on https://0.0.0.0:{TLS_PORT}/ ({names})")
         except Exception as e:
             _log(f"could not start HTTPS on port {TLS_PORT}: {e}")
     if not servers:
@@ -6041,26 +6059,36 @@ async def main():
     await asyncio.gather(*(s.serve_forever() for s in servers), *tasks)
 
 
-async def _tls_reload_loop(ctx):
-    """Pick up a renewed certificate without a restart. Let's Encrypt
+def _cert_names(cert_path):
+    """DNS names (lower-case) a PEM certificate covers, for SNI matching."""
+    try:
+        info = ssl._ssl._test_decode_cert(cert_path)
+        return {v.lower() for k, v in info.get("subjectAltName", ()) if k == "DNS"}
+    except Exception:
+        return set()
+
+
+async def _tls_reload_loop(ctxs):
+    """Pick up renewed certificates without a restart. Let's Encrypt
     renews in place; loading the new pair into the live context applies it
     to every handshake from then on (open connections keep the old one)."""
-    def stamp():
+    def stamp(cert, key):
         try:
-            return (os.path.getmtime(TLS_CERT), os.path.getmtime(TLS_KEY))
+            return (os.path.getmtime(cert), os.path.getmtime(key))
         except OSError:
             return None
-    last = stamp()
+    last = [stamp(cert, key) for _, cert, key, _ in ctxs]
     while True:
         await asyncio.sleep(3600)
-        now = stamp()
-        if now and now != last:
-            try:
-                ctx.load_cert_chain(TLS_CERT, TLS_KEY)
-                last = now
-                _log("TLS certificate reloaded")
-            except Exception as e:
-                _log(f"TLS certificate reload failed: {e}")
+        for i, (c, cert, key, _) in enumerate(ctxs):
+            now = stamp(cert, key)
+            if now and now != last[i]:
+                try:
+                    c.load_cert_chain(cert, key)
+                    last[i] = now
+                    _log(f"TLS certificate reloaded: {cert}")
+                except Exception as e:
+                    _log(f"TLS certificate reload failed for {cert}: {e}")
 
 
 if __name__ == "__main__":

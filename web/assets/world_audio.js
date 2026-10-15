@@ -314,6 +314,55 @@ export function createWorldAudio(deps) {
     updateWind(dt, heightAboveGround || 0);
   }
 
+  // ---- UI feedback sounds (synthesized; on the master level) --------------
+  // 'send': soft tick when a request goes out; 'tp': rising whoosh on
+  // arrival; 'fail': two low blips.
+  function uiSound(kind) {
+    const c = ensure();
+    if (!c) return;
+    resume();
+    const vol = eff('master') * 0.6;
+    if (vol <= 0) return;
+    const t0 = c.currentTime + 0.01;
+    const out = c.createGain();
+    out.gain.value = vol;
+    out.connect(c.destination);
+    if (kind === 'tp') {
+      const len = Math.floor(c.sampleRate * 0.7);
+      const buf = c.createBuffer(1, len, c.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      const n = c.createBufferSource(); n.buffer = buf;
+      const bp = c.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 2.5;
+      bp.frequency.setValueAtTime(250, t0);
+      bp.frequency.exponentialRampToValueAtTime(2600, t0 + 0.55);
+      const g = c.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.9, t0 + 0.12);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.68);
+      n.connect(bp); bp.connect(g); g.connect(out);
+      n.start(t0); n.stop(t0 + 0.7);
+      n.onended = () => { try { out.disconnect(); } catch {} };
+      return;
+    }
+    const blips = kind === 'fail' ? [[0, 196], [0.16, 147]] : [[0, 880]];
+    const dur = kind === 'fail' ? 0.12 : 0.04;
+    let last = null;
+    for (const [dt, f] of blips) {
+      const o = c.createOscillator();
+      o.type = kind === 'fail' ? 'square' : 'sine';
+      o.frequency.value = f;
+      const g = c.createGain();
+      g.gain.setValueAtTime(0.0001, t0 + dt);
+      g.gain.exponentialRampToValueAtTime(kind === 'fail' ? 0.25 : 0.35, t0 + dt + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + dur);
+      o.connect(g); g.connect(out);
+      o.start(t0 + dt); o.stop(t0 + dt + dur + 0.02);
+      last = o;
+    }
+    if (last) last.onended = () => { try { out.disconnect(); } catch {} };
+  }
+
   function setLevel(k, v) { if (k in levels) { levels[k] = Math.max(0, Math.min(1, v)); applyLevels(); } }
   function setMuted(k, m) { if (k in muted) { muted[k] = !!m; applyLevels(); } }
 
@@ -321,7 +370,7 @@ export function createWorldAudio(deps) {
     ensure, resume, applyLevels, setLevel, setMuted,
     getLevels: () => Object.assign({}, levels), getMuted: () => Object.assign({}, muted),
     attached, objectSound, gainChange, removeObject, trigger, preload, setMusic,
-    getMusicUrl: () => musicUrl, update,
+    getMusicUrl: () => musicUrl, update, uiSound,
     stats: () => ({ ctx: ctx ? ctx.state : 'none', objects: objects.size, playing: countPlaying(), buffers: buffers.size, music: musicUrl }),
   };
 }

@@ -32,6 +32,8 @@ export function parseChatCommand(text) {
   if (hm) return { type: 'hide-part', localId: Number(hm[1]) };
   const ck = value.match(/^\/click(?:\s+(on|off))?$/i);
   if (ck) return { type: 'click-tp', on: ck[1] ? ck[1].toLowerCase() === 'on' : null };
+  const th = value.match(/^\/tphint(?:\s+(on|off))?$/i);
+  if (th) return { type: 'tp-hint', on: th[1] ? th[1].toLowerCase() === 'on' : null };
   if (value === '/r' || value === '/regions') return { type: 'region-list', query: '' };
   const rm = value.match(/^\/(?:r|regions)\s+(.+)$/i);
   if (rm) return { type: 'region-list', query: rm[1].trim() };

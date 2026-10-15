@@ -1394,9 +1394,54 @@ function textureWireFormat() {
   }
 }
 
+// Object detail (LOD) factor: this viewer's RenderVolumeLODFactor. Every
+// distance at which detail drops -- mesh high/low LOD, sculpt and prim
+// tessellation, texture resolution, the small-object hide -- is multiplied
+// by it (and, for geometry, by the object's size, as in the desktop viewer,
+// so a building keeps its detail much farther out than a cup). HUD "Detail"
+// select; ?lod=<n> overrides for one visit.
+const LOD_FACTOR_KEY = 'craftstorm_lod_factor';
+const LOD_FACTOR_CHOICES = [0.5, 1, 1.5, 2, 3, 4];
+let lodFactor = (() => {
+  const q = parseFloat(new URLSearchParams(location.search).get('lod'));
+  if (Number.isFinite(q) && q > 0) return Math.min(8, q);
+  try {
+    const v = parseFloat(localStorage.getItem(LOD_FACTOR_KEY));
+    if (Number.isFinite(v) && v > 0) return v;
+  } catch {}
+  return 2;
+})();
+// Size term: radius 2m (a chair) is the reference; bigger objects push their
+// switch distances out proportionally, never in.
+function lodSizeScale(radius) {
+  return Math.max(1, (radius || 0) / 2);
+}
+
+// Wired once the HUD exists (module scripts run after the DOM is parsed).
+{
+  const sel = document.getElementById('lod-select');
+  if (sel) {
+    if (!LOD_FACTOR_CHOICES.includes(lodFactor)) {
+      const o = document.createElement('option');
+      o.value = String(lodFactor); o.textContent = `Custom (${lodFactor})`;
+      sel.appendChild(o);
+    }
+    sel.value = String(lodFactor);
+    sel.addEventListener('change', () => {
+      const v = parseFloat(sel.value);
+      if (!(v > 0)) return;
+      lodFactor = v;
+      try { localStorage.setItem(LOD_FACTOR_KEY, String(v)); } catch {}
+      sel.blur();   // arrows go back to walking
+      // Next cull pass re-decides every object's detail at the new factor.
+      requestLodRefresh();
+    });
+  }
+}
+
 function textureDistancePriority(pos) {
   const dist = pos ? pos.distanceTo(playerPos) : Infinity;
-  return 2 + Math.min(8, Math.floor(dist / 15));
+  return 2 + Math.min(8, Math.floor(dist / (15 * lodFactor)));
 }
 
 const _prioWorldPos = new THREE.Vector3();
@@ -4307,7 +4352,8 @@ function updateMeshAssetLod(mesh, dist) {
   // Still on its placeholder or mid-build (empty geometry): nothing to swap yet.
   if (ud._deferredMeshAsset || !(mesh.geometry?.attributes?.position?.count > 0)) return;
   const cur = ud._meshLod || 'high';
-  const want = cur === 'high' ? (dist > MESH_LOD_FAR ? 'low' : 'high') : (dist < MESH_LOD_NEAR ? 'high' : 'low');
+  const k = lodFactor * lodSizeScale(ud._lodRadius);
+  const want = cur === 'high' ? (dist > MESH_LOD_FAR * k ? 'low' : 'high') : (dist < MESH_LOD_NEAR * k ? 'high' : 'low');
   if (want === cur) return;
   if (want === 'high') {
     const high = meshAssetCache.get(meshId);
@@ -8168,6 +8214,15 @@ function handleBridgeMessage(msg) {
       }
       break;
     }
+    case 'teleport_result':
+      if (msg.ok) {
+        worldAudio.uiSound('tp');
+      } else {
+        worldAudio.uiSound('fail');
+        addChatLine('System', `Teleport failed: ${msg.reason || 'refused'}`);
+        flashNotice(`Teleport failed: ${msg.reason || 'refused'}`);
+      }
+      break;
     case 'sound_trigger': {
       // Region-local sim position -> world. Sounds from neighbouring regions
       // would need their offset; this viewer only shows one region.
@@ -9397,6 +9452,12 @@ chatInput.addEventListener('keydown', (e) => {
       chatInput.blur();
       return;
     }
+    if (command.type === 'tp-hint') {
+      setTpHint(command.on === null ? !tpHintEnabled : command.on);
+      chatInput.value = '';
+      chatInput.blur();
+      return;
+    }
     if (command.type === 'click-tp') {
       setClickTeleport(command.on === null ? !clickTeleport : command.on);
       chatInput.value = '';
@@ -9495,7 +9556,13 @@ const CTRL_UP_POS = 0x10, CTRL_UP_NEG = 0x20;
 // indra/llcommon/indra_constants.h AGENT_CONTROL_FAST_AT/FLY -- FAST_AT is a
 // modifier bit sent alongside AT_POS/AT_NEG (not a separate fast-backward flag).
 const CTRL_FAST_AT = 0x400, CTRL_FLY = 0x2000;
-const TURN_RATE = 2.2;
+// Keyboard turning, as the desktop viewer does it: 90 deg/s
+// (llagent.cpp YAW_RATE), ramping in from 5% over the first 0.25s a key is
+// held (LLFloaterMove::getYawRate) so a tap is a small, precise nudge.
+// The old flat 2.2 rad/s (126 deg/s) spun past what you aimed at.
+const TURN_RATE = Math.PI / 2;
+const YAW_NUDGE_RATE = 0.05, NUDGE_TIME = 0.25;
+let turnHeldT = 0;
 
 const keyState = { w: false, a: false, s: false, d: false, space: false, shift: false, pgdn: false };
 // Held mouse buttons drive movement while pointer-locked, SL-style: left
@@ -9577,57 +9644,229 @@ function setClickTeleport(on) {
 // *enters* the 3D view must not count as a teleport click.
 let mouseDownWasLocked = false;
 
-// Double-click to teleport, as in SL's "Double-Click on land" preference. An
-// object under the cursor keeps the older meaning (double-click = touch), so
-// this only fires on bare ground.
-function teleportToCursor(includeObjects = false, ev = null) {
-  // Aim with the pointer position of the click itself, not the tracked
-  // mouseUV, which can lag behind or be stale. With the mouse captured there
-  // is no pointer: aim at the crosshair (screen centre).
-  let aim = mouseUV;
-  if (ev && document.pointerLockElement !== renderer.domElement) {
-    const rect = renderer.domElement.getBoundingClientRect();
-    if (rect.width && rect.height) {
-      aim = new THREE.Vector2(((ev.clientX - rect.left) / rect.width) * 2 - 1,
-                              -((ev.clientY - rect.top) / rect.height) * 2 + 1);
-    }
-  } else if (document.pointerLockElement === renderer.domElement) {
-    aim = new THREE.Vector2(0, 0);
-  }
-  tpRaycaster.setFromCamera(aim, camera);
-  tpRaycaster.far = Infinity;
-  // Real terrain patches only -- deliberately *not* the flat placeholder. That
-  // plane is 512 units wide and unbounded by the region, so clicking the
-  // horizon on it produced coordinates well outside the sim and the teleport
-  // was rejected as an invalid destination. A patch mesh, by construction,
-  // only ever covers ground that actually exists.
-  const hit = tpRaycaster.intersectObjects(terrainGroup.children, false);
-  let p = hit.length ? hit[0].point : null;
-  let dist = hit.length ? hit[0].distance : Infinity;
+// Where a teleport aimed along `aim` (NDC) would land: the nearest of the
+// terrain and (with includeObjects) any visible object surface. A wall or
+// other steep face is not somewhere to stand: step back off it towards the
+// camera and drop onto whatever floor is below that spot instead.
+// Returns {point, onObject} or null.
+const _tpNormal = new THREE.Vector3();
+const _tpNormalMat = new THREE.Matrix3();
+const _tpDown = new THREE.Vector3(0, -1, 0);
+const tpDownRay = new THREE.Raycaster();
+function tpSurfaceHits(raycaster, includeObjects) {
+  // Real terrain chunks only -- deliberately *not* the flat placeholder: that
+  // plane is unbounded by the region, so a horizon click produced a spot
+  // outside the sim and the teleport was rejected.
+  const t = raycaster.intersectObjects(terrainGroup.children, false);
+  let best = t.length ? { point: t[0].point.clone(), dist: t[0].distance, hit: t[0], onObject: false } : null;
   if (includeObjects) {
-    // Shift+double-click: land on whatever solid surface is under the cursor
-    // (castle floors, bridges...), nearer than the terrain if so.
     try {
-      for (const h of intersectObjectsAccelerated(tpRaycaster, pickRoots, true)) {
+      for (const h of intersectObjectsAccelerated(raycaster, pickRoots, true)) {
         let o = h.object;
         while (o && !pickLocalId.has(o)) o = o.parent;
-        if (o && o.visible !== false && !isGhostObject(o) && h.distance < dist) { p = h.point; dist = h.distance; }
-        if (o && o.visible !== false && !isGhostObject(o)) break;
+        if (!o || o.visible === false || isGhostObject(o)) continue;
+        if (!best || h.distance < best.dist) best = { point: h.point.clone(), dist: h.distance, hit: h, onObject: true };
+        break;
       }
     } catch {}
   }
-  if (!p) {
+  return best;
+}
+function computeTpTarget(aim, includeObjects, maxDist = Infinity) {
+  tpRaycaster.setFromCamera(aim, camera);
+  tpRaycaster.far = maxDist;
+  const best = tpSurfaceHits(tpRaycaster, includeObjects);
+  if (!best) return null;
+  let { point, onObject, hit } = best;
+  let upright = true;
+  if (hit && hit.face) {
+    _tpNormal.copy(hit.face.normal);
+    _tpNormalMat.getNormalMatrix(hit.object.matrixWorld);
+    _tpNormal.applyMatrix3(_tpNormalMat).normalize();
+    upright = _tpNormal.y >= 0.6;
+  }
+  if (!upright) {
+    // Back off 0.6m along the ray, then look down for a floor (<= 30m).
+    const from = point.clone().addScaledVector(tpRaycaster.ray.direction, -0.6);
+    from.y += 1.0;
+    tpDownRay.set(from, _tpDown);
+    tpDownRay.far = 31;
+    tpDownRay.layers.mask = tpRaycaster.layers.mask;
+    const floor = tpSurfaceHits(tpDownRay, includeObjects);
+    if (floor) { point = floor.point; onObject = floor.onObject; }
+    else point = from;
+  }
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return null;
+  return { point, onObject };
+}
+
+// Double-click to teleport, as in SL's "Double-Click on land" preference.
+// Lands on whatever surface is under the cursor -- terrain or an object's
+// floor/roof (the exact intersection, see computeTpTarget).
+function tpAimFromEvent(ev) {
+  // Aim with the pointer position of the click itself, not the tracked
+  // mouseUV, which can lag behind or be stale. With the mouse captured there
+  // is no pointer: aim at the crosshair (screen centre).
+  if (document.pointerLockElement === renderer.domElement) return new THREE.Vector2(0, 0);
+  if (ev) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (rect.width && rect.height) {
+      return new THREE.Vector2(((ev.clientX - rect.left) / rect.width) * 2 - 1,
+                               -((ev.clientY - rect.top) / rect.height) * 2 + 1);
+    }
+  }
+  return mouseUV;
+}
+function teleportToCursor(includeObjects = false, ev = null) {
+  const target = computeTpTarget(tpAimFromEvent(ev), includeObjects);
+  if (!target) {
     addChatLine('System', 'Teleport: no ground under the cursor (sky, water or terrain not loaded yet).');
+    flashNotice('Teleport: no ground under the cursor');
+    worldAudio.uiSound('fail');
     return false;
   }
-  if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return false;
+  const p = target.point;
   // The sim has to be the one to move us -- see send_teleport_local in
   // bridge.py. Setting playerPos here would just be snapped back to wherever
   // the sim still thinks the agent is. threeToSim, plus clearance so we land
   // standing on the surface rather than inside it.
   send({ type: 'teleport', x: p.x, y: -p.z, z: p.y + 0.5 });
-  addChatLine('System', `Teleporting to (${p.x.toFixed(1)}, ${(-p.z).toFixed(1)})`);
+  addChatLine('System', `Teleporting to (${p.x.toFixed(1)}, ${(-p.z).toFixed(1)}, ${p.y.toFixed(1)})${target.onObject ? ' on an object' : ''}`);
+  worldAudio.uiSound('send');   // arrival / failure sounds come with teleport_result
+  if (tpHint) tpHint.flash = performance.now();
   return true;
+}
+
+// "TP here" hint: a ring on the exact landing spot under the cursor (or the
+// crosshair in mouselook) with a label saying how to go there. Follows the
+// pointer at 10Hz; hidden over sky, while typing, and when /tphint off.
+const TP_HINT_RANGE = 150;
+let tpHintEnabled = true;
+try { tpHintEnabled = localStorage.getItem('craftstorm.tpHint') !== 'off'; } catch {}
+let tpHint = null;
+let tpHintNextAt = 0;
+let pointerOverCanvas = false;
+renderer.domElement.addEventListener('pointerenter', () => { pointerOverCanvas = true; });
+renderer.domElement.addEventListener('pointerleave', () => { pointerOverCanvas = false; });
+function makeTpHint() {
+  const g = new THREE.Group();
+  const ringMat = new THREE.MeshBasicMaterial({ color: 0x7fe0a8, transparent: true, opacity: 0.85,
+                                                depthTest: false, depthWrite: false, side: THREE.DoubleSide, fog: false });
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.42, 40), ringMat);
+  ring.rotation.x = -Math.PI / 2;
+  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.07, 16), ringMat);
+  dot.rotation.x = -Math.PI / 2;
+  const disc = new THREE.Mesh(new THREE.CircleGeometry(0.32, 40),
+    new THREE.MeshBasicMaterial({ color: 0x7fe0a8, transparent: true, opacity: 0.18, depthTest: false, depthWrite: false, side: THREE.DoubleSide, fog: false }));
+  disc.rotation.x = -Math.PI / 2;
+  g.add(disc, ring, dot);
+  for (const m of [disc, ring, dot]) { m.renderOrder = 998; m.raycast = () => {}; }
+  const opts = { fontPx: 22, bg: 'rgba(10, 20, 16, 0.72)', border: 'rgba(127, 224, 168, 0.75)', borderWidth: 2, color: '#d8ffe8' };
+  const label = makeTpKeyLabel();
+  const labelShift = label;
+  label.renderOrder = 999; label.raycast = () => {}; label.visible = false; scene.add(label);
+  g.visible = false;
+  scene.add(g);
+  return { g, ring, label, labelShift, flash: 0 };
+}
+// The hint's label: a drawn keycap [Y] followed by "teleport here", so which
+// key to press reads at a glance (plain "Y: TP here" text did not).
+function makeTpKeyLabel() {
+  const fontPx = 26, ss = 4;
+  const font = `bold ${fontPx}px system-ui, sans-serif`;
+  _labelMeasureCtx.font = font;
+  const text = 'teleport here';
+  const textW = _labelMeasureCtx.measureText(text).width;
+  const keyW = Math.round(fontPx * 1.55), keyH = Math.round(fontPx * 1.55);
+  const pad = Math.round(fontPx * 0.45), gap = Math.round(fontPx * 0.45);
+  const W = Math.ceil(pad + keyW + gap + textW + pad), H = keyH + pad * 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = W * ss; canvas.height = H * ss;
+  const c = canvas.getContext('2d');
+  c.scale(ss, ss);
+  // Plate
+  c.fillStyle = 'rgba(10, 20, 16, 0.78)';
+  c.strokeStyle = 'rgba(127, 224, 168, 0.8)';
+  c.lineWidth = 2;
+  c.beginPath(); c.roundRect(1, 1, W - 2, H - 2, Math.min(14, H * 0.3)); c.fill(); c.stroke();
+  // Keycap: light key with a darker bottom edge, like a real key
+  const kx = pad, ky = pad;
+  c.fillStyle = '#4c8f6a';
+  c.beginPath(); c.roundRect(kx, ky + 3, keyW, keyH - 3, 7); c.fill();
+  c.fillStyle = '#eafff2';
+  c.beginPath(); c.roundRect(kx, ky, keyW, keyH - 5, 7); c.fill();
+  c.fillStyle = '#0d2a1b';
+  c.font = `bold ${Math.round(fontPx * 1.05)}px system-ui, sans-serif`;
+  c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.fillText('Y', kx + keyW / 2, ky + (keyH - 5) / 2 + 1);
+  // Caption
+  c.font = font;
+  c.textAlign = 'left';
+  c.lineJoin = 'round'; c.lineWidth = 4; c.strokeStyle = 'rgba(0,0,0,0.85)';
+  c.strokeText(text, kx + keyW + gap, H / 2);
+  c.fillStyle = '#d8ffe8';
+  c.fillText(text, kx + keyW + gap, H / 2);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.anisotropy = 4;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  const w = W / LABEL_PX_PER_UNIT, h = H / LABEL_PX_PER_UNIT;
+  sprite.scale.set(w, h, 1);
+  sprite.userData.baseScale = { x: w, y: h };
+  return sprite;
+}
+
+function hideTpHint() {
+  if (!tpHint) return;
+  tpHint.last = null;   // re-aim as soon as it may show again
+  tpHint.g.visible = false;
+  tpHint.label.visible = false;
+  tpHint.labelShift.visible = false;
+}
+function updateTpHint(nowMs) {
+  const locked = document.pointerLockElement === renderer.domElement;
+  if (!tpHintEnabled || !loggedIn || (!locked && !pointerOverCanvas) || isTypingTarget(document.activeElement)) { hideTpHint(); return; }
+  if (!tpHint) tpHint = makeTpHint();
+  const ax = locked ? 0 : mouseUV.x, ay = locked ? 0 : mouseUV.y;
+  const cp = camera.position, cq = camera.quaternion;
+  const still = tpHint.last && tpHint.last[0] === ax && tpHint.last[1] === ay &&
+    tpHint.last[2] === cp.x && tpHint.last[3] === cp.y && tpHint.last[4] === cp.z &&
+    tpHint.last[5] === cq.x && tpHint.last[6] === cq.y && tpHint.last[7] === cq.z && tpHint.last[8] === cq.w;
+  // Re-aim only when the pointer or camera moved: the cast walks every pick
+  // root out to TP_HINT_RANGE. 10Hz normally, 4Hz while load is being shed.
+  if (!still && nowMs >= tpHintNextAt) {
+    tpHintNextAt = nowMs + (shedLevel >= 1 ? 250 : 100);
+    tpHint.last = [ax, ay, cp.x, cp.y, cp.z, cq.x, cq.y, cq.z, cq.w];
+    const target = computeTpTarget(new THREE.Vector2(ax, ay), true, TP_HINT_RANGE);
+    if (!target) { hideTpHint(); tpHint.last = [ax, ay, cp.x, cp.y, cp.z, cq.x, cq.y, cq.z, cq.w]; return; }
+    tpHint.g.position.copy(target.point);
+    tpHint.g.position.y += 0.03;
+    // Y teleports onto any surface, touchable objects included: one label.
+    tpHint.showShift = false;
+    tpHint.g.visible = true;
+  }
+  if (!tpHint.g.visible) return;
+  const dist = tpHint.g.position.distanceTo(camera.position);
+  // Constant-ish on-screen size: grows with distance, never below 1m across.
+  const s = Math.max(1, dist * 0.045);
+  // Pulse briefly right after a teleport was sent from it.
+  const since = nowMs - (tpHint.flash || 0);
+  const pulse = since < 500 ? 1 + 0.6 * Math.sin((since / 500) * Math.PI) : 1;
+  tpHint.g.scale.setScalar(s * pulse);
+  const show = tpHint.showShift ? tpHint.labelShift : tpHint.label;
+  const other = tpHint.showShift ? tpHint.label : tpHint.labelShift;
+  other.visible = false;
+  show.visible = true;
+  show.position.set(tpHint.g.position.x, tpHint.g.position.y + 0.35 * s + 0.25, tpHint.g.position.z);
+  updateLabelScale(show, dist);
+}
+function setTpHint(on) {
+  tpHintEnabled = on;
+  try { localStorage.setItem('craftstorm.tpHint', on ? 'on' : 'off'); } catch {}
+  if (!on) hideTpHint();
+  addChatLine('System', on ? 'Teleport hint on: the ring shows where Y teleports you (/tphint off to hide).'
+                           : 'Teleport hint off (/tphint on to show it again).');
 }
 
 renderer.domElement.addEventListener('dblclick', (e) => {
@@ -9638,7 +9877,10 @@ renderer.domElement.addEventListener('dblclick', (e) => {
   } else if (selectedLocalId != null && isClickableObject(objectState.get(selectedLocalId), selectedLocalId)) {
     // Touch/sit/buy/open objects (the ones with the cyan outline) keep
     // double-click = touch; Shift+double-click teleports onto them instead.
+    // Say so: a teleport that silently became a touch read as "TP is broken".
     touchObject(selectedLocalId);
+    const nm = objectState.get(selectedLocalId)?.name;
+    flashNotice(`Touched ${nm ? `"${nm}"` : 'object'} — Shift+double-click to teleport onto it`);
     e.preventDefault();
   } else if (loggedIn && !clickTeleport) {
     // Bare ground or a plain object (wall, floor, bridge): teleport onto the
@@ -9850,6 +10092,10 @@ window.addEventListener('keydown', (e) => {
     case 'KeyN': showNamePrompt(); e.preventDefault(); break;
     case 'KeyT': touchUnderPointer(); break;
     case 'KeyG': if (selectedFullId) send({ type: 'sit', fullId: selectedFullId }); break;
+    // Y: teleport to the surface under the pointer (crosshair in mouselook),
+    // objects included -- the spot the "TP here" ring marks. Needs no
+    // double-click timing, and works over touchable objects too.
+    case 'KeyY': if (loggedIn && !e.repeat && !e.ctrlKey && !e.metaKey) { teleportToCursor(true, null); e.preventDefault(); } break;
     case 'KeyE': touchUnderPointer(); break;
     case 'Escape':
       // Stand up, release the mouse and bring the camera back to a sane
@@ -10932,6 +11178,8 @@ const _cullMatrix = new THREE.Matrix4();
 const _cullSphere = new THREE.Sphere();
 const AVATAR_CULL_RADIUS = 1.2;
 let cullTimer = 0;
+// Detail changed: run the cull/LOD pass on the very next frame.
+function requestLodRefresh() { cullTimer = 1e9; }
 const CULL_INTERVAL = 0.25; // prim visibility doesn't need per-frame precision
 let frameCount = 0;
 // Active-render set accounting for the HUD: roots currently drawn / managed,
@@ -11202,7 +11450,7 @@ function updatePrimCulling() {
     // it is behind the camera or frustum/size-culled below: a boat beside
     // you but off-screen otherwise keeps the stale far-away priority it was
     // queued with and waits behind the whole scenery backlog.
-    const nearTex = dist <= NEAR_TEXTURE_POKE_DIST && !mesh.userData._instanceKey;
+    const nearTex = dist <= NEAR_TEXTURE_POKE_DIST * lodFactor && !mesh.userData._instanceKey;
     if (nearTex) pokeMeshTextureUpgrades(mesh);
     if (mesh.userData._instanceKey) {
       // The proxy is never drawn (it is off the camera's layer) and the
@@ -11248,7 +11496,7 @@ function updatePrimCulling() {
       if (radius > 0 && dist > 1) {
         const px = estimateScreenPx(radius, dist, window.innerHeight, camera.fov);
         const prev = mesh.userData._tinyVisible !== false;
-        const now = tinyVisibility(prev, px, tinyPxScale);
+        const now = tinyVisibility(prev, px, tinyPxScale / lodFactor);
         mesh.userData._tinyVisible = now;
         if (!now) { tinyCulled++; vis = false; }
       }
@@ -11271,7 +11519,7 @@ function updatePrimCulling() {
     }
     if (mesh.userData._volume) continue;   // swept geometry, not a stock shape
     const shape = mesh.userData._shape;
-    const wantDetail = dist <= LOD_DISTANCE ? 'high' : 'low';
+    const wantDetail = dist <= LOD_DISTANCE * lodFactor * lodSizeScale(mesh.userData._lodRadius) ? 'high' : 'low';
     if (mesh.userData._detail === wantDetail) continue;
 
     const scale = mesh.userData._scale || [1, 1, 1];
@@ -11940,8 +12188,13 @@ function animate() {
     }
     if (animRigMeshes.size) syncIdleAnimRigs();
 
-    if (keyState.a) yawEuler += TURN_RATE * dt;
-    if (keyState.d) yawEuler -= TURN_RATE * dt;
+    if (keyState.a !== keyState.d) {
+      const ramp = turnHeldT < NUDGE_TIME ? YAW_NUDGE_RATE + turnHeldT * (1 - YAW_NUDGE_RATE) / NUDGE_TIME : 1;
+      turnHeldT += dt;
+      yawEuler += (keyState.a ? 1 : -1) * TURN_RATE * ramp * dt;
+    } else {
+      turnHeldT = 0;
+    }
     if (camPad.yaw) yawEuler += camPad.yaw * CAM_PAD_RATE * dt;
     if (camPad.pitch) {
       pitchEuler += camPad.pitch * CAM_PAD_RATE * dt;
@@ -12272,6 +12525,7 @@ function animate() {
     }
     updateObjectTextSprites();
     updateVoiceVisualizers(frameStamp);
+    updateTpHint(frameStamp);
     camera.getWorldDirection(_audioFwd);
     _audioUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
     worldAudio.update(frameStamp, camera.position, _audioFwd, _audioUp,

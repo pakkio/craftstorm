@@ -459,6 +459,7 @@ MSG = {
     "ObjectProperties": (FREQ_MEDIUM, 9),
     "TeleportLocationRequest": (FREQ_LOW, 63),
     "TeleportLocal": (FREQ_LOW, 64),
+    "TeleportFailed": (FREQ_LOW, 74),
     "MapNameRequest": (FREQ_LOW, 408),
     "MapBlockReply": (FREQ_LOW, 409),
     "ImprovedInstantMessage": (FREQ_LOW, 254),
@@ -2128,8 +2129,21 @@ class Session:
             return
         if not self.region_handle:
             _log("teleport: no region handle yet, ignoring")
+            await self.to_browser({"type": "teleport_result", "ok": False, "reason": "region not ready yet"})
             return
         _log(f"teleport local to ({x:.1f},{y:.1f},{z:.1f})")
+        # The sim answers TeleportLocal or TeleportFailed; silence (dropped
+        # request, invalid spot it just ignores) would otherwise look like
+        # nothing happened at all.
+        self._tp_seq = getattr(self, "_tp_seq", 0) + 1
+        seq = self._tp_seq
+
+        async def _watchdog():
+            await asyncio.sleep(6.0)
+            if getattr(self, "_tp_seq", 0) == seq:
+                _log("teleport: no answer from the sim")
+                await self.to_browser({"type": "teleport_result", "ok": False, "reason": "no answer from the sim"})
+        asyncio.ensure_future(_watchdog())
         body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
         body += struct.pack("<Q", self.region_handle)
         body += struct.pack("<fff", x, y, z)          # Position
@@ -2300,6 +2314,13 @@ class Session:
                 self._handle_movement_complete(data, pos)
             elif name == "TeleportLocal":
                 self._handle_teleport_local(data, pos)
+            elif name == "TeleportFailed":
+                pos += 16  # AgentID
+                reason, pos = self._read_variable(data, pos, 1)
+                reason = reason.rstrip(b"\x00").decode("utf-8", "replace") or "refused by the sim"
+                _log(f"teleport failed: {reason}")
+                self._tp_seq = getattr(self, "_tp_seq", 0) + 1   # cancels the watchdog
+                asyncio.ensure_future(self.to_browser({"type": "teleport_result", "ok": False, "reason": reason}))
             elif name == "MapBlockReply":
                 self._handle_map_block_reply(data, pos)
             elif name == "RegionHandshake":
@@ -2491,7 +2512,9 @@ class Session:
         x, y, z = struct.unpack_from("<fff", data, pos)
         _log(f"teleport local complete pos=({x:.1f},{y:.1f},{z:.1f})")
         self.cam_pos = [x, y, z]
+        self._tp_seq = getattr(self, "_tp_seq", 0) + 1   # cancels the watchdog
         asyncio.ensure_future(self.to_browser({"type": "self_pos", "pos": [x, y, z]}))
+        asyncio.ensure_future(self.to_browser({"type": "teleport_result", "ok": True, "pos": [x, y, z]}))
 
     def _handle_movement_complete(self, data, pos):
         pos += 16 + 16  # AgentID, SessionID

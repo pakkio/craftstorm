@@ -210,7 +210,7 @@
   #hud-help { pointer-events: auto; margin-bottom: 4px; }
   #hud-help summary { cursor: pointer; list-style-position: inside; }
   #hud-help[open] > div { margin-top: 4px; max-width: 520px; }
-  #hud-res { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
+  #hud-res, #hud-lod { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
 
   /* ---- Modern theme ------------------------------------------------------
      One set of tokens, applied to every panel: dark translucent cards with a
@@ -242,7 +242,7 @@
   #hud-help summary .hint-key { color: var(--faint); font-weight: 500; }
   #hud-help[open] > div { color: var(--muted); line-height: 1.5; font-size: 11.5px; }
   #hud-help b { color: var(--accent); font-weight: 600; }
-  #hud-draw label, #hud-time label, #hud-res label { color: var(--muted); font-size: 11.5px; }
+  #hud-draw label, #hud-time label, #hud-res label, #hud-lod label { color: var(--muted); font-size: 11.5px; }
   #draw-distance-value { color: var(--text); font-family: var(--mono); }
   #hud-stats { font-family: var(--mono); font-size: 11px; line-height: 1.6; color: var(--muted); }
   #hud-stats .key { color: var(--faint); letter-spacing: .8px; font-size: 10px; }
@@ -482,7 +482,7 @@
   <details id="hud-help">
     <summary>Controls <span class="hint-key">(H)</span></summary>
   <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk &nbsp; <b>Shift</b> run &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>Space</b> jump &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
-  <div><b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> set display name &nbsp; Hover or click object: <b>T/E/DoubleClick/RightClick</b> touch, <b>G</b> sit &nbsp; <b>DoubleClick</b> ground: teleport &nbsp; <b>C</b> wireframe &nbsp; <b>R</b> reload textures of hovered object &nbsp; <b>Shift+A</b> inspect own avatar &nbsp; <b>P</b> performance probe (<b>Shift+P</b> copy report) &nbsp; <b>F9</b> benchmark &nbsp; <b>I</b> copy hovered object's details &nbsp; <b>Ctrl+I</b> inventory &nbsp; <b>Ctrl+E</b> edit hovered object &nbsp; <b>Chat:</b> <code>/tp X Y | name</code>, <code>/im name msg</code></div>
+  <div><b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> set display name &nbsp; Hover or click object: <b>T/E/DoubleClick/RightClick</b> touch, <b>G</b> sit &nbsp; <b>Y</b> teleport to the spot under the pointer (green ring; <code>/tphint off</code> hides it), <b>DoubleClick</b> ground: teleport &nbsp; <b>C</b> wireframe &nbsp; <b>R</b> reload textures of hovered object &nbsp; <b>Shift+A</b> inspect own avatar &nbsp; <b>P</b> performance probe (<b>Shift+P</b> copy report) &nbsp; <b>F9</b> benchmark &nbsp; <b>I</b> copy hovered object's details &nbsp; <b>Ctrl+I</b> inventory &nbsp; <b>Ctrl+E</b> edit hovered object &nbsp; <b>Chat:</b> <code>/tp X Y | name</code>, <code>/im name msg</code></div>
   </details>
   <div id="hud-draw">
     <label for="draw-distance">Draw distance</label>
@@ -496,6 +496,17 @@
       <option value="0.75">0.75x</option>
       <option value="1">1x (sharp)</option>
       <option value="native">Native (sharpest, slowest)</option>
+    </select>
+  </div>
+  <div id="hud-lod" title="Object detail (LOD): how far away meshes, sculpts and prims keep full geometry and textures stay sharp, and how small a distant object may get before it is hidden. Higher looks better and costs more. Bigger objects keep their detail proportionally farther.">
+    <label for="lod-select">Detail</label>
+    <select id="lod-select">
+      <option value="0.5">Low (0.5)</option>
+      <option value="1">Medium (1)</option>
+      <option value="1.5">High (1.5)</option>
+      <option value="2">Very high (2)</option>
+      <option value="3">Ultra (3)</option>
+      <option value="4">Max (4)</option>
     </select>
   </div>
   <!-- This grid's OpenSim build ships no sun module, so the day/night sync

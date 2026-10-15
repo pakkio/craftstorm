@@ -21,13 +21,13 @@ import { sculptGridResolution } from '../assets/sculpt_grid.js';
 
 const asDataModule = (source) => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 // three r186 ships split (three.module.js re-exports ./three.core.js) and the
-// vendored three-mesh-bvh bundle imports bare 'three': inline both so the
+// vendored three-mesh-bvh bundle imports ./three.module.js: inline both so the
 // data-URL collision module below has no relative or bare imports left.
 const threeCoreModule = asDataModule(fs.readFileSync(new URL('../vendor/three.core.js', import.meta.url), 'utf8'));
 const threeModule = asDataModule(fs.readFileSync(new URL('../vendor/three.module.js', import.meta.url), 'utf8')
   .replaceAll(`from './three.core.js'`, `from '${threeCoreModule}'`));
 const bvhVendorModule = asDataModule(fs.readFileSync(new URL('../vendor/three-mesh-bvh.module.js', import.meta.url), 'utf8')
-  .replace(`} from 'three';`, `} from '${threeModule}';`));
+  .replace(`} from './three.module.js';`, `} from '${threeModule}';`));
 const spatialHashModule = asDataModule(fs.readFileSync(new URL('../spatial_hash.js', import.meta.url), 'utf8'));
 const bvhModule = asDataModule(fs.readFileSync(new URL('../assets/bvh.js', import.meta.url), 'utf8')
   .replace(`'../vendor/three.module.js'`, `'${threeModule}'`)

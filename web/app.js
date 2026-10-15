@@ -33,7 +33,7 @@ import { slAffineToThree } from './assets/anim_frame.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.2.0 (2026-10-15) - three r186 + three-mesh-bvh MeshBVH (custom flat BVH retired); instancing stays dense, BVH builds stay in bvh_worker.js';
+const APP_BUILD = 'v2.2.1 (2026-10-15) - worker BVH builds are indirect (worker trees no longer mismatch the live index); vendored three-mesh-bvh imports three relatively so the module worker loads; per-mesh hit cap and three.js fallback restored';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin

@@ -1,9 +1,8 @@
 // Cheap broadphase helpers for picking and collision.
 //
-// A full three-mesh-bvh dependency would be ideal for 50k-triangle meshes but
-// is not vendored here; three.js already does a per-mesh bounding-sphere test
-// inside Mesh.raycast, so the dominant waste is *which* meshes we hand to the
-// raycaster at all (thousands of roots for picking, whole linksets for
+// Heavy meshes get a three-mesh-bvh tree (assets/bvh.js), and three.js already
+// does a per-mesh bounding-sphere test inside Mesh.raycast, so the remaining
+// waste is *which* meshes we hand to the raycaster at all (thousands of roots for picking, whole linksets for
 // collision). These pure helpers implement that outer gate: triangle-count
 // classification plus distance / sphere pre-filters. All allocation-free at
 // call time except the returned index list when filtering is actually needed.

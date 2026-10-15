@@ -3,7 +3,7 @@ import test from 'node:test';
 import * as THREE from '../vendor/three.module.js';
 import { BridgeClient } from '../runtime/bridge_client.js';
 import { VoiceClient } from '../voice/voice_client.js';
-import { intersectObjectsAccelerated, peekGeometryBVH, queueGeometryBVH, bvhBuildStats, buildBVH } from '../assets/bvh.js';
+import { intersectObjectsAccelerated, peekGeometryBVH, queueGeometryBVH, bvhBuildStats, buildBVH, buildSerializedBVH, attachSerializedBVH, BVH_MAX_HITS_PER_MESH } from '../assets/bvh.js';
 import { MeshBVH } from '../vendor/three-mesh-bvh.module.js';
 
 class FakeSocket {
@@ -80,21 +80,134 @@ test('heavy sphere at scale 0.05 hits identically via BVH and three.js', () => {
   assert.ok(Math.abs(accelerated[0].distance - expected[0].distance) < 1e-3);
 });
 
-// Worker protocol: bvh_worker.js posts MeshBVH.serialize() and bvh.js
-// deserializes onto the live geometry. Prove the round-trip keeps hits.
-test('MeshBVH serialize/deserialize round-trip keeps raycast hits', () => {
-  const geo = new THREE.SphereGeometry(1, 16, 12);
-  const bvh = buildBVH(geo);
+// Worker protocol: bvh_worker.js builds on COPIES of the arrays and bvh.js
+// attaches the result to the live geometry. Run exactly that (copy, build,
+// structured-clone, attach) and require every ray to agree with stock
+// three.js, with the live index left byte-for-byte untouched. A tree whose
+// leaves assume a reordered index fails this on most rays.
+function workerRoundTrip(geo) {
+  const positions = geo.attributes.position.array.slice();
+  const index = geo.index ? geo.index.array.slice() : null;
+  const { serialized } = buildSerializedBVH(positions, index);
+  return attachSerializedBVH(geo, structuredClone(serialized));
+}
+
+function assertMatchesThree(mesh, rays = 300) {
+  let seed = 7;
+  const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+  mesh.updateMatrixWorld(true);
+  let rayHits = 0;
+  for (let i = 0; i < rays; i++) {
+    const origin = new THREE.Vector3(rand() * 2 - 1, rand() * 2 - 1, rand() * 2 - 1).setLength(5);
+    const target = new THREE.Vector3(rand() - 0.5, rand() - 0.5, rand() - 0.5);
+    const rc = new THREE.Raycaster(origin, target.sub(origin).normalize(), 0, 20);
+    const expected = rc.intersectObject(mesh, false);
+    const got = intersectObjectsAccelerated(rc, [mesh], false);
+    assert.equal(got.length, expected.length, `ray ${i}: hit count`);
+    for (let h = 0; h < got.length; h++) {
+      assert.ok(Math.abs(got[h].distance - expected[h].distance) < 1e-4, `ray ${i} hit ${h}: distance`);
+      assert.equal(got[h].faceIndex, expected[h].faceIndex, `ray ${i} hit ${h}: faceIndex`);
+    }
+    if (expected.length) rayHits++;
+  }
+  assert.ok(rayHits > rays / 4, 'enough rays actually hit the mesh');
+}
+
+// bvh_worker.js is a module worker, and workers don't see the page's import
+// map: every module it can reach must use relative specifiers only. The
+// npm three-mesh-bvh bundle imports bare 'three', so re-vendoring it without
+// rewriting that line to './three.module.js' kills the worker (builds then
+// silently fall back to the main thread).
+test('modules reachable from the BVH worker have no bare import specifiers', async () => {
+  const fs = await import('node:fs');
+  const files = ['assets/bvh_worker.js', 'assets/bvh.js', 'vendor/three-mesh-bvh.module.js',
+    'vendor/three.module.js', 'vendor/three.core.js'];
+  const spec = /^(?:import|export)\b[^;]*?\bfrom\s*['"]([^'"]+)['"]|^\}\s*from\s*['"]([^'"]+)['"]|^import\s*['"]([^'"]+)['"]/gm;
+  for (const f of files) {
+    const src = fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
+    for (const m of src.matchAll(spec)) {
+      const s = m[1] || m[2] || m[3];
+      assert.ok(s.startsWith('./') || s.startsWith('../'), `${f} imports bare '${s}'`);
+    }
+  }
+});
+
+const doubleSided = () => new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+
+test('worker-built BVH on indexed geometry matches three.js and keeps the index', () => {
+  const geo = new THREE.TorusKnotGeometry(1, 0.3, 400, 32);
+  const indexBefore = geo.index.array.slice();
+  const bvh = workerRoundTrip(geo);
   assert.ok(bvh instanceof MeshBVH);
-  const serialized = MeshBVH.serialize(bvh);
-  const back = MeshBVH.deserialize(serialized, geo, { setIndex: false });
-  assert.ok(back instanceof MeshBVH);
-  const ray = new THREE.Ray(new THREE.Vector3(0, 0, 5), new THREE.Vector3(0, 0, -1));
-  const a = bvh.raycast(ray, THREE.DoubleSide, 0, 10);
-  const c = back.raycast(ray, THREE.DoubleSide, 0, 10);
-  assert.ok(a.length > 0);
-  assert.equal(c.length, a.length);
-  assert.ok(Math.abs(c[0].distance - a[0].distance) < 1e-6);
+  assert.equal(peekGeometryBVH(geo), bvh);
+  assert.deepEqual(geo.index.array, indexBefore);
+  assertMatchesThree(new THREE.Mesh(geo, doubleSided()));
+});
+
+test('worker-built BVH on non-indexed geometry matches three.js and adds no index', () => {
+  const geo = new THREE.TorusKnotGeometry(1, 0.3, 200, 24).toNonIndexed();
+  workerRoundTrip(geo);
+  assert.equal(geo.index, null);
+  assertMatchesThree(new THREE.Mesh(geo, doubleSided()));
+});
+
+test('worker-built BVH on multi-material geometry keeps groups intact', () => {
+  const geo = new THREE.TorusKnotGeometry(1, 0.3, 400, 32);
+  const half = Math.floor(geo.index.count / 6) * 3;
+  geo.addGroup(0, half, 0);
+  geo.addGroup(half, geo.index.count - half, 1);
+  const indexBefore = geo.index.array.slice();
+  workerRoundTrip(geo);
+  assert.deepEqual(geo.index.array, indexBefore);
+  assertMatchesThree(new THREE.Mesh(geo, [doubleSided(), doubleSided()]));
+});
+
+// 40 stacked 1x1 sheets of 200 triangles each (8000 tris): a ray through
+// the stack has 40 real hits; the BVH path must hand back only the nearest
+// BVH_MAX_HITS_PER_MESH of them, in order.
+test('BVH path caps hits per heavy mesh to the nearest ones', () => {
+  const sheet = new THREE.PlaneGeometry(1, 1, 10, 10).toNonIndexed().attributes.position.array;
+  const layers = 40;
+  const positions = new Float32Array(sheet.length * layers);
+  for (let l = 0; l < layers; l++) {
+    for (let i = 0; i < sheet.length; i += 3) {
+      const o = l * sheet.length + i;
+      positions[o] = sheet[i]; positions[o + 1] = sheet[i + 1]; positions[o + 2] = -l * 0.1;
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const mesh = new THREE.Mesh(geo, doubleSided());
+  mesh.updateMatrixWorld(true);
+  assert.ok(buildBVH(geo));
+  workerRoundTrip(geo);
+  const rc = new THREE.Raycaster(new THREE.Vector3(0.123, 0.217, 1), new THREE.Vector3(0, 0, -1), 0, 20);
+  assert.equal(rc.intersectObject(mesh, false).length, layers);
+  const got = intersectObjectsAccelerated(rc, [mesh], false);
+  assert.equal(got.length, BVH_MAX_HITS_PER_MESH);
+  for (let i = 0; i < got.length; i++) assert.ok(Math.abs(got[i].distance - (1 + i * 0.1)) < 1e-4);
+});
+
+test('a BVH raycast that throws falls back to three.js instead of dropping the mesh', () => {
+  const geo = new THREE.TorusKnotGeometry(1, 0.3, 400, 32);
+  workerRoundTrip(geo);
+  geo.boundsTree.raycastObject3D = () => { throw new Error('boom'); };
+  const mesh = new THREE.Mesh(geo, doubleSided());
+  mesh.updateMatrixWorld(true);
+  const rc = new THREE.Raycaster(new THREE.Vector3(0, 5, 0), new THREE.Vector3(0, -1, 0), 0, 20);
+  const expected = rc.intersectObject(mesh, false);
+  assert.ok(expected.length > 0);
+  const got = intersectObjectsAccelerated(rc, [mesh], false);
+  assert.equal(got.length, expected.length);
+  assert.ok(Math.abs(got[0].distance - expected[0].distance) < 1e-6);
+});
+
+test('sync main-thread BVH matches three.js and keeps the index', () => {
+  const geo = new THREE.TorusKnotGeometry(1, 0.3, 400, 32);
+  const indexBefore = geo.index.array.slice();
+  assert.ok(buildBVH(geo) instanceof MeshBVH);
+  assert.deepEqual(geo.index.array, indexBefore);
+  assertMatchesThree(new THREE.Mesh(geo, doubleSided()));
 });
 
 test('unbuilt heavy geometry falls back until the queued build lands', async () => {

@@ -26,8 +26,13 @@
 import * as THREE from '../vendor/three.module.js';
 import { MeshBVH, acceleratedRaycast } from '../vendor/three-mesh-bvh.module.js';
 
-export const BVH_MAX_LEAF_TRIS = 8; // compat: MeshBVH sizes its own leaves
-export const BVH_MAX_DEPTH = 32; // compat: forwarded where the library accepts it
+// Defaults for MeshBVH's targetLeafSize / maxDepth (overridable per build).
+export const BVH_MAX_LEAF_TRIS = 8;
+export const BVH_MAX_DEPTH = 32;
+// Upper bound on hits materialized per heavy mesh: callers only ever inspect
+// the first few (nearest blocker / first walkable floor), so a ray running
+// inside a dense mesh must not hand hundreds of hits downstream.
+export const BVH_MAX_HITS_PER_MESH = 32;
 // Meshes at or below this go through three.js untouched; only heavy meshes
 // pay BVH build/traversal. Mirrors the previous sphere-gate threshold.
 export const BVH_MIN_TRIS = 5000;
@@ -82,13 +87,22 @@ function toBufferGeometry(geometry) {
   return geo;
 }
 
+// Every build is indirect: the triangle sort lives in a side buffer that
+// travels with the tree, so the geometry's own index (and its material
+// groups, and anything already uploaded to the GPU) is never reordered. The
+// worker path depends on this (see buildSerializedBVH); the sync path uses
+// it too so both produce the same kind of tree.
+function meshBVHOptions({ maxLeafTris = BVH_MAX_LEAF_TRIS, maxDepth = BVH_MAX_DEPTH } = {}) {
+  return { indirect: true, targetLeafSize: maxLeafTris, maxDepth };
+}
+
 export function buildBVH(geometry, opts = {}) {
   const triCount = triCountOfGeometry(geometry);
   if (triCount <= 0 || triCount > BVH_MAX_TRIS) return null;
   try {
     const geo = toBufferGeometry(geometry);
     if (!geo) return null;
-    const bvh = new MeshBVH(geo);
+    const bvh = new MeshBVH(geo, meshBVHOptions(opts));
     bvh.triCount = triCount;
     stats.builds++;
     return bvh;
@@ -160,6 +174,34 @@ export function getGeometryBVH(geometry, opts) {
   return bvh;
 }
 
+// Worker half of the off-thread build (called from bvh_worker.js). The worker
+// only has COPIES of the arrays, so the tree must not depend on the live
+// geometry's triangle order: a non-indirect MeshBVH sorts the index buffer in
+// place and its leaves point into that sorted order, which the live geometry
+// never gets (and must not get: the copy has no groups, so the sort would
+// cross material boundaries). meshBVHOptions() is indirect for exactly this.
+export function buildSerializedBVH(positions, index) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  if (index) geometry.setIndex(new THREE.BufferAttribute(index, 1));
+  const serialized = MeshBVH.serialize(new MeshBVH(geometry, meshBVHOptions()));
+  // The main thread uses its own index; don't ship a copy of the worker's.
+  serialized.index = null;
+  const transfer = [];
+  for (const root of serialized.roots) transfer.push(root instanceof ArrayBuffer ? root : root.buffer);
+  if (serialized.indirectBuffer) transfer.push(serialized.indirectBuffer.buffer);
+  return { serialized, transfer };
+}
+
+// Main-thread half: attach a worker-built tree to the live geometry.
+export function attachSerializedBVH(geometry, serialized) {
+  const bvh = MeshBVH.deserialize(serialized, geometry, { setIndex: false });
+  bvh.triCount = triCountOfGeometry(geometry);
+  try { geometry.boundsTree = bvh; } catch {}
+  bvhCache.set(geometry, bvh);
+  return bvh;
+}
+
 // Async build queue: first query must not pay a synchronous build inside the
 // render/collision path. Heavy geometry is queued at attach time and built in
 // assets/bvh_worker.js (MeshBVH + serialize); queries use normal three.js
@@ -194,13 +236,7 @@ function getBvhWorker() {
     bvhBuildStats.workerMs += data.ms || 0;
     if (data.serialized) {
       try {
-        const bvh = MeshBVH.deserialize(data.serialized, geo, { setIndex: false });
-        if (data.serialized.index && !geo.index) {
-          geo.setIndex(new THREE.BufferAttribute(data.serialized.index, 1));
-        }
-        bvh.triCount = triCountOfGeometry(geo);
-        try { geo.boundsTree = bvh; } catch {}
-        bvhCache.set(geo, bvh);
+        attachSerializedBVH(geo, data.serialized);
         stats.builds++;
       } catch {
         bvhCache.set(geo, null);
@@ -338,14 +374,17 @@ export function raycastMeshBVH(mesh, raycaster, hits) {
     if (!me) return false;
     for (let i = 0; i < 16; i++) if (!Number.isFinite(me[i])) return false;
   } catch { return false; }
+  const found = [];
   try {
-    const before = hits.length;
-    acceleratedRaycast.call(mesh, raycaster, hits);
-    stats.queries++;
-    return true;
+    acceleratedRaycast.call(mesh, raycaster, found);
   } catch {
     return false;
   }
+  stats.queries++;
+  found.sort((a, b) => a.distance - b.distance);
+  const n = Math.min(found.length, BVH_MAX_HITS_PER_MESH);
+  for (let i = 0; i < n; i++) hits.push(found[i]);
+  return true;
 }
 
 // Drop-in replacement for raycaster.intersectObjects(objects, recursive)
@@ -390,7 +429,11 @@ export function intersectObjectsAccelerated(raycaster, objects, recursive, opts 
       for (const h of extra) hits.push(h);
       continue;
     }
-    raycastMeshBVH(m, raycaster, hits);
+    // false = BVH unusable for this mesh right now (bad transform, raycast
+    // threw): fall back to three.js rather than silently dropping its hits.
+    if (!raycastMeshBVH(m, raycaster, hits)) {
+      for (const h of raycaster.intersectObject(m, false)) hits.push(h);
+    }
   }
   hits.sort((a, b) => a.distance - b.distance);
   return hits;

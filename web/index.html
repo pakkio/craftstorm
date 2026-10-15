@@ -125,6 +125,15 @@
      mic level, tinted like the voice waves (gray / green / red). Driven by
      --mic-lvl and --mic-col from updateVoiceVisualizers; survives the
      button's text being rewritten. */
+  /* Sound mixer (🔊 Sound): one row per bus, desktop AudioLevel* defaults. */
+  #audio-panel { display: none; position: fixed; bottom: 64px; right: 12px; z-index: 30; width: 300px;
+    padding: 10px 12px; border-radius: 8px; border: 1px solid #345; background: rgba(14,20,26,.92); color: #cde; font-size: 12px; }
+  #audio-panel .audio-title { font-size: 11px; opacity: .7; margin-bottom: 6px; }
+  #audio-panel .audio-row { display: grid; grid-template-columns: 26px 64px 1fr 30px; align-items: center; gap: 6px; margin: 4px 0; }
+  #audio-panel .audio-mute { background: none; border: 0; color: inherit; cursor: pointer; font-size: 14px; padding: 0; }
+  #audio-panel input[type=range] { width: 100%; }
+  #audio-panel .audio-val { text-align: right; opacity: .8; font-variant-numeric: tabular-nums; }
+  #audio-panel .audio-music { margin-top: 8px; opacity: .75; font-size: 11px; overflow-wrap: anywhere; }
   #mic-btn { --mic-lvl: 0; --mic-col: #b3b3b3; position: relative;
     background-image: linear-gradient(var(--mic-col), var(--mic-col));
     background-repeat: no-repeat; background-position: left bottom;
@@ -543,8 +552,10 @@
   <button class="tbtn" id="speak-btn" title="Read incoming chat aloud, NPC messages included (text-to-speech, in the browser).">🔊 Leggi: off</button>
   <button class="tbtn" id="voice-btn" disabled title="Join voice chat with people nearby (needs login; uses your microphone)">🎤 Voice</button>
   <button class="tbtn" id="mic-btn" style="display:none" title="Mute or unmute your microphone in voice chat">🎙 Mic on</button>
+  <button class="tbtn" id="audio-btn" title="Volume: master, object sounds, ambient wind, parcel music, voice">🔊 Sound</button>
 </div>
 <div id="voice-roster"></div>
+<div id="audio-panel"></div>
 <div id="inventory" aria-label="Inventory"></div>
 <div id="editor" aria-label="Edit object"></div>
 

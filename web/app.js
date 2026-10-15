@@ -6,6 +6,7 @@ import { createTextureBlobStore } from './assets/idb_texture_store.js';
 import { buildTextureUrl, detectWebPSupport } from './assets/texture_format.js';
 import { estimateScreenPx, tinyVisibility } from './assets/screen_lod.js';
 import { filterPickRoots } from './assets/raycast_budget.js';
+import { createWorldAudio, DEFAULT_LEVELS } from './assets/world_audio.js';
 import { intersectObjectsAccelerated, queueGeometryBVH, cancelGeometryBVH, bvhBuildStats } from './assets/bvh.js';
 import { createGPUTimer } from './assets/gpu_timer.js';
 import { BenchRecorder, formatBenchSummary, BENCH_DEFAULT_SECONDS } from './assets/benchmark.js';
@@ -6550,6 +6551,10 @@ function upsertObject(msg) {
   }
 
   const prev = objectState.get(msg.localId);
+  if (msg.fullId) lidByFullId.set(msg.fullId, msg.localId);
+  // Looping object sound (llLoopSound) rides on full/compressed updates;
+  // the key is absent on paths that don't carry it, which leave it alone.
+  if (!isAvatar && msg.fullId && 'sound' in msg) worldAudio.objectSound(msg.fullId, msg.sound);
   const cachedProp = msg.fullId ? objectPropertiesCache.get(msg.fullId) : null;
   const name = msg.name || prev?.name || cachedProp?.name || null;
   const desc = msg.desc || prev?.desc || cachedProp?.desc || null;
@@ -6703,6 +6708,8 @@ function isDefaultGuestAvatar(msg) {
 }
 
 function killObject(localId) {
+  const killedFullId = objectState.get(localId)?.fullId;
+  if (killedFullId) { worldAudio.removeObject(killedFullId); lidByFullId.delete(killedFullId); }
   releaseInstance(localId);
   spinSet.delete(localId);
   texAnimSet.delete(localId);
@@ -8161,6 +8168,30 @@ function handleBridgeMessage(msg) {
       }
       break;
     }
+    case 'sound_trigger': {
+      // Region-local sim position -> world. Sounds from neighbouring regions
+      // would need their offset; this viewer only shows one region.
+      const p = simToThree(msg.pos);
+      worldAudio.trigger(msg.soundId, p.x, p.y, p.z, msg.gain, camera.position);
+      break;
+    }
+    case 'attached_sound':
+      worldAudio.attached(msg.objectId, msg.soundId, msg.gain, msg.flags);
+      break;
+    case 'sound_gain':
+      worldAudio.gainChange(msg.objectId, msg.gain);
+      break;
+    case 'sound_preload':
+      worldAudio.preload(msg.soundIds);
+      break;
+    case 'parcel':
+      if (msg.musicUrl !== worldAudio.getMusicUrl()) {
+        worldAudio.setMusic(msg.musicUrl);
+        if (msg.musicUrl) addChatLine('System', `Parcel music${msg.name ? ` (${msg.name})` : ''}: ${msg.musicUrl}`);
+      }
+      currentParcelName = msg.name || '';
+      refreshAudioPanel();
+      break;
     case 'chat': {
       const dName = (msg.sourceId && displayNames.get(msg.sourceId)) || msg.from;
       addChatLine(dName, msg.message);
@@ -8761,6 +8792,7 @@ const voiceVisualizers = new Map(); // agentId -> {group, dot, waves[], state}
 const _vvHeadPos = new THREE.Vector3();
 let _vvLastT = 0;
 let _vvSelfLevel = 0;
+let _vvAppliedGain = null;
 
 // Same gray -> green -> red ramp as the waves, written to the Mic button.
 let _micMeterShown = -1;
@@ -8822,6 +8854,9 @@ function updateVoiceVisualizers(nowMs) {
     if (voiceVisualizers.size) { for (const v of voiceVisualizers.values()) disposeVoiceVisualizer(v); voiceVisualizers.clear(); }
     return;
   }
+  // A (re)joined call builds a fresh gain node at 1.0: put the mixer's
+  // voice level on it.
+  if (vc.masterGain && vc.masterGain !== _vvAppliedGain) { _vvAppliedGain = vc.masterGain; worldAudio.applyLevels(); }
   const t = nowMs / 1000;
   const dt = _vvLastT ? Math.min(0.25, t - _vvLastT) : 0;
   _vvLastT = t;
@@ -8889,6 +8924,109 @@ function updateVoiceVisualizers(nowMs) {
   }
 }
 
+// --------------------------------------------------------------------
+// World audio (object sounds, parcel music, wind) and the volume mixer.
+// Levels follow the desktop's AudioLevel* settings, are remembered per
+// browser and also drive the voice volume.
+// --------------------------------------------------------------------
+const lidByFullId = new Map();   // object uuid -> localId (sound sources name objects by uuid)
+const _audioWorldPos = new THREE.Vector3();
+const _audioFwd = new THREE.Vector3();
+const _audioUp = new THREE.Vector3();
+let currentParcelName = '';
+const worldAudio = createWorldAudio({
+  objectWorldPos(fullId, out) {
+    const lid = lidByFullId.get(fullId);
+    const mesh = lid != null ? (avatarMeshForLocalId(lid) || objectMeshes.get(lid)) : null;
+    if (!mesh) return false;
+    mesh.getWorldPosition(_audioWorldPos);
+    out.x = _audioWorldPos.x; out.y = _audioWorldPos.y; out.z = _audioWorldPos.z;
+    return true;
+  },
+  agentId: () => selfAgentId,
+  voiceGain: () => (voiceClient && voiceClient.masterGain) || null,
+  log: (m) => console.log('[audio]', m),
+});
+window.worldAudio = worldAudio;   // console: worldAudio.stats()
+const AUDIO_LEVELS_KEY = 'craftstorm_audio_levels';
+try {
+  const saved = JSON.parse(localStorage.getItem(AUDIO_LEVELS_KEY) || 'null');
+  if (saved && typeof saved === 'object') {
+    for (const k of Object.keys(DEFAULT_LEVELS)) {
+      if (typeof saved.levels?.[k] === 'number') worldAudio.setLevel(k, saved.levels[k]);
+      if (typeof saved.muted?.[k] === 'boolean') worldAudio.setMuted(k, saved.muted[k]);
+    }
+  }
+} catch {}
+function saveAudioLevels() {
+  try { localStorage.setItem(AUDIO_LEVELS_KEY, JSON.stringify({ levels: worldAudio.getLevels(), muted: worldAudio.getMuted() })); } catch {}
+}
+const AUDIO_ROWS = [
+  ['master', 'Master'], ['sfx', 'Sounds'], ['ambient', 'Ambient'], ['music', 'Music'], ['voice', 'Voice'],
+];
+const audioBtn = document.getElementById('audio-btn');
+const audioPanel = document.getElementById('audio-panel');
+function buildAudioPanel() {
+  if (!audioPanel || audioPanel.childElementCount) return;
+  const title = document.createElement('div');
+  title.className = 'audio-title';
+  audioPanel.appendChild(title);
+  for (const [k, label] of AUDIO_ROWS) {
+    const row = document.createElement('label');
+    row.className = 'audio-row';
+    const mute = document.createElement('button');
+    mute.type = 'button';
+    mute.className = 'audio-mute';
+    mute.dataset.k = k;
+    mute.title = `Mute ${label.toLowerCase()}`;
+    mute.addEventListener('click', (e) => {
+      e.preventDefault();
+      worldAudio.setMuted(k, !worldAudio.getMuted()[k]);
+      saveAudioLevels(); refreshAudioPanel();
+    });
+    const name = document.createElement('span');
+    name.className = 'audio-name';
+    name.textContent = label;
+    const slider = document.createElement('input');
+    slider.type = 'range'; slider.min = '0'; slider.max = '100'; slider.step = '1';
+    slider.dataset.k = k;
+    slider.addEventListener('input', () => {
+      worldAudio.setLevel(k, slider.valueAsNumber / 100);
+      if (worldAudio.getMuted()[k]) worldAudio.setMuted(k, false);
+      saveAudioLevels(); refreshAudioPanel();
+    });
+    const val = document.createElement('span');
+    val.className = 'audio-val';
+    val.dataset.k = k;
+    row.append(mute, name, slider, val);
+    audioPanel.appendChild(row);
+  }
+  const music = document.createElement('div');
+  music.className = 'audio-music';
+  audioPanel.appendChild(music);
+}
+function refreshAudioPanel() {
+  if (!audioPanel) return;
+  buildAudioPanel();
+  const lv = worldAudio.getLevels(), mu = worldAudio.getMuted();
+  audioPanel.querySelector('.audio-title').textContent = 'Sound';
+  for (const el of audioPanel.querySelectorAll('input[type=range]')) el.value = String(Math.round(lv[el.dataset.k] * 100));
+  for (const el of audioPanel.querySelectorAll('.audio-val')) el.textContent = mu[el.dataset.k] ? 'off' : `${Math.round(lv[el.dataset.k] * 100)}`;
+  for (const el of audioPanel.querySelectorAll('.audio-mute')) el.textContent = mu[el.dataset.k] ? '🔇' : '🔊';
+  const url = worldAudio.getMusicUrl();
+  audioPanel.querySelector('.audio-music').textContent = url
+    ? `♪ ${currentParcelName ? currentParcelName + ': ' : ''}${url}` : (currentParcelName ? `${currentParcelName}: no parcel music` : 'No parcel music');
+  if (audioBtn) audioBtn.textContent = mu.master ? '🔇 Sound' : '🔊 Sound';
+}
+if (audioBtn && audioPanel) {
+  audioBtn.addEventListener('click', () => {
+    worldAudio.ensure(); worldAudio.resume();
+    audioPanel.style.display = audioPanel.style.display === 'block' ? 'none' : 'block';
+    refreshAudioPanel();
+  });
+}
+refreshAudioPanel();
+
 // Voice joins by itself after login, like the desktop viewer, once the
 // region grants the voice caps -- unless the user last left voice with the
 // button (remembered per browser; joining with the button turns it back on).
@@ -8917,6 +9055,7 @@ for (const ev of ['pointerdown', 'keydown']) {
   window.addEventListener(ev, () => {
     const ctx = voiceClient && voiceClient.audioCtx;
     if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+    worldAudio.resume();
   }, { capture: true });
 }
 
@@ -12133,6 +12272,10 @@ function animate() {
     }
     updateObjectTextSprites();
     updateVoiceVisualizers(frameStamp);
+    camera.getWorldDirection(_audioFwd);
+    _audioUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
+    worldAudio.update(frameStamp, camera.position, _audioFwd, _audioUp,
+                      camera.position.y - terrainHeightAt(camera.position.x, -camera.position.z));
 
     cullTimer += dt;
     // A pass that yields early (see the UI_YIELD_MS checkpoint) leaves its

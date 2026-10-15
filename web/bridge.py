@@ -119,10 +119,11 @@ ANIM_CACHE_VERSION = "v1"      # bump whenever _decode_anim_asset's output chang
 TEXTURE_CACHE_DIR = os.path.join(CACHE_DIR, "textures", TEXTURE_CACHE_VERSION)
 MESH_CACHE_DIR = os.path.join(CACHE_DIR, "meshes", MESH_CACHE_VERSION)
 ANIM_CACHE_DIR = os.path.join(CACHE_DIR, "anims", ANIM_CACHE_VERSION)
+SOUND_CACHE_DIR = os.path.join(CACHE_DIR, "sounds")   # raw Ogg assets, served at /sound/<id>
 # Bump when the decoding of anything stored in an object entry changes: cached
 # entries are replayed verbatim and are never re-parsed, so a decoder fix would
 # otherwise keep serving values produced by the old, wrong parser.
-OBJECT_CACHE_VERSION = "v3"     # v3: animated (animesh) flag
+OBJECT_CACHE_VERSION = "v4"     # v3: animated (animesh) flag; v4: attached sound
 OBJECT_CACHE_DIR = os.path.join(CACHE_DIR, "objects", OBJECT_CACHE_VERSION)
 OBJECT_CACHE_SAVE_INTERVAL = 60.0
 CACHE_MAX_AGE_DAYS = float(os.environ.get("CRAFTSTORM_CACHE_MAX_AGE_DAYS", "7"))
@@ -148,7 +149,7 @@ def _cache_sweep():
         return 0, 0
     cutoff = time.time() - CACHE_MAX_AGE_DAYS * 86400
     removed = freed = 0
-    for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR):
+    for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR, SOUND_CACHE_DIR):
         for dirpath, _dirnames, filenames in os.walk(root):
             for name in filenames:
                 path = os.path.join(dirpath, name)
@@ -462,6 +463,11 @@ MSG = {
     "MapBlockReply": (FREQ_LOW, 409),
     "ImprovedInstantMessage": (FREQ_LOW, 254),
     "AvatarAnimation": (FREQ_HIGH, 20),
+    # In-world sound (llPlaySound/llTriggerSound/llLoopSound/llPreloadSound)
+    "SoundTrigger": (FREQ_HIGH, 29),
+    "AttachedSound": (FREQ_MEDIUM, 13),
+    "AttachedSoundGainChange": (FREQ_MEDIUM, 14),
+    "PreloadSound": (FREQ_MEDIUM, 15),
     "ObjectAnimation": (FREQ_HIGH, 30),
     "SimulatorViewerTimeMessage": (FREQ_LOW, 150),
     "RezObject": (FREQ_LOW, 293),
@@ -1162,7 +1168,10 @@ class Session:
                    # changed outfit gets re-baked (server-side vs viewer upload).
                    "UpdateAvatarAppearance", "UploadBakedTexture",
                    # Saving notecards (inventory and object contents)
-                   "UpdateNotecardAgentInventory", "UpdateNotecardTaskInventory")
+                   "UpdateNotecardAgentInventory", "UpdateNotecardTaskInventory",
+                   # Long-poll event queue: OpenSim delivers ParcelProperties
+                   # (parcel name, music stream URL) only through it.
+                   "EventQueueGet")
 
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
@@ -1210,6 +1219,9 @@ class Session:
                 self.update_nc_task_url = found.get("UpdateNotecardTaskInventory")
                 self.update_appearance_url = found.get("UpdateAvatarAppearance")
                 self.upload_baked_url = found.get("UploadBakedTexture")
+                self.event_queue_url = found.get("EventQueueGet")
+                if self.event_queue_url and not getattr(self, "_eq_task", None):
+                    self._eq_task = asyncio.ensure_future(self._event_queue_loop())
                 _log(f"appearance caps: UpdateAvatarAppearance={bool(self.update_appearance_url)} "
                      f"UploadBakedTexture={bool(self.upload_baked_url)} FetchInventoryDescendents2={bool(self.fetch_inventory_url)}")
                 _log(f"capabilities: GetTexture={bool(self.get_texture_url)} GetMesh={bool(self.get_mesh_url)} "
@@ -2268,6 +2280,8 @@ class Session:
                 self._handle_chat(data, pos)
             elif name == "AvatarAnimation":
                 self._handle_avatar_animation(data, pos)
+            elif name in ("SoundTrigger", "AttachedSound", "AttachedSoundGainChange", "PreloadSound"):
+                self._handle_sound(name, data, pos)
             elif name == "ObjectAnimation":
                 self._handle_object_animation(data, pos)
             elif name == "ImprovedInstantMessage":
@@ -2312,6 +2326,107 @@ class Session:
             await self.send("PacketAck", struct.pack("<B", 1) + struct.pack("<I", seq))
         except Exception:
             pass
+
+    def _event_queue_poll_blocking(self, ack):
+        """One EventQueueGet long-poll. Returns (status, parsed LLSD or None)."""
+        parsed = urllib.parse.urlsplit(self.event_queue_url)
+        if (parsed.scheme or "").lower() == "https":
+            conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=70)
+        else:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=70)
+        req = {"done": False}
+        if ack is not None:
+            req["ack"] = ack
+        try:
+            conn.request("POST", _cap_path(parsed), llsd.format_xml(req),
+                         {"Content-Type": "application/llsd+xml"})
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        if resp.status != 200 or not raw:
+            return resp.status, None
+        return 200, llsd.parse(raw)
+
+    async def _event_queue_loop(self):
+        """Poll the event queue for the session's lifetime. Only
+        ParcelProperties is acted on (parcel name + music URL to the browser);
+        every other event is acknowledged and ignored, as before this loop
+        existed nothing read them at all."""
+        loop = asyncio.get_event_loop()
+        ack = None
+        errors = 0
+        _log("event queue: polling")
+        while self.alive and self.event_queue_url:
+            try:
+                status, res = await loop.run_in_executor(None, self._event_queue_poll_blocking, ack)
+            except Exception as e:
+                errors += 1
+                if errors in (1, 10) or errors % 100 == 0:
+                    _log(f"event queue poll error ({errors}): {e!r}")
+                await asyncio.sleep(min(30, 1 + errors))
+                continue
+            if status in (404, 410):          # queue gone (region left / logout)
+                _log(f"event queue closed: HTTP {status}")
+                break
+            if status != 200:                 # 502/499: poll timed out empty
+                continue
+            errors = 0
+            ack = res.get("id", ack) if isinstance(res, dict) else ack
+            for ev in (res.get("events") or []) if isinstance(res, dict) else []:
+                try:
+                    if ev.get("message") == "ParcelProperties":
+                        self._handle_parcel_properties(ev.get("body") or {})
+                except Exception as e:
+                    _log(f"event queue: {ev.get('message')} handling failed: {e}")
+
+    def _handle_parcel_properties(self, body):
+        pd = (body.get("ParcelData") or [{}])[0]
+        music = str(pd.get("MusicURL") or "").strip()
+        name = str(pd.get("Name") or "")
+        if music:
+            # Whitelist for the /music relay: only URLs the sim handed us.
+            self.music_urls = getattr(self, "music_urls", set())
+            self.music_urls.add(music)
+        if (name, music) != getattr(self, "_last_parcel", None):
+            self._last_parcel = (name, music)
+            _log(f"parcel '{name}' music={music or '-'}")
+        asyncio.ensure_future(self.to_browser({
+            "type": "parcel", "name": name, "musicUrl": music,
+            "localId": pd.get("LocalID")}))
+
+    def _handle_sound(self, name, data, pos):
+        """Forward in-world sound events to the browser, which fetches the
+        Ogg asset from /sound/<id> and plays it positionally."""
+        if name == "SoundTrigger":
+            sound_id = bytes_to_uuid(data[pos:pos + 16])
+            object_id = bytes_to_uuid(data[pos + 32:pos + 48])
+            parent_id = bytes_to_uuid(data[pos + 48:pos + 64])
+            handle = struct.unpack_from("<Q", data, pos + 64)[0]
+            x, y, z, gain = struct.unpack_from("<ffff", data, pos + 72)
+            msg = {"type": "sound_trigger", "soundId": sound_id, "objectId": object_id,
+                   "parentId": parent_id, "handle": str(handle),
+                   "pos": [round(x, 2), round(y, 2), round(z, 2)], "gain": round(gain, 3)}
+        elif name == "AttachedSound":
+            sound_id = bytes_to_uuid(data[pos:pos + 16])
+            object_id = bytes_to_uuid(data[pos + 16:pos + 32])
+            gain, flags = struct.unpack_from("<fB", data, pos + 48)
+            msg = {"type": "attached_sound", "soundId": sound_id, "objectId": object_id,
+                   "gain": round(gain, 3), "flags": flags}
+        elif name == "AttachedSoundGainChange":
+            object_id = bytes_to_uuid(data[pos:pos + 16])
+            gain = struct.unpack_from("<f", data, pos + 16)[0]
+            msg = {"type": "sound_gain", "objectId": object_id, "gain": round(gain, 3)}
+        else:  # PreloadSound: Variable block of (ObjectID, OwnerID, SoundID)
+            n = data[pos]
+            ids = []
+            for i in range(n):
+                q = pos + 1 + i * 48
+                if q + 48 > len(data):
+                    break
+                ids.append(bytes_to_uuid(data[q + 32:q + 48]))
+            msg = {"type": "sound_preload", "soundIds": ids}
+        asyncio.ensure_future(self.to_browser(msg))
 
     def _read_variable(self, data, pos, prefix_bytes):
         if prefix_bytes == 1:
@@ -3439,6 +3554,8 @@ class Session:
         try:
             extras = self._extract_compressed_extras(b, p)
             obj["parentId"] = extras.get("parentId", 0)
+            # Looping sound state; None (no HAS_SOUND flag) stops a loop.
+            obj["sound"] = extras.get("sound")
             obj["textureId"] = extras.get("textureId")
             obj["textureIds"] = extras.get("textureIds", [])
             if extras.get("particle"):
@@ -3606,9 +3723,11 @@ class Session:
                 except Exception:
                     pass
                 p += n
+            sound = None
             if flags & 0x10:
                 if p + 25 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
-                p += 16 + 4 + 1 + 4  # SoundUUID, Gain, SoundFlags, SoundRadius
+                sound = _parse_sound_fields(b, p)   # SoundUUID, Gain, SoundFlags, SoundRadius
+                p += 16 + 4 + 1 + 4
             first_name = last_name = obj_name = obj_title = None
             if flags & 0x100:
                 try:
@@ -3686,6 +3805,7 @@ class Session:
                 "particle": particle, "shape": shape,
                 "sculptId": sculpt_id, "sculptType": sculpt_type, "sculptFlags": sculpt_flags,
                 "isMesh": is_mesh, "animated": animated, "light": light, "flexible": flexible, "volumeParams": volume_params,
+                "sound": sound,
                 "faceColors": face_colors,
                 "faceTexTransforms": face_tex,
                 "firstName": first_name, "lastName": last_name, "name": obj_name, "title": obj_title, "text": text
@@ -3827,7 +3947,13 @@ class Session:
                         ep_p += sz
                 except Exception:
                     pass
-            pos += 16 + 16 + 4 + 1 + 4  # Sound, OwnerID, Gain, Flags, Radius
+            # Sound, OwnerID, Gain, Flags, Radius: the object's attached
+            # (llLoopSound) sound. Null sound -> None, which stops a loop.
+            snd_id = bytes_to_uuid(data[pos:pos + 16])
+            snd_gain, snd_flags, snd_radius = struct.unpack_from("<fBf", data, pos + 32)
+            full_sound = None if snd_id == ZERO_UUID_STR else {
+                "id": snd_id, "gain": round(snd_gain, 3), "flags": snd_flags, "radius": round(snd_radius, 2)}
+            pos += 16 + 16 + 4 + 1 + 4
             pos += 1 + 12 + 12  # JointType, JointPivot, JointAxisOrAnchor
             position, rot = [0, 0, 0], [0, 0, 0, 1]
             n = len(objdata)
@@ -3858,6 +3984,7 @@ class Session:
                 "isAvatar": pcode == PCODE_AVATAR,
                 "isSelf": full_id == self.agent_id,
                 "parentId": parent_id,
+                "sound": full_sound,
                 "isPhantom": bool(update_flags & FLAGS_PHANTOM),
                 "isPhysical": bool(update_flags & FLAGS_USE_PHYSICS),
                 "isTemporary": bool(update_flags & FLAGS_TEMPORARY_ON_REZ),
@@ -4866,6 +4993,179 @@ async def _ensure_anim_clip(session, anim_id):
         return None
 
 
+def _parse_sound_fields(b, p):
+    """SoundUUID, Gain F32, Flags U8, Radius F32 (compressed update order)."""
+    sid = bytes_to_uuid(b[p:p + 16])
+    if sid == ZERO_UUID_STR:
+        return None
+    gain, flags, radius = struct.unpack_from("<fBf", b, p + 16)
+    return {"id": sid, "gain": round(gain, 3), "flags": flags, "radius": round(radius, 2)}
+
+
+SOUND_MEM_CACHE = OrderedDict()
+SOUND_MEM_MAX = 64
+IN_FLIGHT_SOUNDS = {}
+
+
+def _fetch_sound_asset(session, sound_id):
+    """Blocking fetch of one sound asset (Ogg Vorbis bytes, as stored)."""
+    bases = []
+    for attr in ("viewer_asset_url", "get_mesh_url", "get_texture_url"):
+        url = getattr(session, attr, None)
+        if url and url not in bases:
+            bases.append(url)
+    last_err = "no asset caps yet"
+    for base_url in bases:
+        for param in ("sound_id", "asset_id"):
+            try:
+                parsed = urllib.parse.urlsplit(base_url)
+                conn = _make_cap_conn(parsed)
+                conn.request("GET", _cap_path(parsed, f"{param}={sound_id}"))
+                resp = conn.getresponse()
+                raw = resp.read()
+                conn.close()
+                if resp.status == 200 and raw[:4] == b"OggS":
+                    return raw
+                last_err = f"{param} -> HTTP {resp.status}" + ("" if resp.status != 200 else " (not Ogg)")
+            except Exception as e:
+                last_err = str(e)
+    raise RuntimeError(f"sound fetch failed: {last_err}")
+
+
+def _sound_cache_path(sound_id):
+    return os.path.join(SOUND_CACHE_DIR, sound_id[:2], f"{sound_id}.ogg")
+
+
+def _sound_disk_load(sound_id):
+    path = _sound_cache_path(sound_id)
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        _cache_touch(path)
+        return data
+    except OSError:
+        return None
+
+
+def _sound_disk_store(sound_id, data):
+    path = _sound_cache_path(sound_id)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError as e:
+        _log(f"sound cache write failed for {sound_id[:8]}: {e}")
+
+
+async def serve_sound(sound_id, writer, agent_id=None):
+    loop = asyncio.get_event_loop()
+    data = _mem_cache_get(SOUND_MEM_CACHE, sound_id, SOUND_MEM_MAX)
+    if data is None:
+        data = await loop.run_in_executor(MESH_EXECUTOR, _sound_disk_load, sound_id)
+    if data is None:
+        session = _active_session(agent_id)
+        if not session or not session.alive:
+            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+        fut = IN_FLIGHT_SOUNDS.get(sound_id)
+        if fut is None:
+            fut = loop.run_in_executor(MESH_EXECUTOR, _fetch_sound_asset, session, sound_id)
+            IN_FLIGHT_SOUNDS[sound_id] = fut
+        try:
+            data = await fut
+            loop.run_in_executor(MESH_EXECUTOR, _sound_disk_store, sound_id, data)
+            _log(f"sound fetched {sound_id[:8]} {len(data)} bytes")
+        except Exception as e:
+            _log(f"sound {sound_id[:8]}: {e}")
+            data = None
+        finally:
+            IN_FLIGHT_SOUNDS.pop(sound_id, None)
+        if data is None:
+            writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+    _mem_cache_put(SOUND_MEM_CACHE, sound_id, data, SOUND_MEM_MAX)
+    header = (f"HTTP/1.1 200 OK\r\nContent-Type: audio/ogg\r\n"
+              f"Cache-Control: max-age=86400\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode()
+    writer.write(header + data)
+    await writer.drain()
+
+
+async def serve_music(url, writer, agent_id=None):
+    """Relay a parcel music stream (Icecast/Shoutcast, usually plain http)
+    to the browser. The page is https, so it may not open an http stream
+    itself (mixed content). Only URLs the sim sent as some parcel's MusicURL
+    are relayed -- this is not an open proxy."""
+    session = _active_session(agent_id)
+    allowed = set()
+    for s in list(ACTIVE_SESSIONS):
+        allowed |= getattr(s, "music_urls", set())
+    if session:
+        allowed |= getattr(session, "music_urls", set())
+    if url not in allowed:
+        writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        return
+    target = url
+    for _hop in range(4):
+        u = urllib.parse.urlsplit(target)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            break
+        port = u.port or (443 if u.scheme == "https" else 80)
+        try:
+            r, w = await asyncio.wait_for(asyncio.open_connection(
+                u.hostname, port, ssl=(ssl.create_default_context() if u.scheme == "https" else None),
+                server_hostname=(u.hostname if u.scheme == "https" else None)), 15)
+        except Exception as e:
+            _log(f"music connect failed {u.hostname}: {e!r}")
+            break
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        w.write((f"GET {path} HTTP/1.0\r\nHost: {u.hostname}\r\nUser-Agent: CraftStorm\r\n"
+                 f"Icy-MetaData: 0\r\nAccept: */*\r\nConnection: close\r\n\r\n").encode())
+        await w.drain()
+        try:
+            head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 15)
+        except Exception as e:
+            _log(f"music no response from {u.hostname}: {e!r}")
+            w.close()
+            break
+        lines = head.decode("latin-1").split("\r\n")
+        parts = lines[0].split(" ", 2)
+        code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        hdrs = {}
+        for ln in lines[1:]:
+            k, _, v = ln.partition(":")
+            hdrs[k.strip().lower()] = v.strip()
+        if code in (301, 302, 303, 307, 308) and hdrs.get("location"):
+            w.close()
+            target = urllib.parse.urljoin(target, hdrs["location"])
+            continue
+        if code != 200:
+            _log(f"music HTTP {code} from {u.hostname}")
+            w.close()
+            break
+        ctype = hdrs.get("content-type", "audio/mpeg")
+        writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nCache-Control: no-store\r\n"
+                      f"Connection: close\r\n\r\n").encode())
+        try:
+            while True:
+                chunk = await r.read(16384)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                await writer.drain()
+        except Exception:
+            pass   # browser stopped listening, or the stream ended
+        finally:
+            w.close()
+        return
+    writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    await writer.drain()
+
+
 def _query_param(path, name):
     try:
         qs = path.split("?", 1)[1] if "?" in path else ""
@@ -5824,6 +6124,17 @@ async def handle_conn(reader, writer):
                         await writer.drain()
                     else:
                         await serve_anim(anim_id, writer, _query_param(path, "agent_id"))
+                elif clean_path == "/music":
+                    await serve_music(_query_param(path, "url") or "", writer, _query_param(path, "agent_id"))
+                elif clean_path.startswith("/sound/"):
+                    sound_id = clean_path[len("/sound/"):]
+                    try:
+                        sound_id = str(uuidlib.UUID(sound_id))
+                    except ValueError:
+                        writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                    else:
+                        await serve_sound(sound_id, writer, _query_param(path, "agent_id"))
                 elif clean_path.startswith("/mesh/"):
                     mesh_id = clean_path[len("/mesh/"):]
                     try:

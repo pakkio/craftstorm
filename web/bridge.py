@@ -43,6 +43,7 @@ import mimetypes
 import os
 import posixpath
 import socket
+import ssl
 import struct
 import urllib.parse
 import uuid as uuidlib
@@ -74,6 +75,16 @@ def _log(msg):
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = 8088  # single port for both the static page and the WebSocket
+# Optional HTTPS listener (same page + WebSocket, as wss://). Browsers only
+# grant the microphone -- i.e. voice -- to a secure origin, so a remote
+# viewer needs this. Enabled when both files are set, e.g. the host's
+# Let's Encrypt pair:
+#   BRIDGE_TLS_CERT=/etc/letsencrypt/live/<host>/fullchain.pem
+#   BRIDGE_TLS_KEY=/etc/letsencrypt/live/<host>/privkey.pem
+# then open https://<host>:8443/ (BRIDGE_TLS_PORT overrides the port).
+TLS_CERT = os.environ.get("BRIDGE_TLS_CERT", "")
+TLS_KEY = os.environ.get("BRIDGE_TLS_KEY", "")
+TLS_PORT = int(os.environ.get("BRIDGE_TLS_PORT", "8443"))
 
 # --------------------------------------------------------------------------
 # On-disk caches (the viewer equivalent is indra/newview/llvocache.cpp).
@@ -6013,10 +6024,43 @@ async def main():
             _log(f"serving page + websocket on http://0.0.0.0:{p}/")
         except Exception as e:
             _log(f"could not bind port {p}: {e}")
+    tasks = []
+    if TLS_CERT and TLS_KEY:
+        try:
+            ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            ctx.load_cert_chain(TLS_CERT, TLS_KEY)
+            s = await asyncio.start_server(handle_conn, "0.0.0.0", TLS_PORT, ssl=ctx)
+            servers.append(s)
+            tasks.append(_tls_reload_loop(ctx))
+            _log(f"serving page + websocket on https://0.0.0.0:{TLS_PORT}/")
+        except Exception as e:
+            _log(f"could not start HTTPS on port {TLS_PORT}: {e}")
     if not servers:
         _log("fatal: no ports could be bound")
         return
-    await asyncio.gather(*(s.serve_forever() for s in servers))
+    await asyncio.gather(*(s.serve_forever() for s in servers), *tasks)
+
+
+async def _tls_reload_loop(ctx):
+    """Pick up a renewed certificate without a restart. Let's Encrypt
+    renews in place; loading the new pair into the live context applies it
+    to every handshake from then on (open connections keep the old one)."""
+    def stamp():
+        try:
+            return (os.path.getmtime(TLS_CERT), os.path.getmtime(TLS_KEY))
+        except OSError:
+            return None
+    last = stamp()
+    while True:
+        await asyncio.sleep(3600)
+        now = stamp()
+        if now and now != last:
+            try:
+                ctx.load_cert_chain(TLS_CERT, TLS_KEY)
+                last = now
+                _log("TLS certificate reloaded")
+            except Exception as e:
+                _log(f"TLS certificate reload failed: {e}")
 
 
 if __name__ == "__main__":

@@ -7173,6 +7173,7 @@ const bridge = new BridgeClient({
     // Media cannot survive the signaling path going away; drop the call
     // silently (reconnect re-provisions on demand, same as Firestorm).
     if (voiceClient && voiceClient.state !== 'off') voiceClient.stop();
+    voiceAutoTried = false;   // the next login auto-joins again
     refreshVoiceUI();
     if (!wasLoggedIn && !reconnectTimer) setLoginInProgress(false);
     if (wasLoggedIn) scheduleBridgeReconnect();
@@ -7952,11 +7953,13 @@ function handleBridgeMessage(msg) {
       loggedIn = true;
       setLoginInProgress(false);
       onLoggedIn(msg);
+      maybeAutoStartVoice();
       break;
     case 'voice_caps':
       voiceCaps = { provision: !!msg.provision, signaling: !!msg.signaling };
       console.log(`[voice] region caps: provision=${voiceCaps.provision} signaling=${voiceCaps.signaling}`);
       refreshVoiceUI();
+      maybeAutoStartVoice();
       break;
     case 'voice_cap_response':
       voiceClient?.onCapResponse(msg);
@@ -8729,12 +8732,202 @@ function renderVoiceRoster() {
   }
 }
 
+// --------------------------------------------------------------------
+// Voice visualizer: the desktop viewer's white dot over every avatar in the
+// voice channel, with waves that fire while it speaks. A straight port of
+// LLVoiceVisualizer::render (indra/newview/llvoicevisualizer.cpp): same
+// textures (skins/default voice_meter_dot / voice_meter_rings, white with the
+// shape in alpha), same sizes, timings and gray -> green -> red tint.
+// --------------------------------------------------------------------
+const VV_HEIGHT_ABOVE_HEAD = 0.3;
+const VV_RED_THRESHOLD = 0.7;      // LLVoiceClient::OVERDRIVEN_POWER_LEVEL
+const VV_GREEN_THRESHOLD = 0.2;
+const VV_FADE_OUT_DURATION = 0.4;
+const VV_EXPANSION_RATE = 1.0;
+const VV_EXPANSION_MAX = 1.5;
+const VV_WAVE_WIDTH_SCALE = 0.03;
+const VV_WAVE_HEIGHT_SCALE = 0.02;
+const VV_BASE_BRIGHTNESS = 0.7;
+const VV_DOT_SIZE = 0.05;
+const VV_DOT_OPACITY = 0.7;
+const VV_WAVE_MOTION_RATE = 1.5;
+const VV_NUM_WAVES = 7;            // index 0 is the dot's own slot (zero size)
+const _vvLoader = new THREE.TextureLoader();
+const _vvDotTex = _vvLoader.load('assets/voice_meter_dot.png');
+const _vvRingTex = _vvLoader.load('assets/voice_meter_rings.png');
+_vvDotTex.colorSpace = THREE.SRGBColorSpace;
+_vvRingTex.colorSpace = THREE.SRGBColorSpace;
+const voiceVisualizers = new Map(); // agentId -> {group, dot, waves[], state}
+const _vvHeadPos = new THREE.Vector3();
+let _vvLastT = 0;
+let _vvSelfLevel = 0;
+
+// Same gray -> green -> red ramp as the waves, written to the Mic button.
+let _micMeterShown = -1;
+function updateMicMeter(level) {
+  if (!micBtn) return;
+  const lvl = Math.round(Math.max(0, Math.min(1, level)) * 50) / 50;
+  if (lvl === _micMeterShown) return;   // style writes only on change
+  _micMeterShown = lvl;
+  let col;
+  if (lvl >= VV_RED_THRESHOLD) col = 'rgb(255,51,51)';
+  else if (lvl < VV_GREEN_THRESHOLD) col = 'rgb(179,179,179)';
+  else {
+    const f = (lvl - VV_GREEN_THRESHOLD) / (1 - VV_GREEN_THRESHOLD);
+    const c = (v) => Math.round(v * 255);
+    col = `rgb(${c(VV_BASE_BRIGHTNESS * (1 - f))},${c(VV_BASE_BRIGHTNESS + f * (1 - VV_BASE_BRIGHTNESS))},${c(VV_BASE_BRIGHTNESS * (1 - f))})`;
+  }
+  micBtn.style.setProperty('--mic-lvl', String(lvl));
+  micBtn.style.setProperty('--mic-col', col);
+}
+
+function makeVoiceVisualizer() {
+  const group = new THREE.Group();
+  const spriteMat = (map) => new THREE.SpriteMaterial({ map, transparent: true, depthWrite: false,
+                                                        depthTest: true, fog: false, toneMapped: false });
+  const dot = new THREE.Sprite(spriteMat(_vvDotTex));
+  dot.material.opacity = VV_DOT_OPACITY;
+  dot.scale.set(VV_DOT_SIZE * 2, VV_DOT_SIZE * 2, 1);
+  dot.renderOrder = 10;
+  group.add(dot);
+  const waves = [];
+  for (let i = 0; i < VV_NUM_WAVES; i++) {
+    const w = new THREE.Sprite(spriteMat(_vvRingTex));
+    w.visible = false;
+    w.renderOrder = 11;
+    group.add(w);
+    waves.push({ sprite: w, active: false, opacity: 1, expansion: 1, fadeStart: 0 });
+  }
+  scene.add(group);
+  return { group, dot, waves };
+}
+
+function disposeVoiceVisualizer(v) {
+  scene.remove(v.group);
+  v.dot.material.dispose();
+  for (const w of v.waves) w.sprite.material.dispose();
+}
+
+function voiceAvatarMesh(agentId) {
+  if (agentId && agentId === selfAgentId) return selfAvatarMesh;
+  const m = avatarMeshByFullId.get(agentId);
+  return m && m.parent ? m : null;
+}
+
+function updateVoiceVisualizers(nowMs) {
+  const vc = voiceClient;
+  const on = vc && vc.state === 'on';
+  if (!on) {
+    updateMicMeter(0);
+    if (voiceVisualizers.size) { for (const v of voiceVisualizers.values()) disposeVoiceVisualizer(v); voiceVisualizers.clear(); }
+    return;
+  }
+  const t = nowMs / 1000;
+  const dt = _vvLastT ? Math.min(0.25, t - _vvLastT) : 0;
+  _vvLastT = t;
+  // Our own dot is driven by the local mic, not the server's power report:
+  // alone in the channel the server may never list us, and the local
+  // analyser has no network lag. Same 0.30 speaking threshold as the client.
+  const peers = vc.roster ? [...vc.roster.values()].filter((p) => p.agentId !== selfAgentId) : [];
+  if (selfAgentId) {
+    const mic = vc.getMicLevel();
+    _vvSelfLevel += ((mic == null ? 0 : mic) - _vvSelfLevel) * 0.35;
+    peers.push({ agentId: selfAgentId, level: _vvSelfLevel, speaking: !vc.micMuted && _vvSelfLevel > 0.3, muted: false });
+  }
+  updateMicMeter(vc.micMuted ? 0 : _vvSelfLevel);
+  for (const [id, v] of voiceVisualizers) {
+    if (!peers.some((p) => p.agentId === id)) { disposeVoiceVisualizer(v); voiceVisualizers.delete(id); }
+  }
+  for (const p of peers) {
+    const mesh = voiceAvatarMesh(p.agentId);
+    let v = voiceVisualizers.get(p.agentId);
+    if (!mesh) { if (v) v.group.visible = false; continue; }
+    if (!v) { v = makeVoiceVisualizer(); voiceVisualizers.set(p.agentId, v); }
+    v.group.visible = mesh.visible !== false;
+    if (!v.group.visible) continue;
+    // Over the head joint like the desktop (falls back to eye height while
+    // the body is still loading).
+    const head = mesh.userData.bones && mesh.userData.bones.get('mHead');
+    if (head) head.getWorldPosition(_vvHeadPos);
+    else _vvHeadPos.copy(mesh.position).setY(mesh.position.y + EYE_HEIGHT);
+    v.group.position.set(_vvHeadPos.x, _vvHeadPos.y + VV_HEIGHT_ABOVE_HEAD, _vvHeadPos.z);
+
+    const amp = Math.max(0, Math.min(1, p.level || 0));
+    const speaking = !!p.speaking && (!p.muted || p.agentId === selfAgentId);
+    if (speaking) {
+      const fraction = Math.min(1, (amp - 0.2) / (0.7 - 0.2));
+      const level = 1 + Math.trunc(fraction * (VV_NUM_WAVES - 2));
+      for (let i = 0; i < level + 1 && i < VV_NUM_WAVES; i++) {
+        const w = v.waves[i];
+        w.active = true; w.opacity = 1; w.fadeStart = t;
+      }
+    }
+    let r, g, b;
+    if (amp < VV_RED_THRESHOLD) {
+      if (amp < VV_GREEN_THRESHOLD) { r = g = b = VV_BASE_BRIGHTNESS; }
+      else {
+        const f = (amp - VV_GREEN_THRESHOLD) / (1 - VV_GREEN_THRESHOLD);
+        r = VV_BASE_BRIGHTNESS - f * VV_BASE_BRIGHTNESS;
+        g = VV_BASE_BRIGHTNESS + f * (1 - VV_BASE_BRIGHTNESS);
+        b = VV_BASE_BRIGHTNESS - f * VV_BASE_BRIGHTNESS;
+      }
+    } else { r = 1; g = 0.2; b = 0.2; }
+    for (let i = 0; i < VV_NUM_WAVES; i++) {
+      const w = v.waves[i];
+      if (!w.active) { w.sprite.visible = false; continue; }
+      w.opacity = 1 - (t - w.fadeStart) / VV_FADE_OUT_DURATION;
+      if (w.opacity < 0) { w.opacity = 0; w.active = false; w.fadeStart = t; }
+      w.expansion *= 1 + VV_EXPANSION_RATE * dt * amp * VV_WAVE_MOTION_RATE;
+      if (w.expansion > VV_EXPANSION_MAX) w.expansion = 1;
+      const width = i * VV_WAVE_WIDTH_SCALE * w.expansion;
+      const height = i * VV_WAVE_HEIGHT_SCALE * w.expansion;
+      w.sprite.visible = w.active && width > 0;
+      w.sprite.scale.set(width * 2, height * 2, 1);
+      w.sprite.material.color.setRGB(r, g, b);
+      w.sprite.material.opacity = w.opacity;
+    }
+  }
+}
+
+// Voice joins by itself after login, like the desktop viewer, once the
+// region grants the voice caps -- unless the user last left voice with the
+// button (remembered per browser; joining with the button turns it back on).
+// Only on a secure origin: anywhere else getUserMedia is refused outright.
+const VOICE_AUTO_KEY = 'craftstorm_voice_auto';
+function voiceAutoWanted() {
+  try { return localStorage.getItem(VOICE_AUTO_KEY) !== '0'; } catch { return true; }
+}
+function setVoiceAutoWanted(on) {
+  try { localStorage.setItem(VOICE_AUTO_KEY, on ? '1' : '0'); } catch {}
+}
+let voiceAutoTried = false;
+function maybeAutoStartVoice() {
+  if (voiceAutoTried || !loggedIn || !voiceCaps.provision || !voiceCaps.signaling) return;
+  if (!voiceAutoWanted() || !window.isSecureContext) return;
+  voiceAutoTried = true;   // once per page: a failure shows "retry", no loop
+  if (!voiceClient) voiceClient = makeVoiceClient();
+  if (voiceClient.state === 'on' || voiceClient.state === 'joining') return;
+  voiceClient.start().then(refreshVoiceUI, refreshVoiceUI);
+  refreshVoiceUI();
+}
+// Started without a click, the audio context may come up suspended (browser
+// autoplay policy): no sound, and a mic meter stuck at zero. The first click
+// or key anywhere resumes it.
+for (const ev of ['pointerdown', 'keydown']) {
+  window.addEventListener(ev, () => {
+    const ctx = voiceClient && voiceClient.audioCtx;
+    if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+  }, { capture: true });
+}
+
 if (voiceBtn) {
   voiceBtn.addEventListener('click', async () => {
     if (!voiceClient) voiceClient = makeVoiceClient();
     if (voiceClient.state === 'on') {
+      setVoiceAutoWanted(false);
       await voiceClient.stop();
     } else if (voiceClient.state !== 'joining') {
+      setVoiceAutoWanted(true);
       if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
         addChatLine('System', 'Voice needs microphone access: open the viewer over HTTPS (or localhost).');
         return;
@@ -8749,13 +8942,8 @@ if (micBtn) {
   micBtn.addEventListener('click', () => voiceClient?.toggleMic());
 }
 
-// Mic activity dot on the mic button, twice a second. Cheap: one RMS read.
-setInterval(() => {
-  if (voiceClient?.state === 'on' && micBtn && !voiceClient.micMuted) {
-    const lvl = voiceClient.getMicLevel();
-    micBtn.style.opacity = (lvl !== null && lvl > 0.25) ? '1' : '0.75';
-  }
-}, 500);
+// Mic level: the bar along the Mic button, driven per frame from
+// updateVoiceVisualizers (see updateMicMeter).
 
 // Named places in this world (sim coordinates, spawn-safe heights). Bare /tp
 // lists them. Matching is case-insensitive: exact name/alias first, then
@@ -11944,6 +12132,7 @@ function animate() {
       }
     }
     updateObjectTextSprites();
+    updateVoiceVisualizers(frameStamp);
 
     cullTimer += dt;
     // A pass that yields early (see the UI_YIELD_MS checkpoint) leaves its

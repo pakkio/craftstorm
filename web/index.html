@@ -121,6 +121,14 @@
   .cam-btn:active { background: #3b8a5e; color: #fff; }
   .tbtn { padding: 8px 12px; border-radius: 6px; border: 1px solid #345; background: rgba(20,28,34,.8); color: #cde; cursor: pointer; font-size: 12px; }
   .tbtn:hover { background: rgba(30,40,48,.9); }
+  /* Mic level meter: a bar along the bottom of the Mic button, width = live
+     mic level, tinted like the voice waves (gray / green / red). Driven by
+     --mic-lvl and --mic-col from updateVoiceVisualizers; survives the
+     button's text being rewritten. */
+  #mic-btn { --mic-lvl: 0; --mic-col: #b3b3b3; position: relative;
+    background-image: linear-gradient(var(--mic-col), var(--mic-col));
+    background-repeat: no-repeat; background-position: left bottom;
+    background-size: calc(var(--mic-lvl) * 100%) 4px; }
   .tbtn[disabled] { opacity: .4; cursor: not-allowed; }
 
   /* Voice roster: who is in the call, who is speaking. Rows are clickable

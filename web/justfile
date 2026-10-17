@@ -18,3 +18,11 @@ run-compiled:
 # unit tests against the compiled module
 test-compiled:
     make test-compiled
+
+# build the csfast C extension (bridge.py uses it automatically when present)
+build-fast:
+    make build-fast
+
+# remove the csfast build
+clean-fast:
+    make clean-fast

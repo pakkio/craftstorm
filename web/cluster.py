@@ -50,6 +50,16 @@ def log(msg):
     print(f"[cluster {time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
 
+def _die_with_parent():
+    """Linux: SIGTERM this shard if the front dies (even by SIGKILL), so a
+    crashed front never leaves orphan shards holding the ports."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)   # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
 def pick_shard():
     live = [i for i in range(SHARDS) if shard_up[i]] or list(range(SHARDS))
     best = min(ws_load[i] for i in live)
@@ -151,7 +161,8 @@ async def supervise(i, stop):
     delay = 1.0
     while not stop.is_set():
         started = time.monotonic()
-        proc = await asyncio.create_subprocess_exec(sys.executable, os.path.join(HERE, "bridge.py"), env=env)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, os.path.join(HERE, "bridge.py"), env=env, preexec_fn=_die_with_parent)
         # Up once its port accepts connections.
         for _ in range(100):
             try:

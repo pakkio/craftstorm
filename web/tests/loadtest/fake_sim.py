@@ -46,35 +46,46 @@ def avatar_index(first, last):
     return int(first[4:]) if first.startswith("Load") and first[4:].isdigit() else abs(hash(first)) % 1000
 
 
+TEX_SIZES = (1024, 512, 512, 256, 1024, 512, 2048, 512)      # typical SL mix, a few huge ones
+
+
+def _encode_texture(args):
+    i, n_tex, size = args
+    import numpy as np
+    import imagecodecs
+    y, x = np.mgrid[0:size, 0:size].astype(np.float32) / size
+    ph = (i * 0.37) % 6
+    img = np.stack([
+        (np.sin(x * (3 + i % 11) + ph) * 0.5 + 0.5),
+        (np.cos(y * (4 + i % 7) + ph) * 0.5 + 0.5),
+        ((x * y + i / n_tex) % 1.0)], axis=2)
+    img += np.random.default_rng(i).normal(0, 0.03, img.shape)    # grain: keeps the codestream realistic
+    arr = (np.clip(img, 0, 1) * 255).astype(np.uint8)
+    return imagecodecs.jpeg2k_encode(arr, level=40, codecformat="j2k")
+
+
 class Pools:
     """Assets generated once at start-up."""
 
     def __init__(self, n_tex, n_mesh, rng):
-        import numpy as np
-        import imagecodecs
+        import concurrent.futures
         t0 = time.time()
         self.tex_ids = [str(uuid.uuid5(NS, f"tex{i}")) for i in range(n_tex)]
-        self.tex = {}
-        for i, tid in enumerate(self.tex_ids):
-            size = 1024 if i % 2 == 0 else 512
-            y, x = np.mgrid[0:size, 0:size].astype(np.float32) / size
-            ph = rng.random() * 6
-            img = np.stack([
-                (np.sin(x * (3 + i) + ph) * 0.5 + 0.5),
-                (np.cos(y * (4 + i % 5) + ph) * 0.5 + 0.5),
-                ((x * y + i / n_tex) % 1.0)], axis=2)
-            img += np.random.default_rng(i).normal(0, 0.03, img.shape)    # a little grain
-            arr = (np.clip(img, 0, 1) * 255).astype(np.uint8)
-            self.tex[tid] = imagecodecs.jpeg2k_encode(arr, level=40, codecformat="j2k")
+        jobs = [(i, n_tex, TEX_SIZES[i % len(TEX_SIZES)]) for i in range(n_tex)]
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(16, os.cpu_count() or 4)) as ex:
+            self.tex = dict(zip(self.tex_ids, ex.map(_encode_texture, jobs)))
         self.mesh_ids = [str(uuid.uuid5(NS, f"mesh{i}")) for i in range(n_mesh)]
         self.mesh = {mid: self._mesh_asset(random.Random(i)) for i, mid in enumerate(self.mesh_ids)}
         print(f"[fake_sim] asset pool: {n_tex} textures "
-              f"({sum(map(len, self.tex.values())) // 1024} KiB), {n_mesh} meshes, {time.time() - t0:.1f}s", flush=True)
+              f"({sum(map(len, self.tex.values())) // 1024} KiB), {n_mesh} meshes "
+              f"({sum(map(len, self.mesh.values())) // 1024} KiB), {time.time() - t0:.1f}s", flush=True)
 
     @staticmethod
-    def _mesh_asset(rng, faces=3, verts=2500):
+    def _mesh_asset(rng):
+        """A multi-face mesh of a few thousand vertices per face: furniture / building scale."""
         out = []
-        for _ in range(faces):
+        for _ in range(rng.randint(2, 6)):
+            verts = rng.randint(1500, 5000)
             pos = struct.pack(f"<{verts * 3}H", *(rng.randrange(65536) for _ in range(verts * 3)))
             norm = struct.pack(f"<{verts * 3}H", *(rng.randrange(65536) for _ in range(verts * 3)))
             tc = struct.pack(f"<{verts * 2}H", *(rng.randrange(65536) for _ in range(verts * 2)))
@@ -94,12 +105,14 @@ def vfield(data, n=1):
     return struct.pack("<B" if n == 1 else "<H", len(data)) + data
 
 
-def prim_blob(full_id, local_id, pos, scale, tex_id, mesh_id=None):
+def prim_blob(full_id, local_id, pos, scale, tex_id, mesh_id=None, parent=0, crc=None):
     u = bridge.uuid_to_bytes
     b = u(full_id) + struct.pack("<I", local_id) + bytes([9, 0])
-    b += struct.pack("<I", 1000 + local_id) + bytes([0, 0])         # CRC, Material, ClickAction
+    b += struct.pack("<I", crc if crc is not None else 1000 + local_id) + bytes([0, 0])   # CRC, Material, ClickAction
     b += struct.pack("<fff", *scale) + struct.pack("<fff", *pos) + struct.pack("<fff", 0, 0, 0)
-    b += struct.pack("<I", 0) + bytes(16)                          # flags, owner
+    b += struct.pack("<I", 0x20 if parent else 0) + bytes(16)      # flags (0x20 = has parent), owner
+    if parent:
+        b += struct.pack("<I", parent)
     if mesh_id:
         params = u(mesh_id) + bytes([5])                           # PARAMS_SCULPT, type 5 = mesh
         b += bytes([1]) + struct.pack("<HI", 0x30, len(params)) + params
@@ -176,15 +189,30 @@ class Sim(asyncio.DatagramProtocol):
         self.args = args
         self.pools = pools
         rng = random.Random(7)
-        self.prims = []
+        self.prims = []            # (flags, blob) in announce order
+        self.prim_info = {}        # local id -> (full_id, pos, scale, tex, mesh, parent)
+        lid = PRIM_LOCAL_BASE
+
+        def add(pos, scale, tex, mesh=None, parent=0):
+            nonlocal lid
+            fid = str(uuid.uuid5(NS, f"prim{lid}"))
+            self.prim_info[lid] = [fid, pos, scale, tex, mesh, parent, 0]
+            self.prims.append((0, prim_blob(fid, lid, pos, scale, tex, mesh, parent)))
+            lid += 1
+            return lid - 1
+        # Scattered simple prims (walls, floors, signs)
         for i in range(args.prims):
-            lid = PRIM_LOCAL_BASE + i
-            pos = (128 + rng.uniform(-60, 60), 128 + rng.uniform(-60, 60), 22 + rng.uniform(0, 8))
-            mesh = pools.mesh_ids[i % len(pools.mesh_ids)] if i % 5 == 0 else None
-            blob = prim_blob(str(uuid.uuid5(NS, f"prim{i}")), lid, pos,
-                             (rng.uniform(.5, 4), rng.uniform(.5, 4), rng.uniform(.5, 4)),
-                             pools.tex_ids[i % len(pools.tex_ids)], mesh)
-            self.prims.append((0, blob))
+            add((128 + rng.uniform(-70, 70), 128 + rng.uniform(-70, 70), 22 + rng.uniform(0, 8)),
+                (rng.uniform(.5, 6), rng.uniform(.5, 6), rng.uniform(.5, 4)),
+                pools.tex_ids[rng.randrange(len(pools.tex_ids))])
+        # Complex objects: a mesh root with child prims, each textured differently
+        for i in range(args.complex):
+            ppos = (128 + rng.uniform(-70, 70), 128 + rng.uniform(-70, 70), 22 + rng.uniform(0, 8))
+            root = add(ppos, (2, 2, 2), pools.tex_ids[rng.randrange(len(pools.tex_ids))],
+                       pools.mesh_ids[i % len(pools.mesh_ids)])
+            for _ in range(args.children):
+                add((ppos[0] + rng.uniform(-2, 2), ppos[1] + rng.uniform(-2, 2), ppos[2] + rng.uniform(0, 2)),
+                    (rng.uniform(.2, 1.5),) * 3, pools.tex_ids[rng.randrange(len(pools.tex_ids))], None, root)
         self.circuits = {}          # addr -> dict(agent, session, idx)
         self.by_code = {}
         self.avatars = {}           # idx -> [x, y, heading, moving]
@@ -207,19 +235,20 @@ class Sim(asyncio.DatagramProtocol):
         self.stats["udp_in"] += 1
         if len(data) < 8:
             return
-        mn = data[6 + data[5]]
+        off = 6 + data[5]
+        mn = data[off]
         if mn == 4:                                   # AgentUpdate: the 10 Hz firehose
             return
         if mn != 0xFF:
-            return
-        freq_b = data[6 + data[5] + 1]
-        if freq_b == 0xFF:
-            num = struct.unpack(">H", data[6 + data[5] + 2:6 + data[5] + 4])[0]
+            name = bridge.NUM_TO_NAME.get((bridge.FREQ_HIGH, mn))
+            body = data[off + 1:]
+        elif data[off + 1] == 0xFF:
+            num = struct.unpack(">H", data[off + 2:off + 4])[0]
             name = bridge.NUM_TO_NAME.get((bridge.FREQ_LOW, num))
-            body = data[6 + data[5] + 4:]
+            body = data[off + 4:]
         else:
-            name = bridge.NUM_TO_NAME.get((bridge.FREQ_MEDIUM, freq_b))
-            body = data[6 + data[5] + 2:]
+            name = bridge.NUM_TO_NAME.get((bridge.FREQ_MEDIUM, data[off + 1]))
+            body = data[off + 2:]
         if name == "UseCircuitCode":
             code = struct.unpack_from("<I", body)[0]
             info = self.by_code.get(code)
@@ -229,6 +258,23 @@ class Sim(asyncio.DatagramProtocol):
             info = self.circuits.get(addr)
             if info:
                 asyncio.get_running_loop().create_task(self.enter(addr, info))
+        elif name == "ObjectGrab":
+            # A touched scripted object changes: re-announce it to everyone,
+            # as a script nudging its prim would.
+            info = self.circuits.get(addr)
+            lid_ = struct.unpack_from("<I", body, 32)[0] if info else 0
+            pi = self.prim_info.get(lid_)
+            if pi:
+                pi[1] = (pi[1][0] + random.uniform(-.3, .3), pi[1][1] + random.uniform(-.3, .3), pi[1][2])
+                pi[6] += 1
+                self.broadcast(compressed_packet([(0, prim_blob(pi[0], lid_, pi[1], pi[2], pi[3], pi[4], pi[5], 5000 + pi[6]))]))
+        elif name == "AgentRequestSit":
+            info = self.circuits.get(addr)
+            av = self.avatars.get(info["idx"]) if info else None
+            if av is not None:
+                pi = random.choice(list(self.prim_info.values()))
+                av[0], av[1], av[3] = pi[1][0], pi[1][1], False
+                self.broadcast(terse_packet([(AVATAR_LOCAL_BASE + info["idx"], (av[0], av[1], 25.0), 0.0)]))
         elif name == "ChatFromViewer":
             info = self.circuits.get(addr)
             if info:
@@ -343,16 +389,18 @@ async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--http-port", type=int, default=19000)
     ap.add_argument("--udp-port", type=int, default=19001)
-    ap.add_argument("--prims", type=int, default=300)
-    ap.add_argument("--textures", type=int, default=24)
-    ap.add_argument("--meshes", type=int, default=12)
+    ap.add_argument("--prims", type=int, default=300, help="simple scattered prims")
+    ap.add_argument("--complex", type=int, default=100, help="complex objects: a mesh root plus child prims")
+    ap.add_argument("--children", type=int, default=5, help="child prims per complex object")
+    ap.add_argument("--textures", type=int, default=100)
+    ap.add_argument("--meshes", type=int, default=100)
     args = ap.parse_args()
     pools = await asyncio.get_running_loop().run_in_executor(None, Pools, args.textures, args.meshes, random.Random(1))
     sim = Sim(args, pools)
     loop = asyncio.get_running_loop()
     await loop.create_datagram_endpoint(lambda: sim, local_addr=("127.0.0.1", args.udp_port))
     await asyncio.start_server(sim.http, "127.0.0.1", args.http_port)
-    print(f"[fake_sim] ready http={args.http_port} udp={args.udp_port} prims={args.prims}", flush=True)
+    print(f"[fake_sim] ready http={args.http_port} udp={args.udp_port} prims={len(sim.prims)}", flush=True)
     await asyncio.gather(sim.move_loop(), sim.stats_loop())
 
 

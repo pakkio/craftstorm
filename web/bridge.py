@@ -133,6 +133,12 @@ OBJECT_CACHE_SAVE_INTERVAL = 60.0
 CACHE_MAX_AGE_DAYS = float(os.environ.get("CRAFTSTORM_CACHE_MAX_AGE_DAYS", "7"))
 
 
+def _tmp_path(path):
+    """A temp name no other writer can share: pid alone is not enough, since
+    several threads (one per session saving a busy region) write the same file."""
+    return f"{path}.{os.getpid()}.{uuidlib.uuid4().hex[:8]}.tmp"
+
+
 def _cache_touch(path):
     """Mark an entry as used.
 
@@ -246,7 +252,7 @@ def _texture_cache_store(texture_id, data, variant=None):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         # Write-then-rename so a crash mid-write cannot leave a truncated image
         # that would be served as valid on the next run.
-        tmp = f"{path}.{os.getpid()}.tmp"
+        tmp = _tmp_path(path)
         with open(tmp, "wb") as f:
             f.write(data)
         os.replace(tmp, path)
@@ -273,7 +279,7 @@ def _mesh_cache_store(mesh_id, data):
     path = _mesh_cache_path(mesh_id)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
+        tmp = _tmp_path(path)
         with gzip.open(tmp, "wb", compresslevel=6) as f:
             f.write(data)
         os.replace(tmp, path)
@@ -300,7 +306,7 @@ def _anim_cache_store(anim_id, data):
     path = _anim_cache_path(anim_id)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
+        tmp = _tmp_path(path)
         with gzip.open(tmp, "wb", compresslevel=6) as f:
             f.write(data)
         os.replace(tmp, path)
@@ -336,7 +342,7 @@ def _object_cache_store(region_key, entries):
     path = _object_cache_path(region_key)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
+        tmp = _tmp_path(path)
         with gzip.open(tmp, "wt", compresslevel=6) as f:
             json.dump(entries, f, separators=(",", ":"))
         os.replace(tmp, path)
@@ -5322,7 +5328,7 @@ def _sound_disk_store(sound_id, data):
     path = _sound_cache_path(sound_id)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
+        tmp = _tmp_path(path)
         with open(tmp, "wb") as f:
             f.write(data)
         os.replace(tmp, path)

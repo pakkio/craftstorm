@@ -61,7 +61,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("single", "cluster"), default="single")
     ap.add_argument("--users", type=int, default=200)
-    ap.add_argument("--procs", type=int, default=8, help="client processes")
+    ap.add_argument("--procs", type=int, default=10, help="client processes")
     ap.add_argument("--shards", type=int, default=6)
     ap.add_argument("--decode-workers", type=int, default=None)
     ap.add_argument("--duration", type=float, default=60)
@@ -98,6 +98,7 @@ def main():
         procs.append(bridge)
         time.sleep(8)
         cpu0, _ = tree_cpu(bridge.pid)
+        sim0, _ = tree_cpu(sim.pid)
         per = args.users // args.procs
         t0 = time.time()
         cl = []
@@ -108,18 +109,29 @@ def main():
                  "--first", str(k * per), "--count", str(per), "--duration", str(args.duration),
                  "--ramp", str(args.ramp), "--out", out],
                 stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT), out))
-        while any(p.poll() is None for p, _ in cl):
+        # Hard stop: a saturated bridge can leave clients waiting on assets long
+        # after their scripted end. Whatever they have written by then counts.
+        deadline = time.time() + args.ramp + args.duration + 45
+        while any(p.poll() is None for p, _ in cl) and time.time() < deadline:
             time.sleep(2)
+        stragglers = 0
+        for p, _ in cl:
+            if p.poll() is None:
+                stragglers += 1
+                p.terminate()
+        time.sleep(1)
         wall = time.time() - t0
         cpu1, nproc = tree_cpu(bridge.pid)
+        sim_cpu = tree_cpu(sim.pid)[0] - sim0
         results = [json.load(open(out)) for _, out in cl if os.path.exists(out)]
         rtts = [r["rtt_ms"] for r in results]
         p50s = sorted(r["p50"] for r in rtts if r["p50"] is not None)
         summary = dict(
             label=args.label, mode=args.mode, users=args.users,
             shards=args.shards if args.mode == "cluster" else 1, decode_workers=args.decode_workers,
-            wall_s=round(wall), client_procs_reported=len(results), bridge_processes=nproc,
+            wall_s=round(wall), client_procs_reported=len(results), client_stragglers_killed=stragglers, bridge_processes=nproc,
             bridge_cpu_s=round(cpu1 - cpu0), bridge_cpu_cores_avg=round((cpu1 - cpu0) / wall, 2),
+            fake_sim_cores_avg=round(sim_cpu / wall, 2),
             rtt_p50_ms=p50s[len(p50s) // 2] if p50s else None,
             rtt_p95_worst_proc_ms=max((r["p95"] or 0) for r in rtts) if rtts else None,
             rtt_max_ms=max((r["max"] or 0) for r in rtts) if rtts else None,

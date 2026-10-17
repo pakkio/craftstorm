@@ -81,6 +81,7 @@ class Client:
         self.sem = assets_sem
         self.agent = None
         self.seen_tex, self.seen_mesh = set(), set()
+        self.held = set()          # assets this browser keeps across page loads (IndexedDB)
         self.local_ids = []
         self.cookie = None
         self.writer = None
@@ -90,16 +91,17 @@ class Client:
         self.writer.write(ws_encode(json.dumps(obj)))
         await self.writer.drain()
 
-    async def fetch_asset(self, kind, aid):
-        edge = random.choice([256, 512, 512])
-        path = (f"/texture/{aid}?agent_id={self.agent}&edge={edge}" if kind == "tex"
+    async def fetch_asset(self, kind, aid, edge=None, fmt=None):
+        edge = edge or random.choice([128, 256, 256, 512])
+        fmt = fmt if fmt is not None else random.choice(["", "", "&format=webp"])
+        path = (f"/texture/{aid}?agent_id={self.agent}&edge={edge}{fmt}" if kind == "tex"
                 else f"/mesh/{aid}?agent_id={self.agent}")
         async with self.sem:
             t0 = time.monotonic()
             for attempt in range(40):               # 503 = caps not negotiated yet
                 try:
                     status, _, body = await asyncio.wait_for(
-                        http_get(self.args.host, self.args.port, path, self.cookie), 60)
+                        http_get(self.args.host, self.args.port, path, self.cookie), 30)
                 except Exception as e:
                     self.s.err(f"{kind} {type(e).__name__}")
                     return
@@ -112,6 +114,10 @@ class Client:
             if kind == "tex":
                 self.s.counts["tex_bytes"] += len(body)
                 self.s.tex_ms.append(ms)
+                if edge < 512 and random.random() < 0.3:
+                    # Camera moved closer: the page asks for the sharper version later.
+                    asyncio.get_event_loop().call_later(
+                        random.uniform(3, 20), lambda: asyncio.ensure_future(self.fetch_asset("tex", aid, 512, "")))
             else:
                 self.s.mesh_ms.append(ms)
         else:
@@ -127,11 +133,15 @@ class Client:
                 for t in o.get("textureIds") or ([o["textureId"]] if o.get("textureId") else []):
                     if t and t not in self.seen_tex:
                         self.seen_tex.add(t)
-                        asyncio.ensure_future(self.fetch_asset("tex", t))
+                        if t not in self.held or random.random() < 0.2:      # browser cache, mostly
+                            self.held.add(t)
+                            asyncio.ensure_future(self.fetch_asset("tex", t))
                 sid = o.get("sculptId")
                 if sid and o.get("isMesh") and sid not in self.seen_mesh:
                     self.seen_mesh.add(sid)
-                    asyncio.ensure_future(self.fetch_asset("mesh", sid))
+                    if sid not in self.held or random.random() < 0.2:
+                        self.held.add(sid)
+                        asyncio.ensure_future(self.fetch_asset("mesh", sid))
 
     async def reader_loop(self, reader):
         while True:
@@ -160,28 +170,32 @@ class Client:
                 self.logged_in.set()
 
     async def behave(self, until):
-        rng = random.Random(self.i)
+        rng = random.Random(self.i * 7919 + int(time.time()) % 97)
         n = 0
         sitting = False
         while time.monotonic() < until:
-            await asyncio.sleep(rng.uniform(0.4, 2.5))
+            await asyncio.sleep(rng.uniform(0.15, 1.2))
             roll = rng.random()
-            if sitting:
+            if sitting and roll < 0.5:
                 await self.send({"type": "stand"}); sitting = False
-            elif roll < 0.45:
+            elif roll < 0.35:
                 await self.send({"type": "move", "keys": CTRL_AT_POS, "yaw": rng.uniform(0, 6.28),
-                                 "cameraPos": [128, 128, 30]})
+                                 "cameraPos": [rng.uniform(60, 200), rng.uniform(60, 200), 30]})
                 self.s.counts["moves"] += 1
-            elif roll < 0.6:
+            elif roll < 0.45:
                 await self.send({"type": "move", "keys": 0, "yaw": 0.0, "cameraPos": [128, 128, 30]})
-            elif roll < 0.75 and self.local_ids:
+            elif roll < 0.65 and self.local_ids:
                 await self.send({"type": "touch", "localId": rng.choice(self.local_ids)})
                 self.s.counts["touches"] += 1
-            elif roll < 0.85:
+            elif roll < 0.73 and not sitting:
                 await self.send({"type": "sit", "fullId": self.agent})
                 sitting = True
                 self.s.counts["sits"] += 1
-            if rng.random() < 0.5:
+            elif roll < 0.80:
+                await self.send({"type": "set_draw_distance", "meters": rng.choice([64, 96, 128, 192, 256])})
+            elif roll < 0.88 and self.local_ids:
+                await self.send({"type": "request_object_properties", "fullId": self.agent})
+            if rng.random() < 0.35:
                 n += 1
                 self.t_ping[n] = time.monotonic()
                 self.s.counts["pings"] += 1
@@ -189,11 +203,19 @@ class Client:
 
     async def run(self, start_at, until):
         await asyncio.sleep(start_at)
+        while time.monotonic() < until - 5:
+            life = min(until, time.monotonic() + random.uniform(45, 90))
+            await self.session(life)
+            self.s.counts["sessions"] = self.s.counts.get("sessions", 0) + 1
+
+    async def session(self, until):
         a = self.args
+        self.seen_tex, self.seen_mesh, self.local_ids = set(), set(), []
         try:
-            status, head, _ = await http_get(a.host, a.port, "/", None, read_body=False)
+            status, head, _ = await http_get(a.host, a.port, "/", self.cookie, read_body=False)
             m = re.search(r"Set-Cookie: (cs_shard=\d+)", head)
-            self.cookie = m.group(1) if m else None
+            if m:
+                self.cookie = m.group(1)
             reader, self.writer = await asyncio.open_connection(a.host, a.port)
             key = base64.b64encode(os.urandom(16)).decode()
             self.writer.write((f"GET / HTTP/1.1\r\nHost: {a.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -204,11 +226,9 @@ class Client:
             self.logged_in = asyncio.Event()
             rl = asyncio.ensure_future(self.reader_loop(reader))
             t0 = time.monotonic()
-            idx = self.i
-            from hashlib import md5   # agent id is what the fake sim derives; only used in asset URLs
             import uuid
-            self.agent = str(uuid.uuid5(uuid.UUID("12345678-1234-5678-1234-567812345678"), f"Load{idx} Test"))
-            await self.send({"type": "login", "first": f"Load{idx}", "last": "Test", "passwd": "x",
+            self.agent = str(uuid.uuid5(uuid.UUID("12345678-1234-5678-1234-567812345678"), f"Load{self.i} Test"))
+            await self.send({"type": "login", "first": f"Load{self.i}", "last": "Test", "passwd": "x",
                              "loginUri": f"http://127.0.0.1:{a.sim_http}/", "startType": "last"})
             await asyncio.wait_for(self.logged_in.wait(), 60)
             self.s.login_s.append(time.monotonic() - t0)
@@ -218,6 +238,7 @@ class Client:
             self.writer.close()
         except Exception as e:
             self.s.err(f"client {type(e).__name__}: {str(e)[:60]}")
+            await asyncio.sleep(2)
 
 
 def pct(v, p):
@@ -242,7 +263,14 @@ async def main():
     sem = asyncio.Semaphore(6 * max(1, args.count))        # ~6 parallel asset fetches per browser
     t_end = time.monotonic() + args.ramp + args.duration
     clients = [Client(args.first + k, args, stats, asyncio.Semaphore(6)) for k in range(args.count)]
-    await asyncio.gather(*(c.run(args.ramp * k / max(1, args.count), t_end) for k, c in enumerate(clients)))
+    main_task = asyncio.ensure_future(asyncio.gather(
+        *(c.run(args.ramp * k / max(1, args.count), t_end) for k, c in enumerate(clients)), return_exceptions=True))
+    import signal
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main_task.cancel)   # runner's hard stop: still report
+    try:
+        await main_task
+    except asyncio.CancelledError:
+        stats.err("cut off by runner deadline")
     res = dict(counts=stats.counts, errors=stats.errors,
                rtt_ms=dict(n=len(stats.rtt), p50=pct(stats.rtt, 50), p95=pct(stats.rtt, 95), p99=pct(stats.rtt, 99),
                            max=round(max(stats.rtt), 1) if stats.rtt else None),

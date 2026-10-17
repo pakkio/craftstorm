@@ -16,8 +16,14 @@ The shards share CRAFTSTORM_CACHE_DIR (textures, meshes, anims, objects), so
 an asset one shard decoded is a disk hit for the others; bridge.py serialises
 concurrent fetches of the same asset across shards with file locks.
 
-    python3 cluster.py                 # CRAFTSTORM_SHARDS shards (default: cores - 1)
+    python3 cluster.py                 # CRAFTSTORM_SHARDS shards (default: 8, fewer on small hosts)
     BRIDGE_PORT=8088 CRAFTSTORM_SHARDS=4 python3 cluster.py
+
+Assets (/texture, /mesh, /anim, /sound) are cached in the front itself: they
+are addressed by UUID, so one copy serves every user. A request for an asset
+nobody has asked for yet goes to one shard; users asking for the same asset
+meanwhile wait for that one answer instead of each reaching a shard.
+CRAFTSTORM_FRONT_CACHE_MB sizes the cache (default 1024, 0 disables).
 
 The front only copies bytes, but it is still one Python process; behind a
 big public deployment prefer nginx with `hash $cookie_cs_shard` (see
@@ -27,6 +33,7 @@ terminates TLS and talks plain HTTP to the shards over loopback.
 """
 import asyncio
 import os
+from collections import OrderedDict
 import signal
 import ssl
 import subprocess
@@ -36,9 +43,14 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("BRIDGE_PORT", "8088"))
 TLS_PORT = int(os.environ.get("BRIDGE_TLS_PORT", "8443"))
-SHARDS = int(os.environ.get("CRAFTSTORM_SHARDS", str(max(1, (os.cpu_count() or 2) - 1))))
+# 8 measured best for 200 users on a 32-core host (tests/loadtest/sweep.py):
+# 12 was slower again. Capped by the core count on smaller machines.
+SHARDS = int(os.environ.get("CRAFTSTORM_SHARDS", str(max(1, min(8, (os.cpu_count() or 2) - 1)))))
 SHARD_BASE_PORT = int(os.environ.get("CRAFTSTORM_SHARD_BASE_PORT", "18100"))
 COOKIE = "cs_shard"
+ASSET_PREFIXES = ("/texture/", "/mesh/", "/anim/", "/sound/")
+CACHE_BYTES = int(os.environ.get("CRAFTSTORM_FRONT_CACHE_MB", "1024")) * 1048576
+MAX_ASSET_RESPONSE = 64 * 1048576
 MAX_HEAD = 64 * 1024
 
 ws_load = []            # live WebSocket pipes per shard
@@ -87,6 +99,103 @@ def cookie_shard(headers):
     return None
 
 
+class ResponseCache:
+    """Byte-bounded LRU of complete HTTP responses."""
+
+    def __init__(self, limit):
+        self.limit, self.size, self.d = limit, 0, OrderedDict()
+        self.hits = self.misses = self.coalesced = 0
+
+    def get(self, key):
+        v = self.d.get(key)
+        if v is not None:
+            self.d.move_to_end(key)
+        return v
+
+    def put(self, key, data):
+        if self.limit <= 0 or len(data) > self.limit // 4:
+            return
+        old = self.d.pop(key, None)
+        if old is not None:
+            self.size -= len(old)
+        self.d[key] = data
+        self.size += len(data)
+        while self.size > self.limit and self.d:
+            _, ev = self.d.popitem(last=False)
+            self.size -= len(ev)
+
+
+cache = ResponseCache(CACHE_BYTES)
+inflight = {}           # cache key -> Future[bytes | None]
+
+
+def asset_key(path, headers):
+    """Cache key: the URL without ?agent_id= (bytes do not depend on who asks),
+    split by gzip for meshes, the one route whose body varies by encoding."""
+    base, _, query = path.partition("?")
+    params = sorted(p for p in query.split("&") if p and not p.startswith("agent_id="))
+    gz = base.startswith("/mesh/") and "gzip" in headers.get("accept-encoding", "").lower()
+    return f"{base}?{'&'.join(params)}{'|gz' if gz else ''}"
+
+
+def cacheable(resp):
+    return resp.startswith(b"HTTP/1.1 200") and b"immutable" in resp[:600]
+
+
+async def fetch_from_shard(idx, head):
+    """One request/response against a shard (they answer Connection: close)."""
+    r, w = await asyncio.open_connection("127.0.0.1", SHARD_BASE_PORT + idx)
+    try:
+        w.write(head)
+        await w.drain()
+        buf = bytearray()
+        while len(buf) <= MAX_ASSET_RESPONSE:
+            chunk = await r.read(262144)
+            if not chunk:
+                break
+            buf += chunk
+        return bytes(buf)
+    finally:
+        w.close()
+
+
+async def serve_asset(writer, head, path, headers, idx):
+    key = asset_key(path, headers)
+    resp = cache.get(key)
+    if resp is not None:
+        cache.hits += 1
+    else:
+        fut = inflight.get(key)
+        if fut is not None:
+            cache.coalesced += 1
+            try:
+                resp = await asyncio.wait_for(asyncio.shield(fut), 90)
+            except (asyncio.TimeoutError, Exception):
+                resp = None
+        if resp is None:
+            owner = fut is None
+            if owner:
+                fut = asyncio.get_running_loop().create_future()
+                inflight[key] = fut
+                cache.misses += 1
+            try:
+                resp = await asyncio.wait_for(fetch_from_shard(idx, head), 90)
+            except (OSError, asyncio.TimeoutError):
+                resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            finally:
+                if not resp:
+                    resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                if owner:
+                    inflight.pop(key, None)
+                    ok = cacheable(resp) if resp else False
+                    if ok:
+                        cache.put(key, resp)
+                    if not fut.done():
+                        fut.set_result(resp if ok else None)      # waiters retry on their own if not
+    writer.write(resp)
+    await writer.drain()
+
+
 async def pipe(src, dst):
     try:
         while True:
@@ -130,6 +239,9 @@ async def handle(reader, writer):
             return
         if idx is None or not shard_up[idx]:
             idx = pick_shard()
+        if not is_ws and method == "GET" and path.startswith(ASSET_PREFIXES):
+            await serve_asset(writer, head, path, headers, idx)
+            return
         try:
             back_r, back_w = await asyncio.open_connection("127.0.0.1", SHARD_BASE_PORT + idx)
         except OSError:
@@ -214,7 +326,14 @@ async def main():
         ctx.load_cert_chain(cert.split(",")[0].strip(), key.split(",")[0].strip())
         servers.append(await asyncio.start_server(handle, "0.0.0.0", TLS_PORT, ssl=ctx))
         log(f"front on https://0.0.0.0:{TLS_PORT}/")
+    async def stats():
+        while True:
+            await asyncio.sleep(30)
+            log(f"asset cache: {cache.hits} hits, {cache.misses} misses, {cache.coalesced} coalesced, "
+                f"{cache.size // 1048576} MB in {len(cache.d)} entries; ws per shard {ws_load}")
+    stats_task = asyncio.ensure_future(stats())
     await stop.wait()
+    stats_task.cancel()
     log("stopping")
     for s in servers:
         s.close()

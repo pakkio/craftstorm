@@ -63,6 +63,10 @@ import time
 import datetime
 import gzip
 import llsd
+try:                       # several times faster than json for the per-user object stream
+    import orjson
+except ImportError:        # optional: the stdlib path below produces equivalent JSON
+    orjson = None
 
 def _log(msg):
     # stdout only. This used to *also* append to /tmp/bridge.log, which is the
@@ -72,6 +76,17 @@ def _log(msg):
     # the log goes is the launcher's business; redirect stdout to move it.
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
+
+def _jdumps(obj):
+    """Compact JSON as bytes. orjson when available; any value it rejects
+    (ints past 64 bits, non-string keys) falls back to the stdlib encoder."""
+    if orjson is not None:
+        try:
+            return orjson.dumps(obj)
+        except TypeError:
+            pass
+    return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("BRIDGE_PORT", "8088"))  # single port for both the static page and the WebSocket
@@ -1108,7 +1123,9 @@ class Session:
         try:
             # Compact separators save ~5-10% on every frame's object traffic
             # with zero protocol change (same JSON, less whitespace).
-            await self.ws.send(json.dumps(obj, separators=(",", ":")))
+            data = _jdumps(obj)
+            # The real socket frames bytes directly; other transports (tests) take text.
+            await self.ws.send(data if isinstance(self.ws, WSConn) else data.decode("utf-8"))
         except Exception:
             pass
 
@@ -3540,6 +3557,22 @@ class Session:
         # order, which measurement showed is unrelated to distance -- the whole
         # point of _visibility_loop is that the *first* things the browser
         # builds are the ones the avatar is standing next to.
+        self._prefetch_assets(obj)
+
+    def _prefetch_assets(self, obj):
+        """Warm the caches for a held object the browser is about to be sent."""
+        if not PREFETCH:
+            return
+        try:
+            pos = self._abs_pos(obj)
+            if not pos or self._dist(pos, self._ref_pos()) > self.DRAW_DISTANCE:
+                return
+            for tid in obj.get("textureIds") or ():
+                _prefetch_enqueue("tex", tid, self)
+            if obj.get("sculptId") and obj.get("isMesh"):
+                _prefetch_enqueue("mesh", obj["sculptId"], self)
+        except Exception:
+            pass
 
     async def _load_object_cache(self):
         loop = asyncio.get_event_loop()
@@ -4895,7 +4928,7 @@ def _decode_mesh_json(raw, lod="high"):
     asset is invalid. Pure, so it can run in the decode process pool."""
     decoded = _decode_mesh_asset(raw, lod)
     if decoded and decoded.get("faces"):
-        return json.dumps(decoded).encode("utf-8")
+        return _jdumps(decoded)
     return None
 
 
@@ -5366,7 +5399,7 @@ async def serve_sound(sound_id, writer, agent_id=None):
             return
     _mem_cache_put(SOUND_MEM_CACHE, sound_id, data, SOUND_MEM_MAX)
     header = (f"HTTP/1.1 200 OK\r\nContent-Type: audio/ogg\r\n"
-              f"Cache-Control: max-age=86400\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode()
+              f"Cache-Control: {ASSET_CACHE_CONTROL}\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode()
     writer.write(header + data)
     await writer.drain()
 
@@ -5484,13 +5517,87 @@ async def serve_anim(anim_id, writer, agent_id=None):
     json_bytes = json.dumps(clip, separators=(",", ":")).encode("utf-8")
     header = (
         f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-        f"Cache-Control: max-age=86400\r\nContent-Length: {len(json_bytes)}\r\nConnection: close\r\n\r\n"
+        f"Cache-Control: {ASSET_CACHE_CONTROL}\r\nContent-Length: {len(json_bytes)}\r\nConnection: close\r\n\r\n"
     ).encode()
     writer.write(header + json_bytes)
     await writer.drain()
 
 
-async def serve_mesh(mesh_id, writer, agent_id=None, lod="high"):
+# --------------------------------------------------------------------------
+# Asset prefetch. The sim announces a region's objects well before the
+# visibility loop releases them to the browser; the textures and meshes of the
+# ones inside the draw distance are fetched and decoded in the meantime, a few
+# at a time, so the browser's own requests find them in cache. Everything goes
+# through the same _get_texture/_get_mesh paths (and their in-flight de-dup),
+# so a prefetch and a real request for the same asset share one fetch.
+# --------------------------------------------------------------------------
+PREFETCH = os.environ.get("CRAFTSTORM_PREFETCH", "1") != "0"
+PREFETCH_CONCURRENCY = int(os.environ.get("CRAFTSTORM_PREFETCH_CONCURRENCY", "3"))
+_PREFETCH_SEEN = OrderedDict()
+_PREFETCH_SEEN_MAX = 20000
+_PREFETCH_Q = None
+
+
+def _prefetch_enqueue(kind, asset_id, session):
+    global _PREFETCH_Q
+    if not PREFETCH or not asset_id or asset_id == ZERO_UUID_STR:
+        return
+    key = (kind, asset_id)
+    if key in _PREFETCH_SEEN:
+        return
+    if kind == "tex" and (asset_id, MAX_TEXTURE_EDGE, "auto") in TEXTURE_PNG_CACHE:
+        return
+    if kind == "mesh" and asset_id in MESH_JSON_CACHE:
+        return
+    _PREFETCH_SEEN[key] = True
+    if len(_PREFETCH_SEEN) > _PREFETCH_SEEN_MAX:
+        _PREFETCH_SEEN.popitem(last=False)
+    if _PREFETCH_Q is None:
+        _PREFETCH_Q = asyncio.Queue(maxsize=4000)
+        for _ in range(max(1, PREFETCH_CONCURRENCY)):
+            asyncio.ensure_future(_prefetch_worker())
+    try:
+        _PREFETCH_Q.put_nowait((kind, asset_id, session))
+    except asyncio.QueueFull:
+        _PREFETCH_SEEN.pop(key, None)
+
+
+async def _prefetch_worker():
+    while True:
+        kind, asset_id, session = await _PREFETCH_Q.get()
+        if not getattr(session, "alive", False):
+            _PREFETCH_SEEN.pop((kind, asset_id), None)
+            continue
+        try:
+            if kind == "tex":
+                await _get_texture(asset_id, MAX_TEXTURE_EDGE, "auto", session=session)
+            else:
+                await _get_mesh(asset_id, session=session)
+        except AssetHTTPError as err:
+            if err.status == 503:                    # caps not negotiated yet: try again on the next sighting
+                _PREFETCH_SEEN.pop((kind, asset_id), None)
+        except Exception:
+            pass
+
+
+MESH_GZ_CACHE = OrderedDict()   # cache id -> gzip(JSON) bytes, ready to send as Content-Encoding: gzip
+
+
+def _mesh_cache_load_gz(mesh_id):
+    """The stored .json.gz file as it is on disk, without decompressing it."""
+    path = _mesh_cache_path(mesh_id)
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    _cache_touch(path)
+    return data
+
+
+async def _get_mesh(mesh_id, agent_id=None, lod="high", session=None):
+    """Decoded mesh JSON for one asset: memory -> disk -> grid. Raises
+    AssetHTTPError. Shared by the HTTP route and the prefetcher."""
     lod = "low" if lod == "low" else "high"
     # High keeps the bare id as its cache key so existing disk caches stay valid.
     cache_id = mesh_id if lod == "high" else f"{mesh_id}_low"
@@ -5504,12 +5611,10 @@ async def serve_mesh(mesh_id, writer, agent_id=None, lod="high"):
             _mem_cache_put(MESH_JSON_CACHE, cache_id, json_bytes, MESH_CACHE_MAX_ENTRIES)
             _log(f"mesh disk hit {mesh_id[:8]} {len(json_bytes)} bytes")
     if json_bytes is None:
-        session = _active_session(agent_id)
+        session = session or _active_session(agent_id)
         if not session or (not getattr(session, "get_mesh_url", None) and not getattr(session, "get_texture_url", None)):
             _log(f"mesh miss {mesh_id[:8]} no GetMesh/GetTexture CAP yet -> 503")
-            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            await writer.drain()
-            return
+            raise AssetHTTPError(503)
 
         loop = asyncio.get_event_loop()
         future = IN_FLIGHT_MESHES.get(cache_id)
@@ -5543,21 +5648,46 @@ async def serve_mesh(mesh_id, writer, agent_id=None, lod="high"):
             json_bytes = await future
         except asyncio.TimeoutError:
             _log(f"mesh fetch timed out for {mesh_id}")
-            writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            await writer.drain()
-            return
+            raise AssetHTTPError(504)
         except Exception as e:
             _log(f"mesh fetch failed for {mesh_id}: {e}")
-            writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            await writer.drain()
-            return
+            raise AssetHTTPError(404)
     else:
         _log(f"mesh cache hit {mesh_id[:8]}")
+    return json_bytes
+
+
+async def _get_mesh_gz(mesh_id, agent_id=None, lod="high"):
+    """The same mesh, gzip-compressed once and kept, so a browser that accepts
+    gzip gets a few hundred KB instead of several MB of JSON."""
+    lod = "low" if lod == "low" else "high"
+    cache_id = mesh_id if lod == "high" else f"{mesh_id}_low"
+    loop = asyncio.get_event_loop()
+    gz = _mem_cache_get(MESH_GZ_CACHE, cache_id, MESH_CACHE_MAX_ENTRIES)
+    if gz is None:
+        # The disk entry already is gzip: send it as it lies.
+        gz = await loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_load_gz, cache_id)
+    if gz is None:
+        json_bytes = await _get_mesh(mesh_id, agent_id, lod)
+        gz = await loop.run_in_executor(MESH_EXECUTOR, gzip.compress, json_bytes, 6)
+    _mem_cache_put(MESH_GZ_CACHE, cache_id, gz, MESH_CACHE_MAX_ENTRIES)
+    return gz
+
+
+async def serve_mesh(mesh_id, writer, agent_id=None, lod="high", gzip_ok=False):
+    try:
+        if gzip_ok:
+            body, enc = await _get_mesh_gz(mesh_id, agent_id, lod), "Content-Encoding: gzip\r\n"
+        else:
+            body, enc = await _get_mesh(mesh_id, agent_id, lod), ""
+    except AssetHTTPError as err:
+        await _asset_error(writer, err)
+        return
     header = (
-        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-        f"Cache-Control: max-age=86400\r\nContent-Length: {len(json_bytes)}\r\nConnection: close\r\n\r\n"
+        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{enc}Vary: Accept-Encoding\r\n"
+        f"Cache-Control: {ASSET_CACHE_CONTROL}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
     ).encode()
-    writer.write(header + json_bytes)
+    writer.write(header + body)
     await writer.drain()
 
 
@@ -5689,7 +5819,33 @@ def parse_region_handshake_terrain(data, pos):
     }, None
 
 
-async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto", agent_id=None):
+class AssetHTTPError(Exception):
+    """Carries the HTTP status an asset route should answer with."""
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
+_ASSET_ERROR_LINES = {
+    503: b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    504: b"HTTP/1.1 504 Gateway Timeout\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    404: b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+}
+
+# Assets are addressed by UUID, so their bytes never change under one URL; a
+# shared cache (the cluster front, nginx, a CDN) may keep them for the same
+# week the on-disk cache does. The edge/format variants are part of the URL.
+ASSET_CACHE_CONTROL = "public, max-age=604800, immutable"
+
+
+async def _asset_error(writer, err):
+    writer.write(_ASSET_ERROR_LINES.get(err.status, _ASSET_ERROR_LINES[404]))
+    await writer.drain()
+
+
+async def _get_texture(texture_id, edge=MAX_TEXTURE_EDGE, format="auto", agent_id=None, session=None):
+    """Encoded bytes for one texture variant: memory -> disk -> grid (decode in
+    the pool). Raises AssetHTTPError. Shared by the HTTP route and the prefetcher."""
     # Snap up to a power of two so the memory and disk caches hold a handful
     # of sizes per texture, not one per distinct ?edge= a client might send.
     edge = max(128, min(MAX_TEXTURE_EDGE, 1 << (max(edge, 1) - 1).bit_length()))
@@ -5716,12 +5872,10 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
             _mem_cache_put(TEXTURE_PNG_CACHE, cache_key, png, TEXTURE_CACHE_MAX_ENTRIES)
             _log(f"texture disk hit {texture_id[:8]} {len(png)} bytes")
     if png is None:
-        session = _active_session(agent_id)
+        session = session or _active_session(agent_id)
         if not session or not session.get_texture_url:
             _log(f"texture miss {texture_id[:8]} no CAPS yet -> 503")
-            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            await writer.drain()
-            return
+            raise AssetHTTPError(503)
 
         loop = asyncio.get_event_loop()
         future = IN_FLIGHT_TEXTURES.get(cache_key)
@@ -5762,20 +5916,25 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
             png = await future
         except asyncio.TimeoutError:
             _log(f"texture fetch timed out for {texture_id} (leaked worker thread, not retried)")
-            writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            await writer.drain()
-            return
+            raise AssetHTTPError(504)
         except Exception as e:
             _log(f"texture fetch failed for {texture_id}: {e}")
-            writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            await writer.drain()
-            return
+            raise AssetHTTPError(404)
     else:
         _log(f"texture cache hit {texture_id[:8]}")
+    return png
+
+
+async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto", agent_id=None):
+    try:
+        png = await _get_texture(texture_id, edge, format, agent_id)
+    except AssetHTTPError as err:
+        await _asset_error(writer, err)
+        return
     ctype = _texture_content_type(png)
     header = (
         f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n"
-        f"Cache-Control: max-age=86400\r\nContent-Length: {len(png)}\r\nConnection: close\r\n\r\n"
+        f"Cache-Control: {ASSET_CACHE_CONTROL}\r\nContent-Length: {len(png)}\r\nConnection: close\r\n\r\n"
     ).encode()
     writer.write(header + png)
     await writer.drain()
@@ -5812,8 +5971,8 @@ async def ws_recv(reader):
     return ""
 
 
-def ws_frame(text: str) -> bytes:
-    payload = text.encode("utf-8")
+def ws_frame(text) -> bytes:
+    payload = text if isinstance(text, (bytes, bytearray)) else text.encode("utf-8")
     n = len(payload)
     if n < 126:
         header = struct.pack("BB", 0x81, n)
@@ -6429,7 +6588,8 @@ async def handle_conn(reader, writer):
                         await writer.drain()
                     else:
                         await serve_mesh(mesh_id, writer, _query_param(path, "agent_id"),
-                                         _query_param(path, "lod") or "high")
+                                         _query_param(path, "lod") or "high",
+                                         "gzip" in headers.get("accept-encoding", "").lower())
                 else:
                     await serve_static(path, writer)
             finally:

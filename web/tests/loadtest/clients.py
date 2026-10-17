@@ -51,7 +51,7 @@ async def ws_read(reader):
 
 async def http_get(host, port, path, cookie=None, read_body=True):
     r, w = await asyncio.open_connection(host, port)
-    w.write((f"GET {path} HTTP/1.1\r\nHost: {host}\r\n" + (f"Cookie: {cookie}\r\n" if cookie else "")
+    w.write((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: gzip\r\n" + (f"Cookie: {cookie}\r\n" if cookie else "")
              + "Connection: close\r\n\r\n").encode())
     await w.drain()
     head = await r.readuntil(b"\r\n\r\n")

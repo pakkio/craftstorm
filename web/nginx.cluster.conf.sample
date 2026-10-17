@@ -1,0 +1,48 @@
+# Sticky sharding in nginx instead of cluster.py's built-in front.
+# Start each shard yourself:
+#   BRIDGE_HOST=127.0.0.1 BRIDGE_PORT=18100 python3 bridge.py   # and 18101, ...
+# All shards must share CRAFTSTORM_CACHE_DIR.
+#
+# Needs the cs_shard cookie set once per browser (cluster.py does this on the
+# first page load). Here nginx does it: pick a shard at random for new
+# browsers, then keep them there.
+
+upstream craftstorm {
+    hash $cs_shard consistent;
+    server 127.0.0.1:18100;
+    server 127.0.0.1:18101;
+    server 127.0.0.1:18102;
+}
+
+map $cookie_cs_shard $cs_shard {
+    default $cookie_cs_shard;
+    ""      $request_id;          # new browser: spread by a random id
+}
+
+map $cookie_cs_shard $cs_set_cookie {
+    ""      "cs_shard=$request_id; Path=/; Max-Age=86400; SameSite=Lax";
+    default "";                   # already has one: empty header is not sent
+}
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ""      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name example.org;
+    # ssl_certificate / ssl_certificate_key ...
+
+    location / {
+        # Only new browsers get the cookie, so later requests hash identically.
+        add_header Set-Cookie $cs_set_cookie;
+        proxy_pass http://craftstorm;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_read_timeout 1h;
+        proxy_buffering off;
+    }
+}

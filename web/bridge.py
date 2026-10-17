@@ -74,7 +74,8 @@ def _log(msg):
     print(f"[{ts}] {msg}", flush=True)
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
-PORT = 8088  # single port for both the static page and the WebSocket
+PORT = int(os.environ.get("BRIDGE_PORT", "8088"))  # single port for both the static page and the WebSocket
+BIND_HOST = os.environ.get("BRIDGE_HOST", "0.0.0.0")  # cluster.py shards bind 127.0.0.1 behind the front
 # Optional HTTPS listener (same page + WebSocket, as wss://). Browsers only
 # grant the microphone -- i.e. voice -- to a secure origin, so a remote
 # viewer needs this. Enabled when both files are set, e.g. the host's
@@ -176,15 +177,23 @@ def _cache_sweep():
     return removed, freed
 
 
-def _texture_cache_path(texture_id, ext):
+def _texture_cache_path(texture_id, ext, variant=None):
     # Shard on the first byte so a busy grid does not build one flat directory
-    # with tens of thousands of entries in it.
-    return os.path.join(TEXTURE_CACHE_DIR, texture_id[:2], f"{texture_id}.{ext}")
+    # with tens of thousands of entries in it. A variant is a lower-resolution
+    # or WebP/sculpt encoding, stored next to the full-size entry as
+    # <id>.<edge><format>.<ext>; None is the full-size "auto" encoding.
+    tag = f".{variant[0]}{variant[1]}" if variant else ""
+    return os.path.join(TEXTURE_CACHE_DIR, texture_id[:2], f"{texture_id}{tag}.{ext}")
 
 
-def _texture_cache_load(texture_id):
-    for ext in ("jpg", "png"):
-        path = _texture_cache_path(texture_id, ext)
+def _texture_variant(edge, format):
+    """None for the full-size auto encoding, else the (edge, format) key."""
+    return None if (edge == MAX_TEXTURE_EDGE and format == "auto") else (edge, format)
+
+
+def _texture_cache_load(texture_id, variant=None):
+    for ext in (("jpg", "png", "webp") if variant else ("jpg", "png")):
+        path = _texture_cache_path(texture_id, ext, variant)
         try:
             with open(path, "rb") as f:
                 data = f.read()
@@ -192,7 +201,7 @@ def _texture_cache_load(texture_id):
             continue
         _cache_touch(path)
         return data
-    return _texture_cache_migrate(texture_id)
+    return None if variant else _texture_cache_migrate(texture_id)
 
 
 def _texture_cache_migrate(texture_id):
@@ -230,9 +239,9 @@ def _texture_cache_migrate(texture_id):
     return None
 
 
-def _texture_cache_store(texture_id, data):
-    ext = "png" if data[:4] == b"\x89PNG" else "jpg"
-    path = _texture_cache_path(texture_id, ext)
+def _texture_cache_store(texture_id, data, variant=None):
+    ext = "png" if data[:4] == b"\x89PNG" else "webp" if data[8:12] == b"WEBP" else "jpg"
+    path = _texture_cache_path(texture_id, ext, variant)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         # Write-then-rename so a crash mid-write cannot leave a truncated image
@@ -430,6 +439,101 @@ IN_FLIGHT_TEXTURES = {}  # texture uuid -> asyncio.Future
 TEXTURE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="texfetch")
 MESH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="meshfetch")
 TEXTURE_FETCH_TIMEOUT = 25
+
+# --------------------------------------------------------------------------
+# CPU-bound decoding runs in worker processes, not threads. JPEG2000, mesh
+# LLSD and .anim decoding hold the GIL, so on a thread pool a burst of decodes
+# stalled the one event loop that also services every user's UDP circuit and
+# WebSocket. Only bytes cross the process boundary: the fetch stays in a
+# thread (it needs the Session and its caps), the decode of the fetched bytes
+# runs in the pool. CRAFTSTORM_DECODE_WORKERS=0 keeps the old in-thread path.
+# --------------------------------------------------------------------------
+DECODE_WORKERS = int(os.environ.get("CRAFTSTORM_DECODE_WORKERS", str(max(1, min(4, (os.cpu_count() or 2) - 1)))))
+_DECODE_POOL = None
+
+
+def _decode_worker_init():
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_IGN)   # Ctrl-C belongs to the parent
+
+
+def _get_decode_pool():
+    global _DECODE_POOL
+    if DECODE_WORKERS <= 0:
+        return None
+    if _DECODE_POOL is None:
+        import multiprocessing
+        # spawn, not fork: this process is multithreaded by now.
+        _DECODE_POOL = concurrent.futures.ProcessPoolExecutor(
+            max_workers=DECODE_WORKERS, mp_context=multiprocessing.get_context("spawn"),
+            initializer=_decode_worker_init)
+    return _DECODE_POOL
+
+
+async def _run_decode(fn, *args):
+    """Run a pure bytes-in/bytes-out decode in the process pool, falling back
+    to a thread if the pool is disabled or broke (a worker killed by the OOM
+    killer breaks the whole pool; rebuild it for the next call)."""
+    global _DECODE_POOL
+    loop = asyncio.get_event_loop()
+    pool = _get_decode_pool()
+    if pool is not None:
+        try:
+            return await loop.run_in_executor(pool, fn, *args)
+        except concurrent.futures.process.BrokenProcessPool:
+            _log("decode pool broke; rebuilding and retrying in a thread")
+            _DECODE_POOL = None
+            try:
+                pool.shutdown(wait=False)
+            except Exception:
+                pass
+    return await loop.run_in_executor(MESH_EXECUTOR, fn, *args)
+
+
+# --------------------------------------------------------------------------
+# Cross-process fetch lock. Shards (cluster.py) share the on-disk cache, so
+# two of them can ask the grid for the same asset at once. An flock on one of
+# LOCK_SLOTS lock files (slot = hash of the asset key, so files never pile up)
+# lets the second shard wait and then find the first one's result on disk.
+# flock dies with its process, so a crashed shard cannot wedge the others.
+# --------------------------------------------------------------------------
+LOCK_DIR = os.path.join(CACHE_DIR, "locks")
+LOCK_SLOTS = 4096
+LOCK_WAIT = 30.0
+
+
+class _FetchLock:
+    def __init__(self, key):
+        self._key = key
+        self._fd = None
+
+    async def __aenter__(self):
+        try:
+            import fcntl
+            slot = zlib.crc32(self._key.encode()) % LOCK_SLOTS
+            os.makedirs(LOCK_DIR, exist_ok=True)
+            fd = os.open(os.path.join(LOCK_DIR, f"{slot:04x}.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+        except (ImportError, OSError):
+            return self                       # no flock here: just don't coordinate
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._fd = fd
+                return self
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    os.close(fd)              # give up waiting; fetch anyway
+                    return self
+                await asyncio.sleep(0.05)
+            except OSError:
+                os.close(fd)
+                return self
+
+    async def __aexit__(self, *exc):
+        if self._fd is not None:
+            os.close(self._fd)                # closing the fd drops the flock
+            self._fd = None
 
 # --------------------------------------------------------------------------
 # MCP (Model Context Protocol) endpoint: POST /mcp, Streamable-HTTP style.
@@ -4283,6 +4387,12 @@ def _fetch_texture_bytes(base_url, texture_id):
 
 def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_EDGE, format="auto",
                               viewer_asset_url=None):
+    raw = _fetch_texture_raw(get_texture_url, texture_id, viewer_asset_url)
+    return _decode_texture_raw(raw, texture_id, max_edge, format)
+
+
+def _fetch_texture_raw(get_texture_url, texture_id, viewer_asset_url=None):
+    """Network half of the texture path (thread). Returns the JPEG2000 bytes."""
     status, raw = _fetch_texture_bytes(get_texture_url, texture_id)
     # Some grids' legacy GetTexture handler 404s textures that the modern
     # ViewerAsset cap (what current viewers use) serves fine -- flags at Hydra
@@ -4293,6 +4403,12 @@ def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_
             status, raw = va_status, va_raw
     if status != 200:
         raise RuntimeError(f"GetTexture returned {status}")
+    return raw
+
+
+def _decode_texture_raw(raw, texture_id, max_edge=MAX_TEXTURE_EDGE, format="auto"):
+    """CPU half of the texture path: bytes in, browser-ready bytes out. Pure,
+    so it can run in the decode process pool."""
     import io
     try:
         arr = imagecodecs.jpeg2k_decode(raw)
@@ -4746,27 +4862,66 @@ def _decode_mesh_weights(wb, num_verts):
     return skin_index, skin_weight
 
 
-def _fetch_and_decode_mesh(session, mesh_id, lod="high"):
-    urls_to_try = []
+def _mesh_candidates(session, mesh_id):
+    urls = []
     if getattr(session, "get_mesh_url", None):
-        urls_to_try.append((session.get_mesh_url, f"?mesh_id={mesh_id}", True))
+        urls.append((session.get_mesh_url, f"?mesh_id={mesh_id}", True))
     if getattr(session, "get_texture_url", None):
-        urls_to_try.append((session.get_texture_url, f"?texture_id={mesh_id}", False))
-        urls_to_try.append((session.get_texture_url, f"?mesh_id={mesh_id}", False))
+        urls.append((session.get_texture_url, f"?texture_id={mesh_id}", False))
+        urls.append((session.get_texture_url, f"?mesh_id={mesh_id}", False))
+    return urls
 
+
+def _fetch_mesh_raw(base_url, query):
+    """Network half of the mesh path (thread). Returns (status, bytes)."""
+    parsed = urllib.parse.urlsplit(base_url)
+    conn = _make_cap_conn(parsed)
+    try:
+        conn.request("GET", _cap_path(parsed, query.lstrip("?")))
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def _decode_mesh_json(raw, lod="high"):
+    """CPU half of the mesh path: asset bytes -> JSON bytes, or None when the
+    asset is invalid. Pure, so it can run in the decode process pool."""
+    decoded = _decode_mesh_asset(raw, lod)
+    if decoded and decoded.get("faces"):
+        return json.dumps(decoded).encode("utf-8")
+    return None
+
+
+def _fetch_and_decode_mesh(session, mesh_id, lod="high"):
     last_err = None
-    for base_url, query, is_mesh_cap in urls_to_try:
+    for base_url, query, is_mesh_cap in _mesh_candidates(session, mesh_id):
         try:
-            parsed = urllib.parse.urlsplit(base_url)
-            conn = _make_cap_conn(parsed)
-            conn.request("GET", _cap_path(parsed, query.lstrip("?")))
-            resp = conn.getresponse()
-            raw = resp.read()
-            conn.close()
-            if resp.status == 200:
-                decoded = _decode_mesh_asset(raw, lod)
-                if decoded and decoded.get("faces"):
-                    return json.dumps(decoded).encode("utf-8")
+            status, raw = _fetch_mesh_raw(base_url, query)
+            if status == 200:
+                out = _decode_mesh_json(raw, lod)
+                if out:
+                    return out
+                elif is_mesh_cap:
+                    _log(f"GetMesh 200 returned invalid/unsupported mesh data ({len(raw)} bytes) for {mesh_id[:8]}")
+                    break
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"Mesh fetch failed across endpoints: {last_err}")
+
+
+async def _fetch_and_decode_mesh_async(session, mesh_id, lod="high"):
+    """_fetch_and_decode_mesh with the decode moved to the process pool."""
+    loop = asyncio.get_event_loop()
+    last_err = None
+    for base_url, query, is_mesh_cap in _mesh_candidates(session, mesh_id):
+        try:
+            status, raw = await loop.run_in_executor(MESH_EXECUTOR, _fetch_mesh_raw, base_url, query)
+            if status == 200:
+                out = await _run_decode(_decode_mesh_json, raw, lod)
+                if out:
+                    return out
                 elif is_mesh_cap:
                     _log(f"GetMesh 200 returned invalid/unsupported mesh data ({len(raw)} bytes) for {mesh_id[:8]}")
                     break
@@ -5011,7 +5166,7 @@ def _anim_cap_combos(session):
 ANIM_FETCH_TIMEOUT = 15
 
 
-def _fetch_anim_asset(session, anim_id):
+def _fetch_anim_asset(session, anim_id, decode=None):
     """Blocking fetch+decode of one .anim asset. Runs in an executor."""
     sentinel = object()
     memo = getattr(session, "_anim_cap", sentinel)
@@ -5036,7 +5191,7 @@ def _fetch_anim_asset(session, anim_id):
             if resp.status != 200 or not raw:
                 last_err = f"{param} -> HTTP {resp.status}"
                 continue
-            clip = _decode_anim_asset(raw)
+            clip = (decode or _decode_anim_asset)(raw)
             if not clip:
                 last_err = f"{param} -> 200 but not an animation"
                 continue
@@ -5080,12 +5235,19 @@ async def _ensure_anim_clip(session, anim_id):
 
         async def _do_fetch():
             try:
-                clip = await loop.run_in_executor(
-                    MESH_EXECUTOR, _fetch_anim_asset, session, anim_id)
+                async with _FetchLock(f"anim:{anim_id}"):
+                    clip = await loop.run_in_executor(MESH_EXECUTOR, _load_disk)
+                    if clip is None:
+                        # Fetch in a thread, decode in the process pool.
+                        raw = await loop.run_in_executor(
+                            MESH_EXECUTOR, _fetch_anim_asset, session, anim_id, lambda raw: raw)
+                        clip = await _run_decode(_decode_anim_asset, raw)
+                        if not clip:
+                            raise RuntimeError("200 but not an animation")
+                        await loop.run_in_executor(
+                            MESH_EXECUTOR, _anim_cache_store, anim_id,
+                            json.dumps(clip, separators=(",", ":")).encode("utf-8"))
                 _mem_cache_put(ANIM_CLIP_CACHE, anim_id, clip, ANIM_CACHE_MAX_ENTRIES)
-                loop.run_in_executor(
-                    MESH_EXECUTOR, _anim_cache_store, anim_id,
-                    json.dumps(clip, separators=(",", ":")).encode("utf-8"))
                 if not future.done():
                     future.set_result(clip)
             except Exception as ex:
@@ -5351,13 +5513,17 @@ async def serve_mesh(mesh_id, writer, agent_id=None, lod="high"):
             async def _do_mesh_fetch():
                 try:
                     _log(f"mesh fetch {mesh_id[:8]}...")
-                    data = await asyncio.wait_for(
-                        loop.run_in_executor(MESH_EXECUTOR, _fetch_and_decode_mesh, session, mesh_id, lod),
-                        TEXTURE_FETCH_TIMEOUT,
-                    )
+                    async def _fetch_decode():
+                        async with _FetchLock(f"mesh:{cache_id}"):
+                            hit = await loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_load, cache_id)
+                            if hit:
+                                return hit
+                            out = await _fetch_and_decode_mesh_async(session, mesh_id, lod)
+                            await loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_store, cache_id, out)
+                            return out
+                    data = await asyncio.wait_for(_fetch_decode(), TEXTURE_FETCH_TIMEOUT)
                     _mem_cache_put(MESH_JSON_CACHE, cache_id, data, MESH_CACHE_MAX_ENTRIES)
                     _log(f"mesh ok {mesh_id[:8]} {len(data)} bytes")
-                    loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_store, cache_id, data)
                     if not future.done():
                         future.set_result(data)
                 except Exception as ex:
@@ -5518,7 +5684,9 @@ def parse_region_handshake_terrain(data, pos):
 
 
 async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto", agent_id=None):
-    edge = max(128, min(MAX_TEXTURE_EDGE, edge))
+    # Snap up to a power of two so the memory and disk caches hold a handful
+    # of sizes per texture, not one per distinct ?edge= a client might send.
+    edge = max(128, min(MAX_TEXTURE_EDGE, 1 << (max(edge, 1) - 1).bit_length()))
     if format not in ("webp", "sculpt"):
         format = "auto"
     cache_key = (texture_id, edge, format)
@@ -5533,11 +5701,11 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
             _log(f"texture local default {texture_id[:8]} {len(png)} bytes")
     if png is None:
         # Disk before network: this survives a bridge restart and skips the
-        # JPEG2000 decode, which is the expensive half. Disk holds full-res
-        # auto encodes only; graded/webp variants stay memory-only to avoid
-        # exploding the on-disk format matrix.
-        png = None if (edge != MAX_TEXTURE_EDGE or format != "auto") else await asyncio.get_event_loop().run_in_executor(
-            TEXTURE_EXECUTOR, _texture_cache_load, texture_id)
+        # JPEG2000 decode, which is the expensive half. Lower-res and
+        # webp/sculpt variants are on disk too (see _texture_variant); edge is
+        # snapped to powers of two above, so that matrix stays small.
+        png = await asyncio.get_event_loop().run_in_executor(
+            TEXTURE_EXECUTOR, _texture_cache_load, texture_id, _texture_variant(edge, format))
         if png:
             _mem_cache_put(TEXTURE_PNG_CACHE, cache_key, png, TEXTURE_CACHE_MAX_ENTRIES)
             _log(f"texture disk hit {texture_id[:8]} {len(png)} bytes")
@@ -5557,15 +5725,24 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
             async def _do_tex_fetch():
                 try:
                     _log(f"texture fetch {texture_id[:8]}...")
-                    data = await asyncio.wait_for(
-                        loop.run_in_executor(TEXTURE_EXECUTOR, _fetch_and_decode_texture, session.get_texture_url, texture_id, edge, format,
-                                             getattr(session, "viewer_asset_url", None)),
-                        TEXTURE_FETCH_TIMEOUT,
-                    )
+                    async def _fetch_decode():
+                        # Full-size entries are shared with other shards through the
+                        # disk cache: whoever holds the lock fetches, the rest wait
+                        # and then find the file.
+                        variant = _texture_variant(edge, format)
+                        async with _FetchLock(f"tex:{cache_key}"):
+                            hit = await loop.run_in_executor(TEXTURE_EXECUTOR, _texture_cache_load, texture_id, variant)
+                            if hit:
+                                return hit
+                            raw = await loop.run_in_executor(
+                                TEXTURE_EXECUTOR, _fetch_texture_raw, session.get_texture_url, texture_id,
+                                getattr(session, "viewer_asset_url", None))
+                            out = await _run_decode(_decode_texture_raw, raw, texture_id, edge, format)
+                            await loop.run_in_executor(TEXTURE_EXECUTOR, _texture_cache_store, texture_id, out, variant)
+                            return out
+                    data = await asyncio.wait_for(_fetch_decode(), TEXTURE_FETCH_TIMEOUT)
                     _mem_cache_put(TEXTURE_PNG_CACHE, cache_key, data, TEXTURE_CACHE_MAX_ENTRIES)
                     _log(f"texture ok {texture_id[:8]} {len(data)} bytes")
-                    if edge == MAX_TEXTURE_EDGE and format == "auto":
-                        loop.run_in_executor(TEXTURE_EXECUTOR, _texture_cache_store, texture_id, data)
                     if not future.done():
                         future.set_result(data)
                 except Exception as ex:
@@ -6436,9 +6613,9 @@ async def main():
     servers = []
     for p in (PORT,):
         try:
-            s = await asyncio.start_server(handle_conn, "0.0.0.0", p)
+            s = await asyncio.start_server(handle_conn, BIND_HOST, p)
             servers.append(s)
-            _log(f"serving page + websocket on http://0.0.0.0:{p}/")
+            _log(f"serving page + websocket on http://{BIND_HOST}:{p}/")
         except Exception as e:
             _log(f"could not bind port {p}: {e}")
     tasks = []
@@ -6459,11 +6636,11 @@ async def main():
                             return None
                     return None
                 default_ctx.sni_callback = _pick
-            s = await asyncio.start_server(handle_conn, "0.0.0.0", TLS_PORT, ssl=default_ctx)
+            s = await asyncio.start_server(handle_conn, BIND_HOST, TLS_PORT, ssl=default_ctx)
             servers.append(s)
             tasks.append(_tls_reload_loop(ctxs))
             names = ", ".join(sorted({n for *_, ns in ctxs for n in ns}))
-            _log(f"serving page + websocket on https://0.0.0.0:{TLS_PORT}/ ({names})")
+            _log(f"serving page + websocket on https://{BIND_HOST}:{TLS_PORT}/ ({names})")
         except Exception as e:
             _log(f"could not start HTTPS on port {TLS_PORT}: {e}")
     if not servers:

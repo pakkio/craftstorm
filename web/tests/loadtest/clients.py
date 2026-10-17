@@ -266,7 +266,24 @@ async def main():
     main_task = asyncio.ensure_future(asyncio.gather(
         *(c.run(args.ramp * k / max(1, args.count), t_end) for k, c in enumerate(clients)), return_exceptions=True))
     import signal
-    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main_task.cancel)   # runner's hard stop: still report
+    def cut_off():
+        # Say what was still pending, so a slow wind-down is diagnosable from the result file.
+        where = {}
+        for t in asyncio.all_tasks():
+            if t is main_task or t.done():
+                continue
+            coro, chain = t.get_coro(), []
+            while coro is not None:                      # whole await chain, outermost first
+                fr = getattr(coro, "cr_frame", None)
+                if fr is not None:
+                    chain.append(f"{fr.f_code.co_name}:{fr.f_lineno}")
+                coro = getattr(coro, "cr_await", None)
+            key = " > ".join(chain[:7]) or "?"
+            where[key] = where.get(key, 0) + 1
+        for k, v in sorted(where.items(), key=lambda kv: -kv[1])[:6]:
+            stats.err(f"pending at cutoff: {k} x{v}")
+        main_task.cancel()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, cut_off)   # runner's hard stop: still report
     try:
         await main_task
     except asyncio.CancelledError:

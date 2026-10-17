@@ -353,6 +353,17 @@ def _object_cache_load(region_key):
     return out
 
 
+def _object_cache_fresh(region_key, within):
+    """True when the region's object-cache file was rewritten less than
+    `within` seconds ago. Every session in a region holds the same objects,
+    so one writer per interval is enough; without this each of N sessions
+    gzipped and rewrote the whole file every minute."""
+    try:
+        return time.time() - os.path.getmtime(_object_cache_path(region_key)) < within
+    except OSError:
+        return False
+
+
 def _object_cache_store(region_key, entries):
     path = _object_cache_path(region_key)
     try:
@@ -777,7 +788,12 @@ def attachment_id_from_state(state):
 
 
 def bytes_to_uuid(b):
-    return str(uuidlib.UUID(bytes=b))
+    # Formats the hex directly: building a uuid.UUID just to print it was the
+    # single hottest line when a scene's object updates were parsed.
+    if len(b) != 16:
+        raise ValueError("bytes is not a 16-char string")      # what uuid.UUID(bytes=) raised
+    h = b.hex()
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
 
 # --------------------------------------------------------------------------
@@ -1311,7 +1327,7 @@ class Session:
         ACTIVE_SESSIONS.add(self)
 
         self.alive = True
-        asyncio.ensure_future(self._recv_loop())
+        self._recv_task = asyncio.ensure_future(self._recv_loop())
         await self._handshake()
         self._send_task = asyncio.ensure_future(self._agent_update_loop())
         self._visibility_task = asyncio.ensure_future(self._visibility_loop())
@@ -2380,7 +2396,7 @@ class Session:
         if self._cache_task:
             self._cache_task.cancel()
             self._cache_task = None
-        if self.region_key and self._cache_dirty:
+        if self.region_key and self._cache_dirty and not _object_cache_fresh(self.region_key, 15.0):
             try:
                 snapshot = self._cache_snapshot()
                 await asyncio.get_event_loop().run_in_executor(
@@ -2394,6 +2410,17 @@ class Session:
                 await self.send("LogoutRequest", body, reliable=True)
             except Exception:
                 pass
+        # The receive loop is suspended in loop.sock_recv() on this socket. Closing
+        # the socket under it leaves asyncio's selector holding a stale entry for
+        # the fd number; when the OS hands that number to a new connection,
+        # add_reader() only swaps the callback and never registers the new socket
+        # with epoll, so that connection's data sits unread forever. Cancel the
+        # loop first so it removes its own reader, then close.
+        recv_task = getattr(self, "_recv_task", None)
+        self._recv_task = None
+        if recv_task is not None and recv_task is not asyncio.current_task():
+            recv_task.cancel()
+            await asyncio.gather(recv_task, return_exceptions=True)
         if self.sock:
             self.sock.close()
             self.sock = None
@@ -3419,6 +3446,11 @@ class Session:
     VISIBILITY_INTERVAL = 0.25
     VISIBILITY_BUDGET = 60  # objects released to the browser per tick
     VISIBILITY_CELL_SIZE = 64
+    # The rebuild scans every object in the region. Any prim update marks the
+    # index dirty, so during a scene load or a busy region it ran every tick;
+    # the first rebuild after a quiet spell is still immediate, later ones wait.
+    VISIBILITY_REBUILD_MIN_INTERVAL = 1.0
+    _visibility_rebuilt_at = 0.0
 
     def _ref_pos(self):
         """Reference point for distance tests: the browser's live camera if
@@ -3490,6 +3522,7 @@ class Session:
             cells.setdefault(key, []).append(local_id)
         self._visibility_cells = cells
         self._visibility_cells_dirty = False
+        self._visibility_rebuilt_at = time.monotonic()
 
     def _visibility_cell_ids(self, ref, radius):
         cell_size = self.VISIBILITY_CELL_SIZE
@@ -3590,6 +3623,8 @@ class Session:
             await asyncio.sleep(OBJECT_CACHE_SAVE_INTERVAL)
             if self._cache_dirty:
                 self._cache_dirty = False
+                if _object_cache_fresh(self.region_key, OBJECT_CACHE_SAVE_INTERVAL * 0.9):
+                    continue            # another session (or shard) just wrote it
                 await loop.run_in_executor(None, _object_cache_store,
                                            self.region_key, self._cache_snapshot())
 
@@ -3638,7 +3673,8 @@ class Session:
             await asyncio.sleep(self.VISIBILITY_INTERVAL)
             try:
                 ref = self._ref_pos()
-                if self._visibility_cells_dirty:
+                if self._visibility_cells_dirty and (
+                        time.monotonic() - self._visibility_rebuilt_at >= self.VISIBILITY_REBUILD_MIN_INTERVAL):
                     self._rebuild_visibility_cells()
                 # Roots that still have visible children must stay: killing one
                 # would strand its subtree in the browser's scene graph.

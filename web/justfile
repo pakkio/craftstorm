@@ -1,0 +1,20 @@
+# `just <recipe>` from web/. Thin wrappers over the Makefile (which holds the real rules).
+
+default:
+    @just --list
+
+# compile bridge.py to a native module (needs gcc + cython)
+build-bridge-c:
+    make build-bridge-c
+
+# remove the generated compiled files
+clean-bridge-c:
+    make clean-bridge-c
+
+# run the cluster with the compiled bridge
+run-compiled:
+    make run-compiled
+
+# unit tests against the compiled module
+test-compiled:
+    make test-compiled

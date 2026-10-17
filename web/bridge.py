@@ -63,6 +63,10 @@ import time
 import datetime
 import gzip
 import llsd
+try:                       # C versions of the hottest byte-level functions (make build-fast)
+    import csfast
+except ImportError:
+    csfast = None
 try:                       # several times faster than json for the per-user object stream
     import orjson
 except ImportError:        # optional: the stdlib path below produces equivalent JSON
@@ -87,6 +91,10 @@ def _jdumps(obj):
             pass
     return json.dumps(obj, separators=(",", ":")).encode("utf-8")
 
+
+# One log line per object-update datagram was ~90% of all log output under
+# load and a measurable share of CPU; set CRAFTSTORM_LOG_PACKETS=1 to get it back.
+LOG_PACKETS = os.environ.get("CRAFTSTORM_LOG_PACKETS", "0") == "1"
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("BRIDGE_PORT", "8088"))  # single port for both the static page and the WebSocket
@@ -796,6 +804,11 @@ def bytes_to_uuid(b):
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
 
+_bytes_to_uuid_py = bytes_to_uuid
+if csfast is not None:
+    bytes_to_uuid = csfast.bytes_to_uuid
+
+
 # --------------------------------------------------------------------------
 # Terrain (LayerData) decoding -- port of indra/llmessage/patch_code.cpp +
 # patch_idct.cpp (the DCT patch coder used for LayerData "L"/"M" packets).
@@ -1040,6 +1053,48 @@ def variable_field(data: bytes, prefix_bytes=1):
 # --------------------------------------------------------------------------
 # The bridge's per-browser session: XML-RPC login + one UDP circuit
 # --------------------------------------------------------------------------
+def _terse_parse_py(data, pos, count):
+    """Pure-Python twin of csfast.terse_parse (the C version is the fast path).
+
+    Reads `count` object blocks of an ImprovedTerseObjectUpdate: a 1-byte-length
+    blob then a 2-byte-length TextureEntry that is skipped. Returns
+    (entries, new_pos, err): an entry per object -- None where the blob was too
+    short, else (local_id, x, y, z, qx, qy, qz, qw); err 0 ok, 1 ran off the end
+    reading a blob length, 2 reading a TextureEntry length.
+    """
+    entries = []
+    n_data = len(data)
+    for _ in range(count):
+        if pos >= n_data:
+            return entries, pos, 1
+        n = data[pos]; pos += 1
+        blob = data[pos:pos + n]; pos += n
+        if pos + 2 > n_data:
+            return entries, pos, 2
+        m = struct.unpack_from("<H", data, pos)[0]; pos += 2 + m
+        try:
+            p = 0
+            local_id = struct.unpack_from("<I", blob, p)[0]; p += 4
+            p += 1  # State
+            agent_flag = blob[p]; p += 1
+            if agent_flag:
+                p += 16  # collision plane vec4
+            x, y, z = struct.unpack_from("<fff", blob, p); p += 12
+            p += 6  # velocity (u16*3, ignored)
+            p += 6  # acceleration (u16*3, ignored)
+            tx, ty, tz, tw = struct.unpack_from("<HHHH", blob, p)
+        except Exception:
+            entries.append(None)
+            continue
+        entries.append((local_id, x, y, z,
+                        tx / 65535.0 * 2.0 + -1.0, ty / 65535.0 * 2.0 + -1.0,
+                        tz / 65535.0 * 2.0 + -1.0, tw / 65535.0 * 2.0 + -1.0))
+    return entries, pos, 0
+
+
+_terse_parse = csfast.terse_parse if csfast is not None else _terse_parse_py
+
+
 class Session:
     def __init__(self, ws, loop):
         self.ws = ws
@@ -3340,7 +3395,8 @@ class Session:
     async def _handle_object_update_compressed(self, data, pos):
         pos += 8 + 2  # RegionHandle(U64) + TimeDilation(U16)
         num_objects = data[pos]; pos += 1
-        _log(f"ObjectUpdateCompressed {num_objects} objs")
+        if LOG_PACKETS:
+            _log(f"ObjectUpdateCompressed {num_objects} objs")
         for obj_index in range(num_objects):
             if obj_index and obj_index % self.PACKET_YIELD_EVERY == 0:
                 await asyncio.sleep(0)
@@ -3451,6 +3507,8 @@ class Session:
     # the first rebuild after a quiet spell is still immediate, later ones wait.
     VISIBILITY_REBUILD_MIN_INTERVAL = 1.0
     _visibility_rebuilt_at = 0.0
+    DROP_CHECK_INTERVAL = 1.0
+    _drop_checked_at = 0.0
 
     def _ref_pos(self):
         """Reference point for distance tests: the browser's live camera if
@@ -3676,10 +3734,17 @@ class Session:
                 if self._visibility_cells_dirty and (
                         time.monotonic() - self._visibility_rebuilt_at >= self.VISIBILITY_REBUILD_MIN_INTERVAL):
                     self._rebuild_visibility_cells()
+                # Dropping far objects does not need the 4 Hz the release pass runs at:
+                # this scan touches every object already sent, so run it about once a
+                # second. The release pass below stays at full rate.
+                now = time.monotonic()
+                run_drop_pass = now - self._drop_checked_at >= self.DROP_CHECK_INTERVAL
+                if run_drop_pass:
+                    self._drop_checked_at = now
                 # Roots that still have visible children must stay: killing one
                 # would strand its subtree in the browser's scene graph.
                 held_parents = set()
-                for lid in tuple(self._sent_to_browser):
+                for lid in (tuple(self._sent_to_browser) if run_drop_pass else ()):
                     o = self.objects.get(lid)
                     if o is None:
                         # Defensive: kill path or a missed discard left a
@@ -3691,7 +3756,7 @@ class Session:
                 # Visible objects are a bounded set, so checking their drop
                 # distance stays cheap. Withheld objects come only from cells
                 # intersecting the draw radius rather than every region prim.
-                for local_id in tuple(self._sent_to_browser):
+                for local_id in (tuple(self._sent_to_browser) if run_drop_pass else ()):
                     obj = self.objects.get(local_id)
                     if obj is None:
                         self._sent_to_browser.discard(local_id)
@@ -4076,7 +4141,8 @@ class Session:
     async def _handle_object_update_full(self, data, pos):
         pos += 8 + 2
         num_objects = data[pos]; pos += 1
-        _log(f"ObjectUpdate full {num_objects} objs")
+        if LOG_PACKETS:
+            _log(f"ObjectUpdate full {num_objects} objs")
         for obj_index in range(num_objects):
             if obj_index and obj_index % self.PACKET_YIELD_EVERY == 0:
                 await asyncio.sleep(0)
@@ -4305,26 +4371,15 @@ class Session:
     async def _handle_terse_update(self, data, pos):
         pos += 8 + 2
         num_objects = data[pos]; pos += 1
-        for obj_index in range(num_objects):
+        entries, _pos, err = _terse_parse(data, pos, num_objects)
+        for obj_index, entry in enumerate(entries):
             if obj_index and obj_index % self.PACKET_YIELD_EVERY == 0:
                 await asyncio.sleep(0)
-            blob, pos = self._read_variable(data, pos, 1)
-            _te, pos = self._read_variable(data, pos, 2)  # TextureEntry (unused)
-            try:
-                p = 0
-                local_id = struct.unpack_from("<I", blob, p)[0]; p += 4
-                p += 1  # State
-                agent_flag = blob[p]; p += 1
-                if agent_flag:
-                    p += 16  # collision plane vec4
-                position = list(struct.unpack_from("<fff", blob, p)); p += 12
-                p += 6  # velocity (u16*3, ignored)
-                p += 6  # acceleration (u16*3, ignored)
-                tx, ty, tz, tw = struct.unpack_from("<HHHH", blob, p)
-                rot = [self._u16_to_f32(tx, -1, 1), self._u16_to_f32(ty, -1, 1),
-                       self._u16_to_f32(tz, -1, 1), self._u16_to_f32(tw, -1, 1)]
-            except Exception:
-                continue
+            if entry is None:
+                continue                      # blob too short to hold a transform
+            local_id = entry[0]
+            position = [entry[1], entry[2], entry[3]]
+            rot = [entry[4], entry[5], entry[6], entry[7]]
             prev = self.objects.get(local_id, {})
             obj = dict(prev)
             obj.update({"localId": local_id, "pos": position, "rot": rot})
@@ -4344,6 +4399,11 @@ class Session:
                 self._queue_browser_transform(obj)
             else:
                 self._publish_object(obj)
+        # Objects before the malformed spot were applied above, as the old loop did.
+        if err == 1:
+            raise IndexError("terse update: ran off the end reading an object length")
+        if err == 2:
+            raise struct.error("terse update: ran off the end reading a TextureEntry length")
 
     @staticmethod
     def _u16_to_f32(ival, lower, upper):
@@ -5780,6 +5840,13 @@ def pack_transform(obj):
         return None
 
 
+_pack_transform_py = pack_transform
+if csfast is not None:
+    def pack_transform(obj, _fast=csfast.pack_transform, _slow=_pack_transform_py):
+        r = _fast(obj)
+        return _slow(obj) if r is NotImplemented else r
+
+
 def unpack_transform(packed):
     """Inverse of pack_transform; accepts legacy dicts unchanged."""
     if isinstance(packed, dict):
@@ -6324,7 +6391,8 @@ async def _mcp_call_tool(name, args):
                 if os.path.exists(root):
                     shutil.rmtree(root)
             TEXTURE_PNG_CACHE.clear()
-            MESH_DATA_CACHE.clear()
+            MESH_JSON_CACHE.clear()
+            MESH_GZ_CACHE.clear()
             ANIM_CLIP_CACHE.clear()
         except Exception as e:
             return f"error clearing bridge cache: {e}", True

@@ -47,6 +47,8 @@ TLS_PORT = int(os.environ.get("BRIDGE_TLS_PORT", "8443"))
 # 12 was slower again. Capped by the core count on smaller machines.
 SHARDS = int(os.environ.get("CRAFTSTORM_SHARDS", str(max(1, min(8, (os.cpu_count() or 2) - 1)))))
 SHARD_BASE_PORT = int(os.environ.get("CRAFTSTORM_SHARD_BASE_PORT", "18100"))
+# CRAFTSTORM_COMPILED=1 runs the shards from the Cython build (./build_bridge_c.sh).
+BRIDGE_SCRIPT = "bridge_compiled.py" if os.environ.get("CRAFTSTORM_COMPILED") == "1" else "bridge.py"
 COOKIE = "cs_shard"
 ASSET_PREFIXES = ("/texture/", "/mesh/", "/anim/", "/sound/")
 CACHE_BYTES = int(os.environ.get("CRAFTSTORM_FRONT_CACHE_MB", "1024")) * 1048576
@@ -274,7 +276,7 @@ async def supervise(i, stop):
     while not stop.is_set():
         started = time.monotonic()
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, os.path.join(HERE, "bridge.py"), env=env, preexec_fn=_die_with_parent)
+            sys.executable, os.path.join(HERE, BRIDGE_SCRIPT), env=env, preexec_fn=_die_with_parent)
         # Up once its port accepts connections.
         for _ in range(100):
             try:

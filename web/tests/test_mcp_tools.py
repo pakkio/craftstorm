@@ -415,3 +415,29 @@ class AnimClipInfoTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClearCacheToolTest(unittest.TestCase):
+    def test_clears_disk_and_memory_caches_without_error(self):
+        """The tool used to name a memory cache that does not exist, so it failed
+        after deleting the disk caches and left the others populated."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            saved = (bridge.TEXTURE_CACHE_DIR, bridge.MESH_CACHE_DIR, bridge.OBJECT_CACHE_DIR, bridge.ANIM_CACHE_DIR,
+                     bridge.LAST_LOGGED_IN_SESSION)
+            dirs = [os.path.join(d, n) for n in ("t", "m", "o", "a")]
+            for p in dirs:
+                os.makedirs(p)
+            (bridge.TEXTURE_CACHE_DIR, bridge.MESH_CACHE_DIR, bridge.OBJECT_CACHE_DIR, bridge.ANIM_CACHE_DIR) = dirs
+            bridge.LAST_LOGGED_IN_SESSION = None
+            bridge.MESH_JSON_CACHE["m"] = b"x"
+            bridge.MESH_GZ_CACHE["m"] = b"x"
+            bridge.ANIM_CLIP_CACHE["a"] = {}
+            try:
+                text, is_error = asyncio.run(bridge._mcp_call_tool("clear_cache", {}))
+                self.assertFalse(is_error, text)
+                self.assertFalse(bridge.MESH_JSON_CACHE or bridge.MESH_GZ_CACHE or bridge.ANIM_CLIP_CACHE)
+                self.assertFalse(any(os.path.exists(p) for p in dirs))
+            finally:
+                (bridge.TEXTURE_CACHE_DIR, bridge.MESH_CACHE_DIR, bridge.OBJECT_CACHE_DIR, bridge.ANIM_CACHE_DIR,
+                 bridge.LAST_LOGGED_IN_SESSION) = saved

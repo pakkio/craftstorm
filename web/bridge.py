@@ -150,7 +150,7 @@ SOUND_CACHE_DIR = os.path.join(CACHE_DIR, "sounds")   # raw Ogg assets, served a
 # Bump when the decoding of anything stored in an object entry changes: cached
 # entries are replayed verbatim and are never re-parsed, so a decoder fix would
 # otherwise keep serving values produced by the old, wrong parser.
-OBJECT_CACHE_VERSION = "v4"     # v3: animated (animesh) flag; v4: attached sound
+OBJECT_CACHE_VERSION = "v5"     # v3: animated (animesh) flag; v4: attached sound; v5: animesh flag also from compressed updates
 OBJECT_CACHE_DIR = os.path.join(CACHE_DIR, "objects", OBJECT_CACHE_VERSION)
 OBJECT_CACHE_SAVE_INTERVAL = 60.0
 CACHE_MAX_AGE_DAYS = float(os.environ.get("CRAFTSTORM_CACHE_MAX_AGE_DAYS", "7"))
@@ -3935,6 +3935,11 @@ class Session:
                 obj["flexible"] = extras["flexible"]
             if extras.get("isMesh"):
                 obj["isMesh"] = extras["isMesh"]
+            # Animated-object (animesh) checkbox, from the extended mesh params.
+            # The full-update path always carried it; this one dropped it, so an
+            # idle animesh sent as a compressed update was never rigged.
+            if extras.get("animated"):
+                obj["animated"] = True
             if extras.get("volumeParams"):
                 obj["volumeParams"] = extras["volumeParams"]
             if extras.get("faceColors"):

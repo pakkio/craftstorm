@@ -70,5 +70,18 @@ class AnimeshFlagTest(unittest.TestCase):
         self.assertFalse(out["animated"])
 
 
+
+class CompressedBlobCarriesAnimatedFlagTest(unittest.TestCase):
+    def _blob(self, flags_word):
+        b = bytes(16) + struct.pack("<IBBIBB", 5, 9, 0, 0, 3, 0)
+        b += struct.pack("<fff", 1, 1, 1) + struct.pack("<fff", 0, 0, 0) + struct.pack("<fff", 0, 0, 0)
+        return b + compressed_extras([(0x70, struct.pack("<I", flags_word))])
+
+    def test_animated_flag_reaches_the_parsed_object(self):
+        s = bridge.Session(None, None)
+        self.assertTrue(s._parse_compressed_blob(self._blob(0x1))["animated"])
+        self.assertNotIn("animated", s._parse_compressed_blob(self._blob(0x0)))
+
+
 if __name__ == "__main__":
     unittest.main()

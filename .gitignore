@@ -134,7 +134,6 @@ checks.json
 *.err
 .codex/
 .freebuff/
-graphify-out/
 
 # packaged web viewer builds
 dist-web/

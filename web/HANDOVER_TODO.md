@@ -5,7 +5,7 @@ This handover covers the issues found in the 2026-09-08 review. It is an impleme
 The review found twelve reproduced defects plus one confirmed browser resource-lifetime problem. Existing suites passed before this handover was written:
 
 - `npm test`
-- `python3 -m unittest discover -s tests -v` (73 tests)
+- `python3 -m unittest discover -s tests -v` (73 tests when this was written; 141 as of 2026-10-18)
 
 Temporary reproductions remain at `/tmp/craftstorm-review-repro.mjs` and `/tmp/craftstorm-review-server-repro.py`. Turn their cases into committed regression tests before deleting them.
 
@@ -191,6 +191,26 @@ The first query of a heavy mesh builds its BVH synchronously. An isolated 65,024
 
 **Decision required before major bridge work:** Either declare Python the supported runtime and remove/document the Node path as experimental, or create route/response parity tests and maintain both implementations. Do not claim a Python bridge optimization improves `npm start` until this is settled.
 
+## Bridge CPU: the csfast C extension (status 2026-10-18)
+
+**Files:** `csfast.c`, `setup_fast.py`, `Makefile`/`justfile` (`build-fast`, `clean-fast`), `bridge.py`, `tests/test_csfast.py`
+
+Done:
+
+- `csfast` implements the bridge's hot byte-level and per-object functions in C: `bytes_to_uuid`, `terse_parse`, `pack_transform`, `te_extract` (texture ids, face colours and face texture transforms in one pass), `volume_params`, and the visibility loop's scans (`abs_pos`, `rebuild_cells`, `drop_scan`, `release_scan`).
+- Each has a Python twin in `bridge.py` that is the reference and the automatic fallback when the module is not built, or when the C code meets unusual input (it returns `NotImplemented`). `tests/test_csfast.py` fuzzes C against Python, including damaged packets, NaN and rounding ties.
+- Pure-Python changes: the recv loop drains queued datagrams with non-blocking `recv` after each `sock_recv` (no selector round trip per packet), and `_handle_terse_update` updates the object dict in place instead of copying it.
+- Build with `make build-fast` or `just build-fast`. Without it the bridge still runs, only slower.
+- Measured (200 users, 10 shards, cold cache, 2 runs each, A/B against the previous commit with csfast built): bridge CPU 5.27-5.39 -> 4.71-4.84 cores (about -10%), median round trip 2.0-2.2 -> 1.5-1.7 ms, p95 unchanged (about 155 ms), no errors. Earlier step (8 shards): 5.1-5.25 -> 4.2-4.3 cores.
+- The Cython build of all of `bridge.py` (`CRAFTSTORM_COMPILED=1`) gave no gain over plain Python: the time is in asyncio, dict churn and socket calls, not bytecode. Rewriting `Session` in C is not worth it.
+
+Open:
+
+- The C distance scans use `sqrt` of the squared sum, not `math.dist`, so a distance can differ in the last bit. Harmless for threshold tests and sorting; the test allows for it.
+- Remaining hot spots from the last profile (py-spy on three shards): asyncio task creation per self position update (`ensure_future(to_browser)`), `to_browser` JSON encoding and websocket writes (~5%), `_extract_compressed_extras` (sound, light, flexible, name-value parsing), and the per-object dict built in `_parse_compressed_blob`. Profile again before moving anything else to C.
+- Run `just build-fast` on every deploy host; the `.so` is git-ignored.
+- Re-profile with: run `tests/loadtest/run.py --mode cluster --users 200 --shards 10`, then `py-spy record -d 20 -r 100 -f raw -p <shard pid>`.
+
 ## Security and reliability follow-ups
 
 - Select `HTTPSConnection` for `https` capability URLs in `bridge.py`; it currently chooses port 443 but uses `HTTPConnection` in texture and voice paths.
@@ -204,9 +224,8 @@ The first query of a heavy mesh builds its BVH synchronously. An isolated 65,024
 For each landed task:
 
 1. Add the focused regression test before or with the fix.
-2. Run the focused test, then `npm test` and `python3 -m unittest discover -s tests -v` as applicable.
-3. Run `graphify update .` after code changes to keep the project graph current.
-4. Perform a manual browser soak test: login, move across draw-distance boundaries, change textures, enable/disable voice, reconnect, and inspect HUD cache/queue counters.
-5. Capture before/after measurements on the same scene and camera route: p50/p95/p99 frame time, draw calls, triangles, texture/geometry estimated bytes, cache evictions, queue depths, worker queue age, and long-task count.
+2. Run the focused test, then `npm test` and `python3 -m unittest discover -s tests -v` as applicable. After touching `csfast.c`, run `make build-fast` first so the C path is what gets tested.
+3. Perform a manual browser soak test: login, move across draw-distance boundaries, change textures, enable/disable voice, reconnect, and inspect HUD cache/queue counters.
+4. Capture before/after measurements on the same scene and camera route: p50/p95/p99 frame time, draw calls, triangles, texture/geometry estimated bytes, cache evictions, queue depths, worker queue age, and long-task count.
 
 Do not use a lower frame time alone as proof of correctness. Confirm that texture upgrades arrive, objects survive cache pressure, collision still hits small scaled heavy meshes, and voice rejoin produces a fresh connection.

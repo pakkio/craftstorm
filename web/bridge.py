@@ -2504,6 +2504,19 @@ class Session:
                 continue
             fails = 0
             await self._handle_packet(data)
+            # Drain whatever else is already queued without going back through
+            # the selector: sock_recv costs an add_reader/remove_reader pair
+            # plus a future per datagram, which dominated under load.
+            for _ in range(64):
+                if not self.alive or self.sock is None:
+                    break
+                try:
+                    data = self.sock.recv(4096)
+                except (BlockingIOError, InterruptedError):
+                    break
+                except OSError:
+                    break                     # let the next sock_recv report it
+                await self._handle_packet(data)
 
     async def _handle_packet(self, raw):
         if len(raw) < 6:
@@ -3551,6 +3564,10 @@ class Session:
         that passed everything. Returns None while the parent is still unknown,
         so the object stays held rather than being placed at a wrong distance.
         """
+        if _depth == 0 and _cs_abs_pos is not None:
+            r = _cs_abs_pos(self.objects, obj)
+            if r is not NotImplemented:
+                return r
         pos = obj.get("pos")
         if not pos:
             return None
@@ -3568,16 +3585,18 @@ class Session:
         return [ppos[0] + off[0], ppos[1] + off[1], ppos[2] + off[2]]
 
     def _rebuild_visibility_cells(self):
-        cells = {}
         cell_size = self.VISIBILITY_CELL_SIZE
-        for local_id, obj in self.objects.items():
-            if obj.get("isAvatar"):
-                continue
-            pos = self._abs_pos(obj)
-            if not pos:
-                continue
-            key = (math.floor(pos[0] / cell_size), math.floor(pos[1] / cell_size))
-            cells.setdefault(key, []).append(local_id)
+        cells = _cs_rebuild_cells(self.objects, cell_size) if _cs_rebuild_cells is not None else NotImplemented
+        if cells is NotImplemented:
+            cells = {}
+            for local_id, obj in self.objects.items():
+                if obj.get("isAvatar"):
+                    continue
+                pos = self._abs_pos(obj)
+                if not pos:
+                    continue
+                key = (math.floor(pos[0] / cell_size), math.floor(pos[1] / cell_size))
+                cells.setdefault(key, []).append(local_id)
         self._visibility_cells = cells
         self._visibility_cells_dirty = False
         self._visibility_rebuilt_at = time.monotonic()
@@ -3719,6 +3738,69 @@ class Session:
         self._sent_to_browser.add(local_id)
         self._queue_browser_object(obj)
 
+    def _drop_scan(self, ref):
+        """Sent objects to kill for being past DROP_DISTANCE; also forgets
+        sent ids that no longer have an object."""
+        if _cs_drop_scan is not None:
+            r = _cs_drop_scan(self.objects, self._sent_to_browser, ref, self.DROP_DISTANCE)
+            if r is not NotImplemented:
+                kill, stale = r
+                for lid in stale:
+                    self._sent_to_browser.discard(lid)
+                return kill
+        kill = []
+        # Roots that still have visible children must stay: killing one
+        # would strand its subtree in the browser's scene graph.
+        held_parents = set()
+        for lid in tuple(self._sent_to_browser):
+            o = self.objects.get(lid)
+            if o is None:
+                # Defensive: kill path or a missed discard left a
+                # tombstone; stop scanning it forever.
+                self._sent_to_browser.discard(lid)
+                continue
+            if o.get("parentId"):
+                held_parents.add(o["parentId"])
+        # Visible objects are a bounded set, so checking their drop
+        # distance stays cheap.
+        for local_id in tuple(self._sent_to_browser):
+            obj = self.objects.get(local_id)
+            if obj is None:
+                self._sent_to_browser.discard(local_id)
+                continue
+            if obj.get("isAvatar"):
+                continue
+            pos = self._abs_pos(obj)
+            if not pos:
+                continue
+            d = self._dist(pos, ref)
+            if d > self.DROP_DISTANCE and local_id not in held_parents:
+                kill.append(local_id)
+        return kill
+
+    def _release_scan(self, ref):
+        """(distance, local_id) of withheld objects inside DRAW_DISTANCE.
+        Withheld objects come only from cells intersecting the draw radius
+        rather than every region prim."""
+        ids = list(self._visibility_cell_ids(ref, self.DRAW_DISTANCE))
+        if _cs_release_scan is not None:
+            r = _cs_release_scan(self.objects, ids, self._sent_to_browser, ref, self.DRAW_DISTANCE)
+            if r is not NotImplemented:
+                return r
+        pending = []
+        for local_id in ids:
+            if local_id in self._sent_to_browser:
+                continue
+            obj = self.objects.get(local_id)
+            if not obj:
+                continue
+            pos = self._abs_pos(obj)
+            if pos:
+                d = self._dist(pos, ref)
+                if d <= self.DRAW_DISTANCE:
+                    pending.append((d, local_id))
+        return pending
+
     async def _visibility_loop(self):
         """Release withheld objects nearest-first as the avatar moves.
 
@@ -3741,50 +3823,14 @@ class Session:
                 run_drop_pass = now - self._drop_checked_at >= self.DROP_CHECK_INTERVAL
                 if run_drop_pass:
                     self._drop_checked_at = now
-                # Roots that still have visible children must stay: killing one
-                # would strand its subtree in the browser's scene graph.
-                held_parents = set()
-                for lid in (tuple(self._sent_to_browser) if run_drop_pass else ()):
-                    o = self.objects.get(lid)
-                    if o is None:
-                        # Defensive: kill path or a missed discard left a
-                        # tombstone; stop scanning it forever.
-                        self._sent_to_browser.discard(lid)
-                        continue
-                    if o.get("parentId"):
-                        held_parents.add(o["parentId"])
-                # Visible objects are a bounded set, so checking their drop
-                # distance stays cheap. Withheld objects come only from cells
-                # intersecting the draw radius rather than every region prim.
-                for local_id in (tuple(self._sent_to_browser) if run_drop_pass else ()):
-                    obj = self.objects.get(local_id)
-                    if obj is None:
-                        self._sent_to_browser.discard(local_id)
-                        continue
-                    if obj.get("isAvatar"):
-                        continue
-                    pos = self._abs_pos(obj)
-                    if not pos:
-                        continue
-                    d = self._dist(pos, ref)
-                    if d > self.DROP_DISTANCE and local_id not in held_parents:
+                if run_drop_pass:
+                    for local_id in self._drop_scan(ref):
                         self._sent_to_browser.discard(local_id)
                         self._browser_objects.pop(local_id, None)
                         self._browser_transforms.pop(local_id, None)
                         asyncio.ensure_future(
                             self.to_browser({"type": "kill", "localId": local_id}))
-                pending = []
-                for local_id in self._visibility_cell_ids(ref, self.DRAW_DISTANCE):
-                    if local_id in self._sent_to_browser:
-                        continue
-                    obj = self.objects.get(local_id)
-                    if not obj:
-                        continue
-                    pos = self._abs_pos(obj)
-                    if pos:
-                        d = self._dist(pos, ref)
-                        if d <= self.DRAW_DISTANCE:
-                            pending.append((d, local_id))
+                pending = self._release_scan(ref)
                 if not pending:
                     continue
                 pending.sort()  # nearest first
@@ -4056,40 +4102,43 @@ class Session:
                 # scale counts down from 200 -- decoding them as plain values
                 # made every prim report pathEnd/profileEnd = 0, i.e. "cut
                 # everything away", and inverted every taper.
-                def _u16(off):
-                    return struct.unpack_from("<H", b, p + off)[0]
+                if _cs_volume_params is not None:
+                    volume_params = _cs_volume_params(b, p)
+                else:
+                    def _u16(off):
+                        return struct.unpack_from("<H", b, p + off)[0]
 
-                def _s8(off):
-                    return struct.unpack_from("<b", b, p + off)[0]
+                    def _s8(off):
+                        return struct.unpack_from("<b", b, p + off)[0]
 
-                p_beg = min(_u16(1) * CUT_QUANTA, 1.0)
-                p_end = min((50000 - _u16(3)) * CUT_QUANTA, 1.0)
-                p_scalex = (200 - b[p + 5]) * SCALE_QUANTA
-                p_scaley = (200 - b[p + 6]) * SCALE_QUANTA
-                shear_x = _s8(7) * SHEAR_QUANTA
-                shear_y = _s8(8) * SHEAR_QUANTA
-                p_twist = _s8(9) * SCALE_QUANTA
-                p_twist_begin = _s8(10) * SCALE_QUANTA
-                radius_offset = _s8(11) * SCALE_QUANTA
-                taper_x = _s8(12) * TAPER_QUANTA
-                taper_y = _s8(13) * TAPER_QUANTA
-                revolutions = b[p + 14] * REV_QUANTA + 1.0
-                skew = _s8(15) * SCALE_QUANTA
-                prof_beg = min(_u16(17) * CUT_QUANTA, 1.0)
-                prof_end = 1.0 - min(_u16(19) * CUT_QUANTA, 1.0)
-                prof_hollow = min(_u16(21) * HOLLOW_QUANTA, 1.0)
-                volume_params = {
-                    "pathCurve": path_curve, "profileCurve": profile_curve,
-                    "pathBegin": round(p_beg, 5), "pathEnd": round(p_end, 5),
-                    "pathScaleX": round(p_scalex, 4), "pathScaleY": round(p_scaley, 4),
-                    "pathTwist": round(p_twist, 4), "pathTwistBegin": round(p_twist_begin, 4),
-                    "shearX": round(shear_x, 4), "shearY": round(shear_y, 4),
-                    "radiusOffset": round(radius_offset, 4),
-                    "taperX": round(taper_x, 4), "taperY": round(taper_y, 4),
-                    "revolutions": round(revolutions, 4), "skew": round(skew, 4),
-                    "profileBegin": round(prof_beg, 5), "profileEnd": round(prof_end, 5),
-                    "profileHollow": round(prof_hollow, 5),
-                }
+                    p_beg = min(_u16(1) * CUT_QUANTA, 1.0)
+                    p_end = min((50000 - _u16(3)) * CUT_QUANTA, 1.0)
+                    p_scalex = (200 - b[p + 5]) * SCALE_QUANTA
+                    p_scaley = (200 - b[p + 6]) * SCALE_QUANTA
+                    shear_x = _s8(7) * SHEAR_QUANTA
+                    shear_y = _s8(8) * SHEAR_QUANTA
+                    p_twist = _s8(9) * SCALE_QUANTA
+                    p_twist_begin = _s8(10) * SCALE_QUANTA
+                    radius_offset = _s8(11) * SCALE_QUANTA
+                    taper_x = _s8(12) * TAPER_QUANTA
+                    taper_y = _s8(13) * TAPER_QUANTA
+                    revolutions = b[p + 14] * REV_QUANTA + 1.0
+                    skew = _s8(15) * SCALE_QUANTA
+                    prof_beg = min(_u16(17) * CUT_QUANTA, 1.0)
+                    prof_end = 1.0 - min(_u16(19) * CUT_QUANTA, 1.0)
+                    prof_hollow = min(_u16(21) * HOLLOW_QUANTA, 1.0)
+                    volume_params = {
+                        "pathCurve": path_curve, "profileCurve": profile_curve,
+                        "pathBegin": round(p_beg, 5), "pathEnd": round(p_end, 5),
+                        "pathScaleX": round(p_scalex, 4), "pathScaleY": round(p_scaley, 4),
+                        "pathTwist": round(p_twist, 4), "pathTwistBegin": round(p_twist_begin, 4),
+                        "shearX": round(shear_x, 4), "shearY": round(shear_y, 4),
+                        "radiusOffset": round(radius_offset, 4),
+                        "taperX": round(taper_x, 4), "taperY": round(taper_y, 4),
+                        "revolutions": round(revolutions, 4), "skew": round(skew, 4),
+                        "profileBegin": round(prof_beg, 5), "profileEnd": round(prof_end, 5),
+                        "profileHollow": round(prof_hollow, 5),
+                    }
                 p += 23
             else:
                 return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
@@ -4099,9 +4148,12 @@ class Session:
             if te_len < 16 or p + te_len > len(b):
                 return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
             texture_blob = b[p:p+te_len]
-            texture_ids = self._extract_texture_ids(texture_blob, 32)
-            face_colors = self._extract_face_colors(texture_blob, 32)
-            face_tex = self._extract_face_tex_transforms(texture_blob, 32)
+            if _cs_te_extract is not None:
+                texture_ids, face_colors, face_tex = _cs_te_extract(texture_blob)
+            else:
+                texture_ids = self._extract_texture_ids(texture_blob, 32)
+                face_colors = self._extract_face_colors(texture_blob, 32)
+                face_tex = self._extract_face_tex_transforms(texture_blob, 32)
             texture_id = bytes_to_uuid(texture_blob[0:16]) if te_len >= 16 else None
             if texture_id == ZERO_UUID_STR:
                 texture_id = texture_ids[0] if texture_ids else None
@@ -4380,12 +4432,14 @@ class Session:
             local_id = entry[0]
             position = [entry[1], entry[2], entry[3]]
             rot = [entry[4], entry[5], entry[6], entry[7]]
-            prev = self.objects.get(local_id, {})
-            obj = dict(prev)
-            obj.update({"localId": local_id, "pos": position, "rot": rot})
-            if "fullId" not in obj:
+            obj = self.objects.get(local_id)
+            if obj is None or "fullId" not in obj:
                 continue
-            self.objects[local_id] = obj
+            # Update in place: copying the whole object dict per movement tick
+            # was a top cost, and the queues hold the same dict anyway.
+            obj["localId"] = local_id
+            obj["pos"] = position
+            obj["rot"] = rot
             if not obj.get("isAvatar"):
                 self._visibility_cells_dirty = True
             if obj.get("isSelf"):
@@ -5839,6 +5893,14 @@ def pack_transform(obj):
     except (KeyError, TypeError, ValueError, IndexError):
         return None
 
+
+_cs_abs_pos = _cs_rebuild_cells = _cs_drop_scan = _cs_release_scan = None
+_cs_te_extract = _cs_volume_params = None
+if csfast is not None and hasattr(csfast, "volume_params"):
+    _cs_abs_pos, _cs_rebuild_cells = csfast.abs_pos, csfast.rebuild_cells
+    _cs_drop_scan, _cs_release_scan = csfast.drop_scan, csfast.release_scan
+    _cs_te_extract, _cs_volume_params = csfast.te_extract, csfast.volume_params
+    csfast.configure_quanta(CUT_QUANTA, SCALE_QUANTA, SHEAR_QUANTA, TAPER_QUANTA, HOLLOW_QUANTA, REV_QUANTA)
 
 _pack_transform_py = pack_transform
 if csfast is not None:

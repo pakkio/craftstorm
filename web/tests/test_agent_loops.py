@@ -30,7 +30,7 @@ class FakeSession:
         self.fail_on = set(fail_on)
         self.stop_after = stop_after
         self.attempts = 0
-        self.sock = object()
+        self.sock = type("Sock", (), {"recv": lambda self, n: (_ for _ in ()).throw(BlockingIOError())})()
 
     async def send_agent_update(self):
         self.attempts += 1

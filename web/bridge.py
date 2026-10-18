@@ -2465,7 +2465,7 @@ class Session:
                 await self.send("LogoutRequest", body, reliable=True)
             except Exception:
                 pass
-        # The receive loop is suspended in loop.sock_recv() on this socket. Closing
+        # The receive loop holds an event-loop reader on this socket. Closing
         # the socket under it leaves asyncio's selector holding a stale entry for
         # the fd number; when the OS hands that number to a new connection,
         # add_reader() only swaps the callback and never registers the new socket
@@ -2488,35 +2488,49 @@ class Session:
         # corrections -- without a single line in the log to say so. Retry,
         # and only give up after a sustained run of failures. A socket closed
         # at logout ends the loop through self.alive first.
+        #
+        # One persistent reader callback wakes this loop; datagrams are then
+        # read straight off the non-blocking socket. loop.sock_recv() instead
+        # registered and removed a reader and built a future for every single
+        # datagram, which was a top cost under load. logout() cancels this task
+        # before closing the socket, and the finally below removes the reader,
+        # so the selector never keeps a stale entry for a recycled fd.
         loop = asyncio.get_event_loop()
+        sock = self.sock
+        ready = asyncio.Event()
+        loop.add_reader(sock, ready.set)
         fails = 0
-        while self.alive:
+        try:
+            while self.alive:
+                await ready.wait()
+                ready.clear()
+                for _ in range(256):
+                    if not self.alive:
+                        return
+                    try:
+                        data = sock.recv(4096)
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    except Exception as e:
+                        fails += 1
+                        if fails == 1 or fails % 50 == 0:
+                            _log(f"sim recv failed ({fails} in a row): {e!r}")
+                        if fails >= 200:
+                            _log("sim recv: giving up after 200 consecutive failures")
+                            return
+                        await asyncio.sleep(0.05)
+                        ready.set()
+                        break
+                    fails = 0
+                    await self._handle_packet(data)
+                else:
+                    ready.set()               # 256 in a row: let other tasks run, then continue
+                    await asyncio.sleep(0)
+        finally:
             try:
-                data = await loop.sock_recv(self.sock, 4096)
-            except Exception as e:
-                fails += 1
-                if fails == 1 or fails % 50 == 0:
-                    _log(f"sim recv failed ({fails} in a row): {e!r}")
-                if fails >= 200:
-                    _log("sim recv: giving up after 200 consecutive failures")
-                    break
-                await asyncio.sleep(0.05)
-                continue
-            fails = 0
-            await self._handle_packet(data)
-            # Drain whatever else is already queued without going back through
-            # the selector: sock_recv costs an add_reader/remove_reader pair
-            # plus a future per datagram, which dominated under load.
-            for _ in range(64):
-                if not self.alive or self.sock is None:
-                    break
-                try:
-                    data = self.sock.recv(4096)
-                except (BlockingIOError, InterruptedError):
-                    break
-                except OSError:
-                    break                     # let the next sock_recv report it
-                await self._handle_packet(data)
+                loop.remove_reader(sock)
+            except Exception:
+                pass
 
     async def _handle_packet(self, raw):
         if len(raw) < 6:

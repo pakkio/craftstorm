@@ -20,6 +20,31 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bridge
 
 
+class FakeSock:
+    """Scripted non-blocking socket: bytes are returned, exceptions raised, then BlockingIOError."""
+
+    def __init__(self, script=()):
+        self.script = list(script)
+
+    def recv(self, n):
+        if not self.script:
+            raise BlockingIOError()
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class FakeLoop:
+    """add_reader fires at once; the scripted socket decides what the loop then reads."""
+
+    def add_reader(self, sock, cb):
+        cb()
+
+    def remove_reader(self, sock):
+        pass
+
+
 class FakeSession:
     """Duck-typed stand-in: the loops only touch these few attributes."""
 
@@ -30,7 +55,7 @@ class FakeSession:
         self.fail_on = set(fail_on)
         self.stop_after = stop_after
         self.attempts = 0
-        self.sock = type("Sock", (), {"recv": lambda self, n: (_ for _ in ()).throw(BlockingIOError())})()
+        self.sock = FakeSock()
 
     async def send_agent_update(self):
         self.attempts += 1
@@ -79,42 +104,36 @@ class AgentUpdateLoopTest(unittest.TestCase):
 
 
 class RecvLoopTest(unittest.TestCase):
-    def test_keeps_receiving_after_a_failed_recv(self):
-        calls = {"n": 0}
-
-        class Loop:
-            async def sock_recv(self, sock, n):
-                calls["n"] += 1
-                if calls["n"] in (2, 3):
-                    raise OSError(105, "No buffer space available")
-                return b"packet-%d" % calls["n"]
-
-        s = FakeSession(stop_after=4)
+    def _run_loop(self, s, timeout=10):
         orig = bridge.asyncio.get_event_loop
-        bridge.asyncio.get_event_loop = lambda: Loop()
+        bridge.asyncio.get_event_loop = lambda: FakeLoop()
         try:
-            run(bridge.Session._recv_loop(s))
+            run(bridge.Session._recv_loop(s), timeout=timeout)
         finally:
             bridge.asyncio.get_event_loop = orig
+
+    def test_keeps_receiving_after_a_failed_recv(self):
+        s = FakeSession(stop_after=4)
+        s.sock = FakeSock([b"packet-1", OSError(105, "No buffer space available"),
+                           OSError(105, "No buffer space available"),
+                           b"packet-4", b"packet-5", b"packet-6"])
+        self._run_loop(s)
         # Four packets still delivered despite two errors in the middle.
         self.assertEqual(len(s.handled), 4)
-        self.assertNotIn(b"packet-2", s.handled)
+        self.assertEqual(s.handled[0], b"packet-1")
 
     def test_gives_up_after_a_sustained_failure_run(self):
         """A permanently dead socket must not spin forever."""
-
-        class Loop:
-            async def sock_recv(self, sock, n):
-                raise OSError(9, "Bad file descriptor")
-
         s = FakeSession(stop_after=10**6)
-        orig = bridge.asyncio.get_event_loop
-        bridge.asyncio.get_event_loop = lambda: Loop()
-        try:
-            run(bridge.Session._recv_loop(s), timeout=30)
-        finally:
-            bridge.asyncio.get_event_loop = orig
+        s.sock = FakeSock([OSError(9, "Bad file descriptor")] * 1000)
+        self._run_loop(s, timeout=30)
         self.assertEqual(s.handled, [])
+
+    def test_reads_everything_queued_in_one_wakeup(self):
+        s = FakeSession(stop_after=300)
+        s.sock = FakeSock([b"p%d" % i for i in range(300)])
+        self._run_loop(s)
+        self.assertEqual(len(s.handled), 300)
 
 
 if __name__ == "__main__":

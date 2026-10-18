@@ -119,15 +119,54 @@ cs_terse_parse(PyObject *self, PyObject *args)
 
 /* ------------------------------------------------------ pack_transform */
 /* round(x, nd) exactly as Python does it: correctly rounded decimal, via the
- * same dtoa routines float.__round__ uses. */
+ * same dtoa routines float.__round__ uses. Slow; kept for the hard cases. */
 static PyObject *
-round_float(double x, int nd)
+round_float_slow(double x, int nd)
 {
     char *s = PyOS_double_to_string(x, 'f', nd, 0, NULL);
     if (!s) return NULL;
     double r = PyOS_string_to_double(s, NULL, NULL);
     PyMem_Free(s);
     if (r == -1.0 && PyErr_Occurred()) return NULL;
+    return PyFloat_FromDouble(r);
+}
+
+static const double POW10[] = {1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6};
+
+/*
+ * Fast path with the same result: for |x * 10^nd| well inside 2^52 and not
+ * within a hair of a .5 boundary, the nearest integer to x * 10^nd is the
+ * correctly rounded one, and r / 10^nd (exact integer over an exact power of
+ * ten, one IEEE division) is the double nearest the decimal r * 10^-nd -- the
+ * value the string round trip yields. Anything close to a tie, huge, NaN or
+ * infinite goes to the slow routine.
+ */
+static int
+round_d(double x, int nd, double *out)
+{
+    double p = POW10[nd];
+    double y = x * p;
+    double ay = fabs(y);
+    if (ay < 4.0e15) {
+        double fl = floor(y);
+        double diff = fabs((y - fl) - 0.5);
+        if (diff > 1e-6 + ay * 1e-12) {
+            *out = nearbyint(y) / p;
+            return 1;
+        }
+    }
+    PyObject *o = round_float_slow(x, nd);
+    if (!o) return 0;
+    *out = PyFloat_AS_DOUBLE(o);
+    Py_DECREF(o);
+    return 1;
+}
+
+static PyObject *
+round_float(double x, int nd)
+{
+    double r;
+    if (!round_d(x, nd, &r)) return NULL;
     return PyFloat_FromDouble(r);
 }
 
@@ -224,19 +263,6 @@ te_field(const unsigned char *buf, Py_ssize_t n, Py_ssize_t *pos, int size, int 
             if ((flags >> i) & 1) off[i] = v;
     }
     *pos = p;
-    return 1;
-}
-
-/* round(x, nd) as a C double (same routine as round_float). */
-static int
-round_d(double x, int nd, double *out)
-{
-    char *s = PyOS_double_to_string(x, 'f', nd, 0, NULL);
-    if (!s) return 0;
-    double r = PyOS_string_to_double(s, NULL, NULL);
-    PyMem_Free(s);
-    if (r == -1.0 && PyErr_Occurred()) return 0;
-    *out = r;
     return 1;
 }
 

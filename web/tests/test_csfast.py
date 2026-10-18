@@ -95,6 +95,35 @@ class CsFastEquivalenceTest(unittest.TestCase):
             if fast is not NotImplemented:
                 self.assertEqual(fast, want, obj)
 
+    def test_rounding_matches_python_round_including_near_ties(self):
+        rng = random.Random(21)
+
+        def vals():
+            for _ in range(40000):
+                nd = rng.choice((3, 4))
+                r = rng.random()
+                if r < 0.3:
+                    x = rng.uniform(-1000, 1000)
+                elif r < 0.5:
+                    x = rng.randrange(-10**7, 10**7) / 10 ** (nd + 1) + rng.choice((0.0, 5e-14, -5e-14, 1e-9))   # at/near a tie
+                elif r < 0.7:
+                    x = rng.randrange(-10**6, 10**6) / 10 ** nd           # already rounded
+                elif r < 0.85:
+                    x = rng.choice((0.0, -0.0, 1e-9, -1e-9, 5e-4, -5e-4, 5e-5, 1e15, -3e17, 2.5e-5))
+                else:
+                    x = rng.uniform(-1, 1)
+                yield nd, x
+        for nd, x in vals():
+            if nd == 3:
+                obj = {"localId": 1, "pos": [x, 0.0, 0.0], "rot": [0.0, 0.0, 0.0, 1.0]}
+                got = csfast.pack_transform(obj)[1]
+                want = bridge._pack_transform_py(obj)[1]
+            else:
+                obj = {"localId": 1, "pos": [0.0, 0.0, 0.0], "rot": [x, 0.0, 0.0, 1.0]}
+                got = csfast.pack_transform(obj)[4]
+                want = bridge._pack_transform_py(obj)[4]
+            self.assertEqual(repr(got), repr(want), (nd, repr(x)))       # repr keeps -0.0 distinct
+
     def test_pack_transform_defers_unusual_input(self):
         for obj in ({"localId": "5", "pos": [1, 2, 3], "rot": [0, 0, 0, 1]},
                     {"localId": 5, "pos": ["1", 2, 3]},

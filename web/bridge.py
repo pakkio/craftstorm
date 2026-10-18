@@ -471,6 +471,7 @@ def _mem_cache_put(cache, key, value, cap):
         pass
 
 IN_FLIGHT_MESHES = {}    # mesh uuid -> asyncio.Future
+IN_FLIGHT_MESH_GZ = {}   # cache id -> Future of the gzip bytes being prepared
 ANIM_CLIP_CACHE = OrderedDict()  # anim uuid -> decoded compact clip dict
 ANIM_CACHE_MAX_ENTRIES = int(os.environ.get("CRAFTSTORM_ANIM_MEM_CACHE", "128"))
 IN_FLIGHT_ANIMS = {}     # anim uuid -> asyncio.Future
@@ -5837,8 +5838,26 @@ async def _get_mesh_gz(mesh_id, agent_id=None, lod="high"):
         # The disk entry already is gzip: send it as it lies.
         gz = await loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_load_gz, cache_id)
     if gz is None:
-        json_bytes = await _get_mesh(mesh_id, agent_id, lod)
-        gz = await loop.run_in_executor(MESH_EXECUTOR, gzip.compress, json_bytes, 6)
+        future = IN_FLIGHT_MESH_GZ.get(cache_id)
+        if future is None:
+            future = loop.create_future()
+            IN_FLIGHT_MESH_GZ[cache_id] = future
+            try:
+                json_bytes = await _get_mesh(mesh_id, agent_id, lod)
+                # A fresh fetch has just stored the .json.gz: reuse it rather
+                # than compressing the same bytes a second time.
+                gz = await loop.run_in_executor(MESH_EXECUTOR, _mesh_cache_load_gz, cache_id)
+                if gz is None:
+                    gz = await loop.run_in_executor(MESH_EXECUTOR, gzip.compress, json_bytes, 6)
+                future.set_result(gz)
+            except BaseException as e:
+                future.set_exception(e)
+                future.exception()   # mark retrieved when nobody else awaits
+                raise
+            finally:
+                IN_FLIGHT_MESH_GZ.pop(cache_id, None)
+        else:
+            gz = await future
     _mem_cache_put(MESH_GZ_CACHE, cache_id, gz, MESH_CACHE_MAX_ENTRIES)
     return gz
 

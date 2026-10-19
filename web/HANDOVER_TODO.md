@@ -199,7 +199,7 @@ Done:
 
 - `csfast` implements the bridge's hot byte-level and per-object functions in C: `bytes_to_uuid`, `terse_parse`, `pack_transform`, `te_extract` (texture ids, face colours and face texture transforms in one pass), `volume_params`, and the visibility loop's scans (`abs_pos`, `rebuild_cells`, `drop_scan`, `release_scan`).
 - Each has a Python twin in `bridge.py` that is the reference and the automatic fallback when the module is not built, or when the C code meets unusual input (it returns `NotImplemented`). `tests/test_csfast.py` fuzzes C against Python, including damaged packets, NaN and rounding ties.
-- Pure-Python changes: the recv loop drains queued datagrams with non-blocking `recv` after each `sock_recv` (no selector round trip per packet), and `_handle_terse_update` updates the object dict in place instead of copying it.
+- Pure-Python changes: the recv loop keeps one persistent `add_reader` callback and drains queued datagrams with non-blocking `recv` (no selector round trip per packet), and `_handle_terse_update` updates the object dict in place instead of copying it. Windows' default `ProactorEventLoop` has no `add_reader`; there the loop falls back to `sock_recv` (`50f88d876f` -- before it, a natively run bridge or `desktop.py` received no sim packets at all).
 - Build with `make build-fast` or `just build-fast`. Without it the bridge still runs, only slower.
 - Measured (200 users, 10 shards, cold cache, 2 runs each, A/B against the previous commit with csfast built): bridge CPU 5.27-5.39 -> 4.71-4.84 cores (about -10%), median round trip 2.0-2.2 -> 1.5-1.7 ms, p95 unchanged (about 155 ms), no errors. Earlier step (8 shards): 5.1-5.25 -> 4.2-4.3 cores.
 - The Cython build of all of `bridge.py` (`CRAFTSTORM_COMPILED=1`) gave no gain over plain Python: the time is in asyncio, dict churn and socket calls, not bytecode. Rewriting `Session` in C is not worth it.
@@ -210,6 +210,39 @@ Open:
 - Remaining hot spots from the last profile (py-spy on three shards): asyncio task creation per self position update (`ensure_future(to_browser)`), `to_browser` JSON encoding and websocket writes (~5%), `_extract_compressed_extras` (sound, light, flexible, name-value parsing), and the per-object dict built in `_parse_compressed_blob`. Profile again before moving anything else to C.
 - Run `just build-fast` on every deploy host; the `.so` is git-ignored.
 - Re-profile with: run `tests/loadtest/run.py --mode cluster --users 200 --shards 10`, then `py-spy record -d 20 -r 100 -f raw -p <shard pid>`.
+
+## Texture decode at the served size (status 2026-10-19)
+
+**Files:** `bridge.py` (`_decode_texture_raw`, `_decode_jpeg2000_reduced`, `_j2k_long_edge`), `j2k_lenient.py`, `tests/test_texture_decode.py` (`ReducedJpeg2000`)
+
+Done (`4cbfc8ca33`):
+
+- On a cold cache, J2K decode was the bridge's dominant CPU cost: every wavelet level was decoded, then the resize to `max_edge` (512) discarded 3/4 (1024px) or 15/16 (2048px) of the pixels. Now OpenJPEG decodes only the levels needed (`opj_set_decoded_resolution_factor`, capped by the codestream's own levels), as the viewer does at a discard level.
+- Used only when at least one level is skipped; textures at or under ~2x `max_edge`, `format=sculpt` (geometry) and any failure keep the `imagecodecs` path.
+- `j2k_lenient` also loads the `libopenjp2` bundled in the Linux `imagecodecs`/`Pillow` wheels, so no system package is needed. On Windows it uses the viewer build's `openjp2.dll`; without one the reduced path is simply skipped.
+- `TEXTURE_CACHE_VERSION` was not bumped: cached entries are still correct, only the downscale filter differs.
+
+Measured (WSL, no csfast; per texture, 1 process):
+
+| Texture -> 512 | before | after |
+| :--- | ---: | ---: |
+| 512px | 42 ms | 40 ms (identical pixels) |
+| 1024px | 179 ms | 48 ms (3.7x) |
+| 2048px | 709 ms | 51 ms (13.8x) |
+
+Load test, single process, cold cache:
+
+| Scenario | before | after |
+| :--- | :--- | :--- |
+| 1 user (3 runs) | CPU 43-56 s, tex p95 1.1-1.6 s, mesh p95 0.6-0.9 s | CPU 16-18 s, tex p95 0.16-0.30 s, mesh p95 0.24-0.29 s |
+| 50 users | CPU 177 s, tex p95 6.3 s, RTT p50 60 ms | CPU 58 s, tex p95 0.71 s, RTT p50 10 ms |
+| 150 users | RTT p50 7.6 s, tex p95 7.8 s | RTT p50 4.7 s, tex p95 3.4 s (= warm-cache figure) |
+
+Open:
+
+- Quality trade-off: on natural/smooth images the result matches the old path (PSNR 43-46 dB). On 1px text/fine patterns the wavelet low band is slightly softer and shifted ~0.4 texel (vs an area-average reference: 18 dB against Lanczos' 27.5 dB); text stays legible. If that matters, decode one level less and let Lanczos do the last halving (2048px still ~3x faster, 1024px loses the gain).
+- At 150 users a single process stays bound by its event loop even with a warm cache: use the cluster. Not addressed by this change.
+- Single runs except the 1-user case; no variance figures for 50/150 users.
 
 ## Security and reliability follow-ups
 
@@ -224,7 +257,7 @@ Open:
 For each landed task:
 
 1. Add the focused regression test before or with the fix.
-2. Run the focused test, then `npm test` and `python3 -m unittest discover -s tests -v` as applicable. After touching `csfast.c`, run `make build-fast` first so the C path is what gets tested.
+2. Run the focused test, then `npm test` and `python3 -m unittest discover -s tests -v` as applicable. After touching `csfast.c`, run `make build-fast` first so the C path is what gets tested. Run the Python suite on both Linux and Windows: the Windows asyncio loop lacks `add_reader`, and that regression passed every Linux test.
 3. Perform a manual browser soak test: login, move across draw-distance boundaries, change textures, enable/disable voice, reconnect, and inspect HUD cache/queue counters.
 4. Capture before/after measurements on the same scene and camera route: p50/p95/p99 frame time, draw calls, triangles, texture/geometry estimated bytes, cache evictions, queue depths, worker queue age, and long-task count.
 

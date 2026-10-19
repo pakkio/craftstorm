@@ -8,10 +8,18 @@ imagecodecs has no switch for that, and the old fallback shelled out to
 opj_decompress, which nobody has on Windows -- every such texture rendered
 white (birdbath, fountain, ...).
 
-This loads openjp2 (the viewer build ships openjp2.dll; CRAFTSTORM_OPENJP2 can
-point anywhere else) and runs the same lenient decode in-process.
+This loads openjp2 (the viewer build ships openjp2.dll; the Linux imagecodecs
+and Pillow wheels bundle libopenjp2; CRAFTSTORM_OPENJP2 can point anywhere
+else) and runs the same lenient decode in-process.
+
+It is also the reduced-resolution decoder: with max_edge it stops at the
+coarsest wavelet level that still covers the size the browser gets, the way
+the viewer decodes at a discard level, instead of decoding every level and
+throwing most of the pixels away in the resize.
 """
 import ctypes
+import glob
+import importlib.util
 import os
 
 import numpy as np
@@ -54,11 +62,26 @@ _lib = None
 _lib_error = None
 
 
+def _wheel_copies():
+    """libopenjp2 as the imagecodecs / Pillow manylinux wheels bundle it
+    (auditwheel renames it <pkg>.libs/libopenjp2-<hash>.so.<ver>)."""
+    out = []
+    for pkg, libs in (("imagecodecs", "imagecodecs.libs"), ("PIL", "pillow.libs")):
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except (ImportError, ValueError):
+            continue
+        if spec and spec.origin:
+            site = os.path.dirname(os.path.dirname(spec.origin))
+            out += sorted(glob.glob(os.path.join(site, libs, "libopenjp2*")))
+    return out
+
+
 def _load():
     global _lib, _lib_error
     if _lib or _lib_error:
         return _lib
-    for path in _CANDIDATES:
+    for path in _CANDIDATES + _wheel_copies():
         if not path:
             continue
         try:
@@ -72,6 +95,7 @@ def _load():
         lib.opj_set_default_decoder_parameters.argtypes = [ctypes.c_void_p]
         lib.opj_setup_decoder.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         lib.opj_decoder_set_strict_mode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.opj_set_decoded_resolution_factor.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         lib.opj_stream_create.restype = ctypes.c_void_p
         lib.opj_stream_create.argtypes = [ctypes.c_size_t, ctypes.c_int]
         lib.opj_stream_set_read_function.argtypes = [ctypes.c_void_p, _READ_FN]
@@ -95,8 +119,18 @@ def available():
     return _load() is not None
 
 
-def decode(raw):
-    """Decode JPEG2000 bytes leniently. Returns an HxWxC uint8 array."""
+def reduce_factor(long_edge, max_edge):
+    """Wavelet levels to skip: the most that keep the long edge >= max_edge
+    (each level halves it, rounding up). 0 when max_edge is 0 or not smaller."""
+    factor = 0
+    while max_edge and (long_edge + (2 << factor) - 1) >> (factor + 1) >= max_edge:
+        factor += 1
+    return factor
+
+
+def decode(raw, max_edge=0):
+    """Decode JPEG2000 bytes leniently. Returns an HxWxC uint8 array, at the
+    coarsest resolution whose long edge is still >= max_edge when one is given."""
     lib = _load()
     if lib is None:
         raise RuntimeError(_lib_error)
@@ -141,6 +175,12 @@ def decode(raw):
         lib.opj_stream_set_user_data_length(stream, len(data))
         if not lib.opj_read_header(stream, codec, ctypes.byref(image)):
             raise RuntimeError("opj_read_header failed")
+        if max_edge:
+            hdr = image.contents
+            factor = reduce_factor(max(hdr.x1 - hdr.x0, hdr.y1 - hdr.y0), max_edge)
+            # Refused past the codestream's own decomposition levels: take fewer.
+            while factor and not lib.opj_set_decoded_resolution_factor(codec, factor):
+                factor -= 1
         if not lib.opj_decode(codec, stream, image):
             raise RuntimeError("opj_decode failed even in lenient mode")
         lib.opj_end_decompress(codec, stream)

@@ -4644,7 +4644,9 @@ def _decode_texture_raw(raw, texture_id, max_edge=MAX_TEXTURE_EDGE, format="auto
     so it can run in the decode process pool."""
     import io
     try:
-        arr = imagecodecs.jpeg2k_decode(raw)
+        arr = None if format == "sculpt" else _decode_jpeg2000_reduced(raw, max_edge)
+        if arr is None:
+            arr = imagecodecs.jpeg2k_decode(raw)
         if arr.ndim == 2:
             im = Image.fromarray(arr, "L").convert("RGBA")
         else:
@@ -4680,6 +4682,33 @@ def _decode_texture_raw(raw, texture_id, max_edge=MAX_TEXTURE_EDGE, format="auto
 
 def _is_jpeg2000(raw):
     return raw[:4] == b"\xff\x4f\xff\x51" or raw[4:8] == b"jP  "
+
+
+def _j2k_long_edge(raw):
+    """Long edge from the SIZ marker (bare codestream, or inside a JP2), else 0."""
+    at = raw.find(b"\xff\x4f\xff\x51", 0, 4096)
+    if at < 0 or len(raw) < at + 24:
+        return 0
+    xsiz, ysiz, x0, y0 = struct.unpack_from(">IIII", raw, at + 8)
+    return max(xsiz - x0, ysiz - y0)
+
+
+def _decode_jpeg2000_reduced(raw, max_edge):
+    """Decode only the wavelet levels the browser will see, or None to take the
+    full-resolution path. A 1024px asset served at 512 skips the finest level
+    (~4x less work), a 2048px one two levels (~15x); full decode then resize
+    threw that work away. Only worth it when at least one level is skipped:
+    at full resolution imagecodecs is the faster of the two decoders."""
+    long_edge = _j2k_long_edge(raw)
+    if not long_edge:
+        return None
+    import j2k_lenient
+    if j2k_lenient.reduce_factor(long_edge, max_edge) < 1 or not j2k_lenient.available():
+        return None
+    try:
+        return j2k_lenient.decode(raw, max_edge)
+    except Exception:
+        return None
 
 
 def _decode_jpeg2000_lenient(raw):

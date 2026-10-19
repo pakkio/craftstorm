@@ -167,5 +167,92 @@ class PartialJpeg2000(unittest.TestCase):
         self.assertLess(np.abs(rgb - ref).mean(), 40)
 
 
+def detailed_rgb(size):
+    """Smooth gradients plus fine grain: something a wavelet decode and a resize
+    can actually disagree on."""
+    y, x = np.mgrid[0:size, 0:size].astype(np.float32) / size
+    img = np.stack([np.sin(x * 9) * 0.5 + 0.5, np.cos(y * 7) * 0.5 + 0.5, (x * y) % 1.0], axis=2)
+    img += np.random.default_rng(1).normal(0, 0.03, img.shape)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def psnr(a, b):
+    mse = np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2)
+    return 99.0 if mse == 0 else 10 * np.log10(255.0 ** 2 / mse)
+
+
+class ReducedJpeg2000(unittest.TestCase):
+    def setUp(self):
+        import j2k_lenient
+        if not j2k_lenient.available():
+            self.skipTest("no openjp2 >= 2.5 to load")
+        self.j2k = j2k_lenient
+
+    def test_reduce_factor_never_drops_below_the_target(self):
+        f = self.j2k.reduce_factor
+        self.assertEqual(f(1024, 512), 1)
+        self.assertEqual(f(2048, 512), 2)
+        self.assertEqual(f(2048, 128), 4)
+        self.assertEqual(f(1023, 512), 1)     # ceil(1023 / 2) = 512, still enough
+        self.assertEqual(f(1022, 512), 0)     # 511 would be upscaled
+        self.assertEqual(f(512, 512), 0)
+        self.assertEqual(f(1024, 0), 0)
+
+    def test_long_edge_from_codestream_and_jp2(self):
+        arr = detailed_rgb(64)[:48]           # 64 wide, 48 high
+        for fmt in ("j2k", "jp2"):
+            raw = imagecodecs.jpeg2k_encode(arr, level=40, codecformat=fmt)
+            self.assertEqual(bridge._j2k_long_edge(raw), 64, fmt)
+        self.assertEqual(bridge._j2k_long_edge(b"\x89PNG\r\n\x1a\n" + b"\0" * 64), 0)
+
+    def test_decodes_straight_at_the_served_size(self):
+        raw = imagecodecs.jpeg2k_encode(detailed_rgb(1024), level=40, codecformat="j2k")
+        self.assertEqual(self.j2k.decode(raw, 512).shape, (512, 512, 3))
+        self.assertEqual(self.j2k.decode(raw, 256).shape, (256, 256, 3))
+        self.assertEqual(self.j2k.decode(raw).shape, (1024, 1024, 3))
+
+    def test_factor_is_capped_by_the_codestream_levels(self):
+        # resolutions=2: one decomposition level, so 1024 can only go to 512.
+        raw = imagecodecs.jpeg2k_encode(detailed_rgb(1024), level=40, codecformat="j2k", resolutions=2)
+        self.assertEqual(self.j2k.decode(raw, 128).shape, (512, 512, 3))
+        out = Image.open(io.BytesIO(bridge._decode_texture_raw(raw, "t", 128, "auto")))
+        self.assertEqual(out.size, (128, 128))
+
+    def test_served_texture_matches_the_full_decode(self):
+        raw = imagecodecs.jpeg2k_encode(detailed_rgb(1024), level=40, codecformat="j2k")
+        reduced = bridge._decode_texture_raw(raw, "t", 512, "auto")
+        orig = bridge._decode_jpeg2000_reduced
+        bridge._decode_jpeg2000_reduced = lambda raw, max_edge: None
+        try:
+            full = bridge._decode_texture_raw(raw, "t", 512, "auto")
+        finally:
+            bridge._decode_jpeg2000_reduced = orig
+        a = np.asarray(Image.open(io.BytesIO(reduced)).convert("RGB"))
+        b = np.asarray(Image.open(io.BytesIO(full)).convert("RGB"))
+        self.assertEqual(a.shape, (512, 512, 3))
+        self.assertEqual(a.shape, b.shape)
+        self.assertGreater(psnr(a, b), 30)
+
+    def test_alpha_survives_the_reduced_path(self):
+        rgba = np.dstack([detailed_rgb(1024), np.full((1024, 1024), 128, np.uint8)])
+        raw = imagecodecs.jpeg2k_encode(rgba, level=40, codecformat="j2k")
+        out = Image.open(io.BytesIO(bridge._decode_texture_raw(raw, "t", 512, "auto")))
+        self.assertEqual((out.format, out.mode, out.size), ("PNG", "RGBA", (512, 512)))
+        self.assertLess(abs(int(np.asarray(out)[:, :, 3].mean()) - 128), 3)
+
+    def test_small_textures_and_sculpt_maps_keep_the_full_path(self):
+        raw = imagecodecs.jpeg2k_encode(detailed_rgb(1024), level=40, codecformat="j2k")
+        orig = bridge._decode_jpeg2000_reduced
+        calls = []
+        bridge._decode_jpeg2000_reduced = lambda raw, max_edge: calls.append(max_edge)
+        try:
+            bridge._decode_texture_raw(raw, "t", 512, "sculpt")
+        finally:
+            bridge._decode_jpeg2000_reduced = orig
+        self.assertEqual(calls, [])
+        small = imagecodecs.jpeg2k_encode(detailed_rgb(512), level=40, codecformat="j2k")
+        self.assertIsNone(bridge._decode_jpeg2000_reduced(small, 512))
+
+
 if __name__ == "__main__":
     unittest.main()

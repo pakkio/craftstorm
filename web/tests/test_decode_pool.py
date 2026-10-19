@@ -38,6 +38,9 @@ class DecodePoolTest(unittest.IsolatedAsyncioTestCase):
 
 
 class FetchLockTest(unittest.IsolatedAsyncioTestCase):
+    # Without fcntl (Windows) _FetchLock deliberately does not coordinate: the
+    # cross-process lock only matters to the Linux cluster's shards.
+    @unittest.skipIf(sys.platform == "win32", "no flock on Windows; _FetchLock is a no-op there")
     async def test_second_holder_waits_for_first(self):
         with tempfile.TemporaryDirectory() as d:
             old = bridge.LOCK_DIR

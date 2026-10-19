@@ -2499,8 +2499,36 @@ class Session:
         loop = asyncio.get_event_loop()
         sock = self.sock
         ready = asyncio.Event()
-        loop.add_reader(sock, ready.set)
         fails = 0
+
+        def failed(e):
+            nonlocal fails
+            fails += 1
+            if fails == 1 or fails % 50 == 0:
+                _log(f"sim recv failed ({fails} in a row): {e!r}")
+            if fails >= 200:
+                _log("sim recv: giving up after 200 consecutive failures")
+                return True
+            return False
+
+        try:
+            loop.add_reader(sock, ready.set)
+        except NotImplementedError:
+            # Windows' default ProactorEventLoop (desktop.py, or bridge.py run
+            # natively) has no add_reader: every inbound packet was lost. There
+            # sock_recv is the loop's own overlapped-I/O path, with none of the
+            # per-datagram reader churn the selector loop pays for it.
+            while self.alive:
+                try:
+                    data = await loop.sock_recv(sock, 4096)
+                except Exception as e:
+                    if failed(e):
+                        return
+                    await asyncio.sleep(0.05)
+                    continue
+                fails = 0
+                await self._handle_packet(data)
+            return
         try:
             while self.alive:
                 await ready.wait()
@@ -2513,11 +2541,7 @@ class Session:
                     except (BlockingIOError, InterruptedError):
                         break
                     except Exception as e:
-                        fails += 1
-                        if fails == 1 or fails % 50 == 0:
-                            _log(f"sim recv failed ({fails} in a row): {e!r}")
-                        if fails >= 200:
-                            _log("sim recv: giving up after 200 consecutive failures")
+                        if failed(e):
                             return
                         await asyncio.sleep(0.05)
                         ready.set()

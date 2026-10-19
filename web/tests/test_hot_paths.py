@@ -72,10 +72,15 @@ class LogoutReleasesSocketReaderTest(unittest.IsolatedAsyncioTestCase):
         fd = s.sock.fileno()
         s._recv_task = asyncio.ensure_future(s._recv_loop())
         await asyncio.sleep(0.05)                          # recv loop is now suspended in sock_recv
-        self.assertIn(fd, loop._selector.get_map())
+        # Windows' ProactorEventLoop has no selector (and no add_reader) at all.
+        selector = loop._selector if isinstance(loop, asyncio.SelectorEventLoop) else None
+        if selector is not None:
+            self.assertIn(fd, selector.get_map())
         await s.logout()
-        self.assertNotIn(fd, loop._selector.get_map())     # reader removed before the close
+        if selector is not None:
+            self.assertNotIn(fd, selector.get_map())       # reader removed before the close
         self.assertTrue(s._recv_task is None)
+        self.assertIsNone(s.sock)
 
 
 import asyncio  # noqa: E402  (used by the test above)

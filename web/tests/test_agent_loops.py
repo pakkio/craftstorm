@@ -45,6 +45,20 @@ class FakeLoop:
         pass
 
 
+class FakeProactorLoop:
+    """Windows' ProactorEventLoop: no add_reader, reads go through sock_recv."""
+
+    def add_reader(self, sock, cb):
+        raise NotImplementedError
+
+    async def sock_recv(self, sock, n):
+        while True:
+            try:
+                return sock.recv(n)
+            except BlockingIOError:
+                await asyncio.sleep(0.001)
+
+
 class FakeSession:
     """Duck-typed stand-in: the loops only touch these few attributes."""
 
@@ -104,9 +118,9 @@ class AgentUpdateLoopTest(unittest.TestCase):
 
 
 class RecvLoopTest(unittest.TestCase):
-    def _run_loop(self, s, timeout=10):
+    def _run_loop(self, s, timeout=10, loop_cls=None):
         orig = bridge.asyncio.get_event_loop
-        bridge.asyncio.get_event_loop = lambda: FakeLoop()
+        bridge.asyncio.get_event_loop = loop_cls or FakeLoop
         try:
             run(bridge.Session._recv_loop(s), timeout=timeout)
         finally:
@@ -134,6 +148,14 @@ class RecvLoopTest(unittest.TestCase):
         s.sock = FakeSock([b"p%d" % i for i in range(300)])
         self._run_loop(s)
         self.assertEqual(len(s.handled), 300)
+
+    def test_proactor_loop_without_add_reader_still_receives(self):
+        """add_reader raises NotImplementedError on Windows' default loop; the
+        session must still get every packet (and recover from a failed recv)."""
+        s = FakeSession(stop_after=3)
+        s.sock = FakeSock([b"packet-1", OSError(10055, "No buffer space"), b"packet-2", b"packet-3"])
+        self._run_loop(s, loop_cls=FakeProactorLoop)
+        self.assertEqual(s.handled, [b"packet-1", b"packet-2", b"packet-3"])
 
 
 if __name__ == "__main__":

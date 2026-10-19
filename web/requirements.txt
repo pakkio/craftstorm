@@ -20,6 +20,11 @@ imagecodecs>=2026.8.16
 # now imports it directly.
 numpy>=2.0
 
+# Linden Lab Structured Data: the binary/XML LLSD bodies of the CAPS
+# (seed capability, EventQueue, GetMesh2 assets). bridge.py imports it at
+# start-up, so the bridge does not run without it.
+llsd>=1.2.4
+
 # Optional: several times faster JSON for the per-user object stream and mesh
 # output. bridge.py falls back to the stdlib json when it is not installed.
 orjson>=3.10

@@ -3183,12 +3183,14 @@ void LLViewerWindow::draw()
                 LLFontGL::HCENTER, LLFontGL::TOP);
         }
 
-        // CraftStorm: thick blue frame around the whole window so this build
-        // is instantly recognisable. Drawn last, on top of all UI.
+        // CraftStorm: blue frame around the whole window so this build is
+        // instantly recognisable. Drawn last, on top of all UI. Thickness in
+        // UI pixels from CraftStormFrameThickness; 0 turns it off.
+        const S32 t = gSavedSettings.getS32("CraftStormFrameThickness");
+        if (t > 0)
         {
             const S32 w = getWindowWidthScaled();
             const S32 h = getWindowHeightScaled();
-            const S32 t = 8;
             const LLColor4 blue(0.f, 0.3f, 1.f, 1.f);
             gl_rect_2d(0, h, w, h - t, blue, true);
             gl_rect_2d(0, t, w, 0, blue, true);

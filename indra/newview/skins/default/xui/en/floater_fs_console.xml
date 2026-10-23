@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<floater
+ legacy_header_height="18"
+ can_resize="true"
+ height="320"
+ min_height="160"
+ min_width="320"
+ layout="topleft"
+ name="fs_console"
+ help_topic="fs_console"
+ save_rect="true"
+ single_instance="true"
+ title="Sim Console (admin)"
+ width="460">
+    <text_editor
+     bg_visible="false"
+     follows="all"
+     height="260"
+     layout="topleft"
+     left="6"
+     max_length="1048576"
+     name="log"
+     read_only="true"
+     top="22"
+     track_bottom="true"
+     width="448"
+     word_wrap="true" />
+    <line_editor
+     border_style="line"
+     border_thickness="1"
+     follows="left|right|bottom"
+     height="22"
+     layout="topleft"
+     left="6"
+     max_length_chars="500"
+     name="input"
+     tool_tip="Plain words go to the assistant; /command runs a read-only console command"
+     top_pad="6"
+     width="420" />
+    <loading_indicator
+     visible="false"
+     follows="right|bottom"
+     height="18"
+     layout="topleft"
+     left_pad="8"
+     name="busy"
+     top_delta="2"
+     width="18" />
+</floater>

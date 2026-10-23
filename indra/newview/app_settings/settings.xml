@@ -19808,6 +19808,83 @@ Change of this parameter will affect the layout of buttons in notification toast
 			<key>Value</key>
 			<string>Rainbow</string>
 		</map>
+		<key>FSConsoleMcpUrl</key>
+		<map>
+			<key>Comment</key>
+			<string>Sim MCP endpoint for the admin console, e.g. http://127.0.0.1:9200/mcp-craftsim (falls back to env CRAFTSIM_MCP_URL)</string>
+			<key>Persist</key>
+			<integer>1</integer>
+			<key>Type</key>
+			<string>String</string>
+			<key>Value</key>
+			<string></string>
+		</map>
+		<key>FSConsoleMcpToken</key>
+		<map>
+			<key>Comment</key>
+			<string>Static [Mcp] Token or ready-made JWT for the sim MCP (falls back to env CRAFTSIM_MCP_TOKEN)</string>
+			<key>Persist</key>
+			<integer>1</integer>
+			<key>Type</key>
+			<string>String</string>
+			<key>Value</key>
+			<string></string>
+		</map>
+		<key>FSConsoleJwtCommand</key>
+		<map>
+			<key>Comment</key>
+			<string>Shell command whose last stdout line is a fresh EdDSA JWT, e.g. wsl -e node mcp-craftsim-bridge.js --jwt -k ~/.ssh/github</string>
+			<key>Persist</key>
+			<integer>1</integer>
+			<key>Type</key>
+			<string>String</string>
+			<key>Value</key>
+			<string></string>
+		</map>
+		<key>FSConsoleTunnelCommand</key>
+		<map>
+			<key>Comment</key>
+			<string>Optional shell command started once to open the ssh -L tunnel to the sim MCP</string>
+			<key>Persist</key>
+			<integer>1</integer>
+			<key>Type</key>
+			<string>String</string>
+			<key>Value</key>
+			<string></string>
+		</map>
+		<key>FSConsoleLlmUrl</key>
+		<map>
+			<key>Comment</key>
+			<string>OpenAI-compatible base URL for the console assistant (empty = https://opencode.ai/zen/go/v1)</string>
+			<key>Persist</key>
+			<integer>1</integer>
+			<key>Type</key>
+			<string>String</string>
+			<key>Value</key>
+			<string></string>
+		</map>
+		<key>FSConsoleLlmModel</key>
+		<map>
+			<key>Comment</key>
+			<string>Model for the console assistant (empty = glm-5.3-flash)</string>
+			<key>Persist</key>
+			<integer>1</integer>
+			<key>Type</key>
+			<string>String</string>
+			<key>Value</key>
+			<string></string>
+		</map>
+		<key>CraftStormFrameThickness</key>
+		<map>
+			<key>Comment</key>
+			<string>Thickness in UI pixels of the blue CraftStorm frame drawn around the window (0 = off)</string>
+			<key>Persist</key>
+			<integer>1</integer>
+			<key>Type</key>
+			<string>S32</string>
+			<key>Value</key>
+			<integer>2</integer>
+		</map>
 		<key>FSMaxBeamsPerSecond</key>
 		<map>
 			<key>Comment</key>

@@ -165,6 +165,7 @@
 #include "fsdata.h"
 #include "fslslbridge.h"
 #include "fscommon.h"
+#include "fsfloaterconsole.h"
 #include "fsfloaterexport.h"
 #include "fsfloatercontacts.h"
 #include "fsfloaterplacedetails.h"
@@ -2589,6 +2590,14 @@ class LLAdvancedReloadAvatarCloudParticle : public view_listener_t
 // MESSAGE LOG //
 /////////////////
 
+
+class LLAdvancedEnableFSConsole : public view_listener_t
+{
+    bool handleEvent(const LLSD& userdata)
+    {
+        return FSFloaterConsole::isAdmin();
+    }
+};
 
 class LLAdvancedEnableMessageLog : public view_listener_t
 {
@@ -13210,6 +13219,7 @@ void initialize_menus()
 
     // Advanced > Network
     view_listener_t::addMenu(new LLAdvancedEnableMessageLog(), "Advanced.EnableMessageLog");
+    view_listener_t::addMenu(new LLAdvancedEnableFSConsole(), "Advanced.EnableFSConsole");
     view_listener_t::addMenu(new LLAdvancedDisableMessageLog(), "Advanced.DisableMessageLog");
     view_listener_t::addMenu(new LLAdvancedDropPacket(), "Advanced.DropPacket");
 

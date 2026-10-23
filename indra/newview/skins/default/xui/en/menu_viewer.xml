@@ -1134,6 +1134,16 @@
              function="Floater.Toggle"
              parameter="world_map" />
         </menu_item_check>
+        <menu_item_call
+         label="Sim Console (admin)..."
+         name="Sim Console"
+         shortcut="control|alt|shift|K">
+            <menu_item_call.on_click
+             function="Floater.Show"
+             parameter="fs_console" />
+            <menu_item_call.on_enable
+             function="Advanced.EnableFSConsole" />
+        </menu_item_call>
         
          <menu_item_check
              label="Region Tracker"
@@ -5989,6 +5999,15 @@
      name="Admin"
      tear_off="true"
      visible="false">
+        <menu_item_call
+         label="Sim Console (admin)..."
+         name="Sim Console Admin">
+            <menu_item_call.on_click
+             function="Floater.Show"
+             parameter="fs_console" />
+            <menu_item_call.on_enable
+             function="Advanced.EnableFSConsole" />
+        </menu_item_call>
         <menu
          create_jump_keys="true"
          label="Object"

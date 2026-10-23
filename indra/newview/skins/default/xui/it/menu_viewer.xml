@@ -112,6 +112,7 @@
 		<menu_item_call label="Eventi" name="Events"/>
 		<menu_item_check label="Minimappa" name="Mini-Map"/>
 		<menu_item_check label="Mappa" name="World Map"/>
+		<menu_item_call label="Console sim (admin)..." name="Sim Console"/>
 		<menu_item_check label="Traccia Regione" name="Region Tracker"/>
 		<menu_item_check label="Titolo dello stream" name="Stream Title" />
 		<menu_item_call label="Crea Segnaposto" name="Create Landmark Here"/>

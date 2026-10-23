@@ -30,6 +30,7 @@ Then open http://localhost:8088/ in a browser.
 MCP is disabled by default. To expose POST /mcp, start with a strong token:
 MCP_TOKEN='replace-with-a-secret' python3 web/bridge.py
 """
+import admin_console
 import asyncio
 import base64
 import concurrent.futures
@@ -1106,6 +1107,7 @@ class Session:
         self.session_id = None
         self.circuit_code = None
         self.sim_host = None
+        self.is_estate_manager = False  # from RegionHandshake; gates the admin console
         self.self_local_id = None
         self.region_handle = 0     # from AgentMovementComplete; teleport needs it
         self.objects = {}  # local_id -> dict(full_id, pcode, pos, rot, scale)
@@ -2871,7 +2873,7 @@ class Session:
         pos += 1  # SimAccess
         sim_name, pos = self._read_variable(data, pos, 1)
         pos += 16  # SimOwner
-        pos += 1  # IsEstateManager (BOOL, 1 byte)
+        self.is_estate_manager = bool(data[pos]); pos += 1  # IsEstateManager (BOOL, 1 byte)
         water_height = struct.unpack_from("<f", data, pos)[0]; pos += 4
         sname = sim_name.rstrip(b"\x00").decode("utf-8", "replace")
         _log(f"region handshake sim='{sname}' water={water_height:.1f}")
@@ -2892,6 +2894,8 @@ class Session:
         if terrain:
             region_msg["terrain"] = terrain
         asyncio.ensure_future(self.to_browser(region_msg))
+        # The page shows its admin console panel only for estate managers.
+        asyncio.ensure_future(self.to_browser({"type": "admin", "isAdmin": self.is_estate_manager}))
         agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
         asyncio.ensure_future(self.send("RegionHandshakeReply", agent + struct.pack("<I", 0), reliable=True))
 
@@ -6286,6 +6290,7 @@ def _mcp_snapshot():
         "region_key": s.region_key,
         "object_count": len(s.objects),
         "self_pos": list(me["pos"]) if me and me.get("pos") else None,
+        "is_admin": s.is_estate_manager,
     }
 
 
@@ -6451,12 +6456,63 @@ def _mcp_tool_defs():
                 "required": ["animId"],
             },
         },
+        {
+            "name": "console_command",
+            "description": "Admin only (logged-in avatar must be estate manager). Run an OpenSim server console command via the sim's MCP. Read-only commands (show/help/estate show/login status) unless allow_write is true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Console command line, e.g. 'show region'."},
+                    "allow_write": {"type": "boolean", "description": "Permit state-changing commands (default false)."},
+                },
+                "required": ["command"],
+            },
+        },
+        {
+            "name": "console_ask",
+            "description": "Admin only. Ask a cheap LLM to answer a question about the sim by driving the console tools. Single turn; read-only unless allow_write is true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "allow_write": {"type": "boolean"},
+                },
+                "required": ["question"],
+            },
+        },
     ]
+
+
+async def _admin_console_tool(s, name, args):
+    """console_command / console_ask: only for a logged-in estate manager."""
+    if s is None or not s.alive or not s.agent_id or not s.is_estate_manager:
+        return "admin only: log in as an estate manager first", True
+    if not admin_console.configured():
+        return "console not configured: set CRAFTSIM_MCP_URL and CRAFTSIM_MCP_TOKEN or CRAFTSIM_MCP_KEY (env or ../.env)", True
+    allow = bool(args.get("allow_write", False))
+    loop = asyncio.get_running_loop()
+    if name == "console_command":
+        return await loop.run_in_executor(None, admin_console.run_command, str(args.get("command", "")), allow)
+    reply, hist = await loop.run_in_executor(None, admin_console.ask, str(args.get("question", "")),
+                                             getattr(s, "console_history", None), allow)
+    s.console_history = hist[-20:]
+    return reply, False
+
+
+async def _console_reply(session, name, args):
+    """Run an admin console tool off the dispatch loop (the LLM can take seconds)."""
+    try:
+        text, is_err = await _admin_console_tool(session, name, args)
+    except Exception as e:
+        text, is_err = f"console failed: {e}", True
+    await session.to_browser({"type": "console_reply", "text": text, "error": is_err})
 
 
 async def _mcp_call_tool(name, args):
     """Run one bridge MCP tool. Returns (text, is_error)."""
     s = LAST_LOGGED_IN_SESSION
+    if name in ("console_command", "console_ask"):
+        return await _admin_console_tool(s, name, args)
     if name == "bridge_status":
         snap = _mcp_snapshot()
         return json.dumps({
@@ -6915,6 +6971,11 @@ async def dispatch(session: Session, cmd: dict):
         else:
             start_val = "last"
         await session.do_login(cmd["loginUri"], cmd["first"], cmd["last"], cmd["passwd"], start_val)
+    elif t == "console_ask":
+        # Desktop admin panel: same gate and path as the MCP console_ask tool.
+        asyncio.ensure_future(_console_reply(session, "console_ask", {"question": cmd.get("question", "")}))
+    elif t == "console_cmd":
+        asyncio.ensure_future(_console_reply(session, "console_command", {"command": cmd.get("command", "")}))
     elif t == "chat":
         _log(f"dispatch chat '{cmd.get('message','')[:40]}'")
         await session.send_chat(cmd.get("message", ""), cmd.get("channel", 0))

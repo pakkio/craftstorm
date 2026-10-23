@@ -8161,6 +8161,12 @@ function handleBridgeMessage(msg) {
       }
       break;
     }
+    case 'admin':
+      setConsoleAdmin(!!msg.isAdmin);
+      break;
+    case 'console_reply':
+      onConsoleReply(msg);
+      break;
     case 'region':
       waterHeight = msg.waterHeight;
       worldFloorY = msg.waterHeight;
@@ -8678,6 +8684,58 @@ function addChatLine(from, text) {
   chatlog.appendChild(div);
   chatlog.scrollTop = chatlog.scrollHeight;
 }
+
+// --------------------------------------------------------------------
+// Admin console panel: only offered once the bridge reports the logged-in
+// avatar is an estate manager (the bridge enforces the same gate, so hiding
+// the panel is convenience, not security). Plain words go to the cheap LLM
+// (console_ask); a leading "/" runs a read-only console command directly.
+// --------------------------------------------------------------------
+const consPanel = document.getElementById('conspanel');
+const consLog = document.getElementById('conslog');
+const consInput = document.getElementById('cons-input');
+const consBtn = document.getElementById('console-btn');
+let consBusy = false;
+
+function setConsoleAdmin(isAdmin) {
+  consBtn.style.display = isAdmin ? '' : 'none';
+  if (!isAdmin) consPanel.style.display = 'none';
+}
+
+function addConsoleLine(text, cls) {
+  const div = document.createElement('div');
+  if (cls) div.className = cls;
+  div.textContent = text;
+  consLog.appendChild(div);
+  consLog.scrollTop = consLog.scrollHeight;
+}
+
+function onConsoleReply(msg) {
+  consBusy = false;
+  consInput.disabled = false;
+  addConsoleLine(msg.text || '(no output)', msg.error ? 'con-err' : '');
+  consInput.focus();
+}
+
+consBtn.addEventListener('click', () => {
+  const show = consPanel.style.display !== 'flex';
+  consPanel.style.display = show ? 'flex' : 'none';
+  if (show) consInput.focus();
+});
+
+consInput.addEventListener('keydown', (e) => {
+  e.stopPropagation();
+  if (e.key === 'Escape') { consInput.blur(); return; }
+  if (e.key !== 'Enter' || consBusy) return;
+  const text = consInput.value.trim();
+  if (!text) return;
+  consInput.value = '';
+  addConsoleLine('> ' + text, 'con-q');
+  consBusy = true;
+  consInput.disabled = true;
+  if (text.startsWith('/')) send({ type: 'console_cmd', command: text.slice(1).trim() });
+  else send({ type: 'console_ask', question: text });
+});
 
 // --------------------------------------------------------------------
 // Browser speech (unrelated to OpenSim's FreeSwitch/Vivox voice).

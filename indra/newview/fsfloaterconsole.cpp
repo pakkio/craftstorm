@@ -3,7 +3,11 @@
  * @brief Admin-only sim console and cheap-LLM dialog (see fsfloaterconsole.h)
  *
  * Settings (debug settings, each falling back to an environment variable):
- *   FSConsoleMcpUrl       / CRAFTSIM_MCP_URL    sim MCP endpoint, e.g. http://127.0.0.1:9200/mcp-craftsim
+ *   FSConsoleMcpUrl       / CRAFTSIM_MCP_URL    sim MCP endpoint, e.g. http://127.0.0.1:9200/mcp-craftsim.
+ *                                               Left empty it is built from the connected grid's host and:
+ *   FSConsoleMcpPort                            MCP port on that host (9200 on the CraftStorm grid)
+ *   FSConsoleMcpKey       / CRAFTSIM_MCP_KEY    SSH private key (path only) the JWT is minted with
+ *   The console asks for the port and the key when they are missing: type /port 9200 and /key <path>.
  *   FSConsoleMcpToken     / CRAFTSIM_MCP_TOKEN  static [Mcp] Token or a ready-made EdDSA JWT
  *   FSConsoleJwtCommand                         shell command whose last stdout line is a JWT, e.g.
  *                                               wsl -e node <craftsim>/scripts/mcp-craftsim-bridge.js --jwt -k ~/.ssh/github
@@ -38,7 +42,9 @@
 #include "llloadingindicator.h"
 #include "lltexteditor.h"
 #include "llviewercontrol.h"
+#include "llviewernetwork.h"
 #include "llviewerregion.h"
+#include "lluri.h"
 #include "httpheaders.h"
 #include "httpoptions.h"
 #include "httprequest.h"
@@ -155,6 +161,19 @@ namespace
         return v.empty() ? std::string(fallback) : v;
     }
 
+    // Sim MCP endpoint: the explicit URL, else the connected grid's host plus FSConsoleMcpPort.
+    // Empty while the port is still unknown (the console then asks for it).
+    std::string mcpUrl()
+    {
+        std::string url = cfg("FSConsoleMcpUrl", "CRAFTSIM_MCP_URL");
+        if (!url.empty()) return url;
+        const S32 port = gSavedSettings.getS32("FSConsoleMcpPort");
+        std::vector<std::string> uris;
+        LLGridManager::getInstance()->getLoginURIs(uris);
+        if (port <= 0 || uris.empty()) return std::string();
+        return "http://" + LLURI(uris.front()).hostName() + ":" + std::to_string(port) + "/mcp-craftsim";
+    }
+
     // C: -> /mnt/c/a/b, for handing a Windows path to a command run inside WSL.
     std::string toWslPath(std::string p)
     {
@@ -166,12 +185,12 @@ namespace
         return p;
     }
 
-    // Shell command printing a JWT: FSConsoleJwtCommand, else built from CRAFTSIM_MCP_KEY.
+    // Shell command printing a JWT: FSConsoleJwtCommand, else built from FSConsoleMcpKey / CRAFTSIM_MCP_KEY.
     std::string jwtCommand()
     {
         std::string cmd = gSavedSettings.getString("FSConsoleJwtCommand");
         if (!cmd.empty()) return cmd;
-        std::string key = envVar("CRAFTSIM_MCP_KEY");
+        std::string key = cfg("FSConsoleMcpKey", "CRAFTSIM_MCP_KEY");
         if (key.empty()) return std::string();
         std::string script = envVar("CRAFTSIM_MCP_BRIDGE_JS");
         if (script.empty() && !envFileDir().empty())
@@ -192,7 +211,7 @@ namespace
         if (!cmd.empty()) return cmd;
         std::string host = envVar("CRAFTSIM_MCP_SSH");
         if (host.empty()) return std::string();
-        std::string url = cfg("FSConsoleMcpUrl", "CRAFTSIM_MCP_URL");
+        std::string url = mcpUrl();
         size_t colon = url.find(':', url.find("//") == std::string::npos ? 0 : url.find("//") + 2);
         std::string port = colon == std::string::npos ? "80" : url.substr(colon + 1, url.find_first_not_of("0123456789", colon + 1) - colon - 1);
         return "wsl -e ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -L 127.0.0.1:" + port + ":127.0.0.1:" + port + " " + host;
@@ -291,17 +310,19 @@ namespace
     // One JSON-RPC call to the sim's MCP endpoint.
     bool mcpRpc(Http& http, const std::string& method, const LLSD& params, LLSD& out, std::string& err)
     {
-        std::string url = cfg("FSConsoleMcpUrl", "CRAFTSIM_MCP_URL");
+        std::string url = mcpUrl();
         if (url.empty())
         {
-            err = "no MCP URL: set FSConsoleMcpUrl or CRAFTSIM_MCP_URL";
+            err = "MCP port not set. Type /port 9200 (the sim's MCP port on the grid you are connected to), "
+                  "or set FSConsoleMcpUrl / CRAFTSIM_MCP_URL";
             return false;
         }
         ensureTunnel();
         std::string token = mcpBearer();
         if (token.empty())
         {
-            err = "no MCP credential: set FSConsoleJwtCommand, FSConsoleMcpToken or CRAFTSIM_MCP_TOKEN";
+            err = "MCP private key not set. Type /key <path of your SSH private key> (e.g. /key wsl:~/.ssh/github), "
+                  "or set FSConsoleJwtCommand / FSConsoleMcpToken / CRAFTSIM_MCP_TOKEN";
             return false;
         }
         LLSD body;
@@ -507,6 +528,29 @@ void FSFloaterConsole::onSubmit()
         return;
     }
     addLine("> " + text);
+    // Settings the error messages ask for; handled here, never sent to the sim.
+    if (text.compare(0, 6, "/port ") == 0 || text.compare(0, 5, "/key ") == 0)
+    {
+        std::string value = text.substr(text.find(' ') + 1);
+        LLStringUtil::trim(value);
+        if (text[1] == 'p')
+        {
+            S32 port = 0;
+            if (!LLStringUtil::convertToS32(value, port) || port < 1 || port > 65535)
+            {
+                addLine("port must be a number from 1 to 65535, e.g. /port 9200", true);
+                return;
+            }
+            gSavedSettings.setS32("FSConsoleMcpPort", port);
+            addLine("MCP port set to " + value);
+        }
+        else
+        {
+            gSavedSettings.setString("FSConsoleMcpKey", value);
+            addLine("MCP private key path set to " + value);
+        }
+        return;
+    }
     setBusy(true);
     if (text[0] == '/')
     {

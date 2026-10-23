@@ -19830,6 +19830,28 @@ Change of this parameter will affect the layout of buttons in notification toast
 			<key>Value</key>
 			<string></string>
 		</map>
+		<key>FSConsoleMcpPort</key>
+		<map>
+			<key>Comment</key>
+			<string>Port of the sim MCP endpoint on the current grid's host (0 = not set; the console asks, 9200 on the CraftStorm grid)</string>
+			<key>Persist</key>
+			<integer>1</integer>
+			<key>Type</key>
+			<string>S32</string>
+			<key>Value</key>
+			<integer>0</integer>
+		</map>
+		<key>FSConsoleMcpKey</key>
+		<map>
+			<key>Comment</key>
+			<string>Path of the SSH private key the console signs its MCP token with, e.g. wsl:~/.ssh/github (falls back to env CRAFTSIM_MCP_KEY). Only the path is stored.</string>
+			<key>Persist</key>
+			<integer>1</integer>
+			<key>Type</key>
+			<string>String</string>
+			<key>Value</key>
+			<string></string>
+		</map>
 		<key>FSConsoleJwtCommand</key>
 		<map>
 			<key>Comment</key>

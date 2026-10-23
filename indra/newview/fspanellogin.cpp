@@ -68,6 +68,7 @@
 #include "llweb.h"
 #include "llmediactrl.h"
 #include "llrootview.h"
+#include "llrand.h"
 
 #include "llfloatertos.h"
 #include "lltrans.h"
@@ -894,6 +895,12 @@ void FSPanelLogin::loadLoginPage()
             std::string splash_url = "file:///" + splash_file;
             LLStringUtil::replaceChar(splash_url, '\\', '/');
             LLStringUtil::replaceString(splash_url, " ", "%20");
+            // Random backdrop photo (splash/bg/<name>.jpg); the page reads ?bg=
+            static const char* const sSplashBackgrounds[] = {"skye", "fjord", "canyon", "waterfall", "himalaya"};
+            // Picked once per run: loadLoginPage() can be called again and a new
+            // URL each time would reload the page (and swap the photo) needlessly.
+            static const char* const sSplashBackground = sSplashBackgrounds[ll_rand(LL_ARRAY_SIZE(sSplashBackgrounds))];
+            splash_url += std::string("?bg=") + sSplashBackground;
             LLMediaCtrl* splash_browser = sInstance->getChild<LLMediaCtrl>("login_html");
             if (splash_browser->getCurrentNavUrl() != splash_url)
             {

@@ -19,6 +19,19 @@
     font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
     color: #ecf0f1;
   }
+  /* Photo chosen by the viewer (?bg=<name> -> bg/<name>.jpg), under a scrim so
+     the wordmark stays readable. Without it the gradient below is the backdrop. */
+  .photo {
+    position: absolute;
+    inset: 0;
+    background: center / cover no-repeat;
+  }
+  .photo.on::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(rgba(10, 18, 28, 0.35), rgba(10, 18, 28, 0.6));
+  }
   /* slow drifting glow, navy -> slate with Craft blue highlights */
   .bg {
     position: absolute;
@@ -100,6 +113,7 @@
 </style>
 </head>
 <body>
+  <div class="photo" id="photo"></div>
   <div class="bg"></div>
   <div class="wrap">
     <h1 class="wordmark">CRAFTSTORM</h1>
@@ -108,5 +122,15 @@
     <span class="badge">Firestorm&nbsp;<span class="arrow">&#10230;</span>&nbsp;Craftstorm</span>
   </div>
   <div class="foot">Craftstorm &#183; a Firestorm fork for OpenSim</div>
+<script>
+  (function () {
+    var m = /[?&]bg=([a-z0-9_]+)/i.exec(location.search);
+    if (!m) return;
+    var el = document.getElementById("photo");
+    el.style.backgroundImage = 'url("bg/' + m[1] + '.jpg")';
+    el.className += " on";
+    document.querySelector(".bg").style.opacity = "0.25";
+  })();
+</script>
 </body>
 </html>

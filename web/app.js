@@ -34,7 +34,7 @@ import { createStaticBatcher } from './assets/static_batch.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.2 (2026-10-15) - other avatars and NPCs stand on the floor (dropped the extra 0.8m that sank them)';
+const APP_BUILD = 'v2.4.3 (2026-10-23) - login screen shows a random landscape photo; viewer frame is 3px';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin

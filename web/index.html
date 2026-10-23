@@ -17,9 +17,10 @@
      compositor layer and cannot desync the render size from the camera.
      No z-index: it sits after #canvas-wrap and before the crosshair, HUD and
      login in document order, which already stacks it exactly right. */
+  :root { --view-frame-w: 3px; } /* total thickness: blue line + 1px dark hairline inside */
   #view-frame {
     position: absolute; inset: 6px; pointer-events: none; border-radius: 8px;
-    border: 1px solid rgba(150, 195, 235, .28);
+    border: calc(var(--view-frame-w) - 1px) solid rgba(150, 195, 235, .28);
     /* Just a dark hairline inside the light one, so the edge reads against
        both a bright sky and dark ground. No inner glow: a soft falloff wide
        enough to see is also wide enough to dim the view, which would undo
@@ -30,6 +31,10 @@
   #login {
     position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
     background: radial-gradient(circle at 50% 40%, #22303c, #0a0e12);
+    /* One of assets/login_bg/*.jpg (picked in the script after #login; Unsplash
+       photos via picsum.photos, free licence). The scrim keeps the form legible. */
+    background-image: linear-gradient(rgba(6, 10, 14, .35), rgba(6, 10, 14, .55)), var(--login-bg, none);
+    background-size: cover; background-position: center;
   }
   #login form {
     background: #1b232b; padding: 28px 32px; border-radius: 10px; width: 300px;
@@ -589,6 +594,14 @@
 <div id="inventory" aria-label="Inventory"></div>
 <div id="editor" aria-label="Edit object"></div>
 
+<script>
+  // Random login backdrop; if the file is missing the gradient above still shows.
+  (function () {
+    var bgs = ['skye', 'fjord', 'canyon', 'waterfall', 'himalaya'];
+    document.documentElement.style.setProperty('--login-bg',
+      'url(assets/login_bg/' + bgs[Math.floor(Math.random() * bgs.length)] + '.jpg)');
+  })();
+</script>
 <div id="login">
   <form id="login-form">
     <h1>CraftStorm Web Viewer</h1>

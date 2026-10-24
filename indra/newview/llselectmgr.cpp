@@ -6559,6 +6559,7 @@ void LLSelectMgr::setClickableOutlines(const std::vector<LLViewerObject*>& roots
         {
             LLSelectNode* node = new LLSelectNode(objectp, true);
             node->selectAllTEs(true);
+            node->setTransient(true); // no see-through additive pass
             mClickableObjects->addNodeAtEnd(node);
         }
     }
@@ -7099,7 +7100,10 @@ void LLSelectMgr::renderSilhouettes(bool for_hud)
             }
             else
             {
-                node->renderOneSilhouette(clickable_color);
+                bool oldHidden = LLSelectMgr::sRenderHiddenSelections;
+                LLSelectMgr::sRenderHiddenSelections = false;
+                node->renderOneSilhouette(clickable_color, true);
+                LLSelectMgr::sRenderHiddenSelections = oldHidden;
             }
         }
     }
@@ -7554,7 +7558,7 @@ bool LLSelectNode::allowOperationOnNode(PermissionBit op, U64 group_proxy_power)
 //-----------------------------------------------------------------------------
 // renderOneSilhouette()
 //-----------------------------------------------------------------------------
-void LLSelectNode::renderOneSilhouette(const LLColor4 &color)
+void LLSelectNode::renderOneSilhouette(const LLColor4 &color, bool no_overbright)
 {
     LLViewerObject* objectp = getObject();
     if (!objectp)
@@ -7662,6 +7666,7 @@ void LLSelectNode::renderOneSilhouette(const LLColor4 &color)
 
         gGL.flush();
         gGL.setSceneBlendType(LLRender::BT_ALPHA);
+        const F32 core_mult = no_overbright ? 1.f : 2.f;
         gGL.begin(LLRender::TRIANGLES);
         {
             for(S32 i = 0; i < mSilhouetteVertices.size(); i+=2)
@@ -7692,7 +7697,7 @@ void LLSelectNode::renderOneSilhouette(const LLColor4 &color)
                 gGL.texCoord2fv(tc[0].mV);
                 gGL.vertex3fv( v[0].mV );
 
-                gGL.color4f(color.mV[VRED]*2, color.mV[VGREEN]*2, color.mV[VBLUE]*2, LLSelectMgr::sHighlightAlpha);
+                gGL.color4f(color.mV[VRED]*core_mult, color.mV[VGREEN]*core_mult, color.mV[VBLUE]*core_mult, LLSelectMgr::sHighlightAlpha);
                 gGL.texCoord2fv( tc[1].mV );
                 gGL.vertex3fv( v[1].mV );
 
@@ -7702,7 +7707,7 @@ void LLSelectNode::renderOneSilhouette(const LLColor4 &color)
 
                 gGL.vertex3fv( v[2].mV );
 
-                gGL.color4f(color.mV[VRED]*2, color.mV[VGREEN]*2, color.mV[VBLUE]*2, LLSelectMgr::sHighlightAlpha);
+                gGL.color4f(color.mV[VRED]*core_mult, color.mV[VGREEN]*core_mult, color.mV[VBLUE]*core_mult, LLSelectMgr::sHighlightAlpha);
                 gGL.texCoord2fv( tc[1].mV );
                 gGL.vertex3fv( v[1].mV );
 

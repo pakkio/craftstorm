@@ -6458,24 +6458,22 @@ def _mcp_tool_defs():
         },
         {
             "name": "console_command",
-            "description": "Admin only (logged-in avatar must be estate manager). Run an OpenSim server console command via the sim's MCP. Read-only commands (show/help/estate show/login status) unless allow_write is true.",
+            "description": "Admin only (logged-in avatar must be estate manager). Run an OpenSim server console command via the sim's MCP.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Console command line, e.g. 'show region'."},
-                    "allow_write": {"type": "boolean", "description": "Permit state-changing commands (default false)."},
                 },
                 "required": ["command"],
             },
         },
         {
             "name": "console_ask",
-            "description": "Admin only. Ask a cheap LLM to answer a question about the sim by driving the console tools. Single turn; read-only unless allow_write is true.",
+            "description": "Admin only. Ask a cheap LLM to answer a question about the sim by driving the console tools. Single turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "question": {"type": "string"},
-                    "allow_write": {"type": "boolean"},
                 },
                 "required": ["question"],
             },
@@ -6489,12 +6487,11 @@ async def _admin_console_tool(s, name, args):
         return "admin only: log in as an estate manager first", True
     if not admin_console.configured():
         return "console not configured: set CRAFTSIM_MCP_URL and CRAFTSIM_MCP_TOKEN or CRAFTSIM_MCP_KEY (env or ../.env)", True
-    allow = bool(args.get("allow_write", False))
     loop = asyncio.get_running_loop()
     if name == "console_command":
-        return await loop.run_in_executor(None, admin_console.run_command, str(args.get("command", "")), allow)
+        return await loop.run_in_executor(None, admin_console.run_command, str(args.get("command", "")))
     reply, hist = await loop.run_in_executor(None, admin_console.ask, str(args.get("question", "")),
-                                             getattr(s, "console_history", None), allow)
+                                             getattr(s, "console_history", None))
     s.console_history = hist[-20:]
     return reply, False
 

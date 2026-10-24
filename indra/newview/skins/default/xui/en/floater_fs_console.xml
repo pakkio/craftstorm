@@ -34,7 +34,7 @@
      left="6"
      max_length_chars="500"
      name="input"
-     tool_tip="Plain words go to the assistant; /command runs a read-only console command"
+     tool_tip="Plain words go to the assistant; /command runs a console command"
      top_pad="6"
      width="420" />
     <loading_indicator

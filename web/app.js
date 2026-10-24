@@ -8689,7 +8689,7 @@ function addChatLine(from, text) {
 // Admin console panel: only offered once the bridge reports the logged-in
 // avatar is an estate manager (the bridge enforces the same gate, so hiding
 // the panel is convenience, not security). Plain words go to the cheap LLM
-// (console_ask); a leading "/" runs a read-only console command directly.
+// (console_ask); a leading "/" runs a console command directly.
 // --------------------------------------------------------------------
 const consPanel = document.getElementById('conspanel');
 const consLog = document.getElementById('conslog');

@@ -31,8 +31,7 @@ import urllib.request
 
 _ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".env")
 
-# What the model may call. Writes to the sim go through run_console_command and
-# are blocked unless the caller opts in, see _is_read_only.
+# What the model may call. Console commands go to the sim unfiltered; the sim decides.
 WAIT_TOOL = {"type": "function", "function": {
     "name": "wait_seconds",
     "description": "Pause for N seconds (1-60) so a second measurement can be compared with a first one.",
@@ -40,8 +39,6 @@ WAIT_TOOL = {"type": "function", "function": {
 }}
 LLM_TOOLS = ("run_console_command", "list_console_commands", "console_tail", "server_version",
              "largest_objects", "object_size")
-READ_ONLY_PREFIXES = ("show ", "help", "estate show", "login status", "get ", "stats ",
-                     "zengine top", "zengine include show", "zengine vars", "zengine show vars", "show script vars", "change region ")
 MAX_ROUNDS = 5
 
 
@@ -151,14 +148,7 @@ def call_tool(name, args):
     return text, bool(result.get("isError"))
 
 
-def _is_read_only(command):
-    c = command.strip().lower()
-    return any(c == p.strip() or c.startswith(p) for p in READ_ONLY_PREFIXES)
-
-
-def run_command(command, allow_write=False):
-    if not allow_write and not _is_read_only(command):
-        return f"refused: '{command}' is not read-only; ask the admin to confirm it", True
+def run_command(command):
     return call_tool("run_console_command", {"command": command})
 
 
@@ -171,7 +161,7 @@ def _llm_tool_defs():
     return defs + [WAIT_TOOL]
 
 
-def ask(question, history=None, allow_write=False):
+def ask(question, history=None):
     """One dialog turn with the cheap model. Returns (reply, history)."""
     key = _cfg("LLM_API_KEY") or _cfg("OPENCODEGO_API_KEY")
     if not key:
@@ -186,8 +176,7 @@ def ask(question, history=None, allow_write=False):
             "Prefer read-only 'show ...' commands, keep answers short, and say what you ran. "
             "This sim runs ZEngine. For script load use 'zengine top 20' (CPU time in handlers), '--events', '--collisions', '--sleep', 'zengine top --status' or 'zengine top 20 --status <state>'; times are cumulative since script start, so for who is heavy NOW run it twice a minute apart and compare. Name every script with script name, prim name and region, not just the UUID; 'zengine vars <uuid>' gives these. For object size use the tools largest_objects (regionName, top, rankBy 'prims' fast or 'bytes' heavy; bytes only measures the top 'candidates' linksets by prim count, so a 1-prim object with a huge mesh can be missed: then use object_size on the suspect) and object_size (regionName, objectId: total bytes by asset type, shared assets counted in full in each object). To measure over an interval take sample A, call wait_seconds (1-60), then take sample B; never use other tools as a delay. Quote SCRIPT ERROR log lines whole, not just the UUID. Division-by-zero errors from 'Animesh - Cycle Animations' seen around startup were a ZEngine bug, now fixed: do not blame the script unless they recur in fresh log lines after that. To read a script's source use 'zengine include show <prim-uuid> <item-name>'. Known sim limitation: it looks the prim up in an arbitrary region and ignores 'change region', so 'No prim found in region X' means this limitation, not a wrong UUID: report that once instead of retrying; the item name must be one word. Region-bound commands (show scene...) print nothing unless a region is selected: "
             "run 'change region <name>' first (see 'show regions'), and 'change region root' when done, "
-            "since the console context is shared with the server operator. "
-            + ("" if allow_write else "State-changing commands are blocked; tell the admin the exact command to confirm.")
+            "since the console context is shared with the server operator."
         )})
     msgs.append({"role": "user", "content": question})
     tools = _llm_tool_defs()
@@ -215,7 +204,7 @@ def ask(question, history=None, allow_write=False):
             elif name not in LLM_TOOLS:
                 out = f"unknown tool {name}"
             elif name == "run_console_command":
-                out, _err = run_command(str(args.get("command", "")), allow_write)
+                out, _err = run_command(str(args.get("command", "")))
             else:
                 out, _err = call_tool(name, args)
             msgs.append({"role": "tool", "tool_call_id": c["id"], "content": out[:8000]})

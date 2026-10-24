@@ -51,13 +51,10 @@
 
 namespace
 {
-    // What the model may call. Writes to the sim go through run_console_command and
-    // are refused unless read-only, see isReadOnly().
+    // What the model may call. Console commands go to the sim unfiltered; the sim decides.
     const char* const LLM_TOOLS[] = { "run_console_command", "list_console_commands", "console_tail", "server_version", "largest_objects", "object_size" };
     const char* const WAIT_TOOL = "wait_seconds";   // handled locally, not a sim tool
     const F32 MAX_WAIT_SECS = 60.f;
-    const char* const READ_ONLY_PREFIXES[] = { "show ", "help", "estate show", "login status", "get ", "stats ",
-        "zengine top", "zengine include show", "zengine vars", "zengine show vars", "show script vars", "change region " };
     const S32 MAX_ROUNDS = 10;
     const S32 MAX_HISTORY = 40;
     const F64 JWT_LIFETIME_SECS = 55.0 * 60.0;  // minted for 60 minutes, renewed before expiry
@@ -67,21 +64,6 @@ namespace
         for (const char* t : LLM_TOOLS)
         {
             if (name == t) return true;
-        }
-        return false;
-    }
-
-    bool isReadOnly(const std::string& command)
-    {
-        std::string c = command;
-        LLStringUtil::trim(c);
-        LLStringUtil::toLower(c);
-        for (const char* p : READ_ONLY_PREFIXES)
-        {
-            std::string prefix(p);
-            std::string bare = prefix;
-            LLStringUtil::trim(bare);
-            if (c == bare || c.compare(0, prefix.size(), prefix) == 0) return true;
         }
         return false;
     }
@@ -375,11 +357,6 @@ namespace
 
     std::string runCommand(Http& http, const std::string& command, bool& is_error)
     {
-        if (!isReadOnly(command))
-        {
-            is_error = true;
-            return "refused: '" + command + "' is not read-only";
-        }
         LLSD args;
         args["command"] = command;
         return callTool(http, "run_console_command", args, is_error);
@@ -482,7 +459,7 @@ bool FSFloaterConsole::postBuild()
     mInput = getChild<LLLineEditor>("input");
     mBusyIndicator = getChild<LLLoadingIndicator>("busy");
     mInput->setCommitCallback(boost::bind(&FSFloaterConsole::onSubmit, this));
-    addLine("Ask in plain words, or start with / to run a read-only console command (e.g. /show uptime).");
+    addLine("Ask in plain words, or start with / to run a console command (e.g. /show uptime).");
     return true;
 }
 

@@ -1,7 +1,7 @@
 /**
  * @file fsfloaterconsole.h
  * @brief Admin-only sim console: plain-words dialog with a cheap LLM that drives
- *        the sim's MCP console tools, plus "/command" for read-only console commands.
+ *        the sim's MCP console tools, plus "/command" for console commands.
  *
  * The sim serves an MCP endpoint (craftsim, OpenSim/ApplicationPlugins/McpServer)
  * whose run_console_command tool is the server console. This floater is its client.

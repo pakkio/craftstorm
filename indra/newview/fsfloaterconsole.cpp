@@ -36,6 +36,7 @@
 #include "llcorehttputil.h"
 #include "llcoros.h"
 #include "lldir.h"
+#include "llfile.h"
 #include "lleventcoro.h"
 #include "llsdjson.h"
 #include "lllineeditor.h"
@@ -177,11 +178,25 @@ namespace
         std::string script = envVar("CRAFTSIM_MCP_BRIDGE_JS");
         if (script.empty() && !envFileDir().empty())
         {
-            script = envFileDir() + "/craftsim/scripts/mcp-craftsim-bridge.js";
+            // Only when the craftsim checkout actually has it; otherwise fall through to ~/.craftsim
+            std::string candidate = envFileDir() + "/craftsim/scripts/mcp-craftsim-bridge.js";
+            if (std::ifstream(candidate).good()) script = candidate;
+        }
+        if (script.empty())
+        {
+            // Default location of the bridge script next to the user's SSH keys
+            const std::string home = envVar("USERPROFILE").empty() ? envVar("HOME") : envVar("USERPROFILE");
+            std::string candidate = home + "/.craftsim/mcp-craftsim-bridge.js";
+            if (!home.empty() && std::ifstream(candidate).good()) script = candidate;
         }
         if (script.empty()) return std::string();
         const bool wsl = key.compare(0, 4, "wsl:") == 0;
         if (wsl) key = key.substr(4);
+        else if (key.find_first_of("/\\~") == std::string::npos)
+        {
+            // Bare name such as "craft_ed25519": look for it in ~/.ssh
+            key = "~/.ssh/" + key;
+        }
         return wsl ? "wsl -e node " + toWslPath(script) + " --jwt -k " + key + " -m 60"
                    : "node \"" + script + "\" --jwt -k " + key + " -m 60";
     }
@@ -204,10 +219,46 @@ namespace
     std::string lastLineOf(const std::string& command)
     {
 #if LL_WINDOWS
-        FILE* pipe = _popen(command.c_str(), "r");
+        // _popen fails in a GUI process (no console handles), so run cmd.exe with
+        // stdout going to a temp file instead.
+        const std::string out_path = gDirUtilp->getExpandedFilename(LL_PATH_TEMP, "craftstorm_console_out.txt");
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+        HANDLE out = CreateFileA(out_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (out == INVALID_HANDLE_VALUE) return std::string();
+        STARTUPINFOA si = {};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = out;
+        si.hStdError = out;
+        // node can fail on an invalid stdin, so hand it NUL
+        SECURITY_ATTRIBUTES sa_in = { sizeof(sa_in), nullptr, TRUE };
+        HANDLE nul_in = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa_in, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        si.hStdInput = nul_in;
+        PROCESS_INFORMATION pi = {};
+        std::string cmdline = "cmd.exe /d /s /c \"" + command + "\"";
+        const BOOL ok = CreateProcessA(nullptr, &cmdline[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        CloseHandle(out);
+        if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+        if (!ok) return "CreateProcess failed, error " + std::to_string(GetLastError());
+        WaitForSingleObject(pi.hProcess, 30000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        std::ifstream in(out_path);
+        std::string last, all, line;
+        while (std::getline(in, line))
+        {
+            LLStringUtil::trim(line);
+            if (line.empty()) continue;
+            // stderr is merged in: the token is the single dot-separated line, not "[mcp-bridge] ..." notes
+            if (line[0] != '[') last = line;
+            all += (all.empty() ? "" : " | ") + line;
+        }
+        in.close();
+        LLFile::remove(out_path);
+        // No token-looking line: hand back everything the command printed so the error is readable
+        return last.compare(0, 3, "eyJ") == 0 ? last : all;
 #else
         FILE* pipe = popen(command.c_str(), "r");
-#endif
         if (!pipe) return std::string();
         std::string last, line;
         char buf[512];
@@ -223,12 +274,15 @@ namespace
         }
         LLStringUtil::trim(line);
         if (!line.empty()) last = line;
-#if LL_WINDOWS
-        _pclose(pipe);
-#else
         pclose(pipe);
-#endif
         return last;
+#endif
+    }
+
+    std::string& mJwtFailure()
+    {
+        static std::string failure;
+        return failure;
     }
 
     std::string mcpBearer()
@@ -242,6 +296,14 @@ namespace
         {
             jwt = lastLineOf(cmd);
             until = now + JWT_LIFETIME_SECS;
+            // A JWT is three base64url parts starting with {"alg"...; anything else is the
+            // command's error text (e.g. node not on PATH): report it instead of sending it as a token.
+            if (jwt.compare(0, 3, "eyJ") != 0 || std::count(jwt.begin(), jwt.end(), '.') != 2)
+            {
+                mJwtFailure() = jwt.empty() ? "the command printed nothing: " + cmd : jwt.substr(0, 400);
+                jwt.clear();
+                until = 0.0;
+            }
         }
         return jwt;
     }
@@ -303,8 +365,9 @@ namespace
         std::string token = mcpBearer();
         if (token.empty())
         {
-            err = "MCP private key not set. Type /key <path of your SSH private key> (e.g. /key wsl:~/.ssh/github), "
-                  "or set FSConsoleJwtCommand / FSConsoleMcpToken / CRAFTSIM_MCP_TOKEN";
+            err = "could not get an MCP token (" + mJwtFailure().substr(0, 300) + "). Check that /key names an ed25519 private key listed in the sim's "
+                  "mcp_authorized_keys (e.g. /key craft_ed25519) and that mcp-craftsim-bridge.js is at "
+                  "~/.craftsim/ (or set CRAFTSIM_MCP_BRIDGE_JS), or set FSConsoleJwtCommand / FSConsoleMcpToken / CRAFTSIM_MCP_TOKEN";
             return false;
         }
         LLSD body;
@@ -444,7 +507,7 @@ FSFloaterConsole::~FSFloaterConsole()
 bool FSFloaterConsole::isAdmin()
 {
     LLViewerRegion* region = gAgent.getRegion();
-    return gAgent.isGodlike() || (region && region->isEstateManager());
+    return gAgent.isGodlike() || (region && region->canManageEstate());
 }
 
 // static
@@ -506,11 +569,17 @@ void FSFloaterConsole::onSubmit()
     }
     addLine("> " + text);
     // Settings the error messages ask for; handled here, never sent to the sim.
-    if (text.compare(0, 6, "/port ") == 0 || text.compare(0, 5, "/key ") == 0)
+    if (text.compare(0, 6, "/port ") == 0 || text.compare(0, 5, "/key ") == 0 || text.compare(0, 5, "/url ") == 0)
     {
         std::string value = text.substr(text.find(' ') + 1);
         LLStringUtil::trim(value);
-        if (text[1] == 'p')
+        if (text[1] == 'u')
+        {
+            // Full endpoint, e.g. http://127.0.0.1:9200/mcp-craftsim for an ssh -L tunnel
+            gSavedSettings.setString("FSConsoleMcpUrl", value);
+            addLine("MCP url set to " + value);
+        }
+        else if (text[1] == 'p')
         {
             S32 port = 0;
             if (!LLStringUtil::convertToS32(value, port) || port < 1 || port > 65535)

@@ -2969,6 +2969,21 @@ function poseAvatar(bones, phase, mode) {
     elbowL.rotation.y = 0.15 + Math.max(0, -swing) * 0.35;
     elbowR.rotation.y = -(0.15 + Math.max(0, swing) * 0.35);
     if (chest) chest.rotation.x = Math.abs(swing) * 0.04;
+  } else if (mode === 'run') {
+    // Same axes as the walk: wider stride, knees driven up and back, arms
+    // bent and pumping, torso leaning into it -- readable as a run at a glance.
+    const swing = Math.sin(phase);
+    hipL.rotation.z = -swing * 0.95;
+    hipR.rotation.z = swing * 0.95;
+    kneeL.rotation.z = 0.25 + Math.max(0, swing) * 1.5;
+    kneeR.rotation.z = 0.25 + Math.max(0, -swing) * 1.5;
+    shoulderL.rotation.x = SHOULDER_DOWN_L;
+    shoulderR.rotation.x = SHOULDER_DOWN_R;
+    shoulderL.rotation.y = -swing * 0.9;
+    shoulderR.rotation.y = swing * 0.9;
+    elbowL.rotation.y = 1.0 + Math.max(0, -swing) * 0.4;
+    elbowR.rotation.y = -(1.0 + Math.max(0, swing) * 0.4);
+    if (chest) chest.rotation.x = 0.2 + Math.abs(swing) * 0.05;
   } else if (mode === 'fly') {
     shoulderL.rotation.x = SHOULDER_DOWN_L * 0.35;
     shoulderR.rotation.x = SHOULDER_DOWN_R * 0.35;
@@ -9777,6 +9792,7 @@ const _tpNormalMat = new THREE.Matrix3();
 const _tpDown = new THREE.Vector3(0, -1, 0);
 const tpDownRay = new THREE.Raycaster();
 function tpSurfaceHits(raycaster, includeObjects) {
+  raycaster.camera = camera;   // sprites (name labels) cannot raycast without it
   // Real terrain chunks only -- deliberately *not* the flat placeholder: that
   // plane is unbounded by the region, so a horizon click produced a spot
   // outside the sim and the teleport was rejected.
@@ -9849,6 +9865,14 @@ function teleportToCursor(includeObjects = false, ev = null) {
     return false;
   }
   const p = target.point;
+  try {
+    const aim = tpAimFromEvent(ev), rect = renderer.domElement.getBoundingClientRect();
+    const back = p.clone().project(camera);
+    console.log(`[tp] aim ndc=(${aim.x.toFixed(3)},${aim.y.toFixed(3)}) hit reprojects to ndc=(${back.x.toFixed(3)},${back.y.toFixed(3)}) ` +
+      `canvas rect=${Math.round(rect.left)},${Math.round(rect.top)} ${Math.round(rect.width)}x${Math.round(rect.height)} window=${window.innerWidth}x${window.innerHeight} ` +
+      `aspect=${camera.aspect.toFixed(3)} ev=${ev ? ev.clientX + ',' + ev.clientY : 'none'} locked=${document.pointerLockElement === renderer.domElement} ` +
+      `hit=(${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)}) self=(${playerPos.x.toFixed(2)},${playerPos.y.toFixed(2)},${playerPos.z.toFixed(2)})`);
+  } catch {}
   // The sim has to be the one to move us -- see send_teleport_local in
   // bridge.py. Setting playerPos here would just be snapped back to wherever
   // the sim still thinks the agent is. threeToSim, plus clearance so we land
@@ -9864,6 +9888,8 @@ function teleportToCursor(includeObjects = false, ev = null) {
 // crosshair in mouselook) with a label saying how to go there. Follows the
 // pointer at 10Hz; hidden over sky, while typing, and when /tphint off.
 const TP_HINT_RANGE = 150;
+// The ring is off until Z toggles it on (Z again hides it); Y only teleports.
+let tpHintShown = false;
 let tpHintEnabled = true;
 try { tpHintEnabled = localStorage.getItem('craftstorm.tpHint') !== 'off'; } catch {}
 let tpHint = null;
@@ -9873,14 +9899,14 @@ renderer.domElement.addEventListener('pointerenter', () => { pointerOverCanvas =
 renderer.domElement.addEventListener('pointerleave', () => { pointerOverCanvas = false; });
 function makeTpHint() {
   const g = new THREE.Group();
-  const ringMat = new THREE.MeshBasicMaterial({ color: 0x7fe0a8, transparent: true, opacity: 0.85,
+  const ringMat = new THREE.MeshBasicMaterial({ color: 0x7fe0a8, transparent: true, opacity: 0.45,
                                                 depthTest: false, depthWrite: false, side: THREE.DoubleSide, fog: false });
   const ring = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.42, 40), ringMat);
   ring.rotation.x = -Math.PI / 2;
   const dot = new THREE.Mesh(new THREE.CircleGeometry(0.07, 16), ringMat);
   dot.rotation.x = -Math.PI / 2;
   const disc = new THREE.Mesh(new THREE.CircleGeometry(0.32, 40),
-    new THREE.MeshBasicMaterial({ color: 0x7fe0a8, transparent: true, opacity: 0.18, depthTest: false, depthWrite: false, side: THREE.DoubleSide, fog: false }));
+    new THREE.MeshBasicMaterial({ color: 0x7fe0a8, transparent: true, opacity: 0.07, depthTest: false, depthWrite: false, side: THREE.DoubleSide, fog: false }));
   disc.rotation.x = -Math.PI / 2;
   g.add(disc, ring, dot);
   for (const m of [disc, ring, dot]) { m.renderOrder = 998; m.raycast = () => {}; }
@@ -9949,7 +9975,7 @@ function hideTpHint() {
 }
 function updateTpHint(nowMs) {
   const locked = document.pointerLockElement === renderer.domElement;
-  if (!tpHintEnabled || !loggedIn || (!locked && !pointerOverCanvas) || isTypingTarget(document.activeElement)) { hideTpHint(); return; }
+  if (!tpHintEnabled || !tpHintShown || !loggedIn || (!locked && !pointerOverCanvas) || isTypingTarget(document.activeElement)) { hideTpHint(); return; }
   if (!tpHint) tpHint = makeTpHint();
   const ax = locked ? 0 : mouseUV.x, ay = locked ? 0 : mouseUV.y;
   const cp = camera.position, cq = camera.quaternion;
@@ -9972,7 +9998,7 @@ function updateTpHint(nowMs) {
   if (!tpHint.g.visible) return;
   const dist = tpHint.g.position.distanceTo(camera.position);
   // Constant-ish on-screen size: grows with distance, never below 1m across.
-  const s = Math.max(1, dist * 0.045);
+  const s = Math.max(0.6, dist * 0.028);
   // Pulse briefly right after a teleport was sent from it.
   const since = nowMs - (tpHint.flash || 0);
   const pulse = since < 500 ? 1 + 0.6 * Math.sin((since / 500) * Math.PI) : 1;
@@ -9980,7 +10006,13 @@ function updateTpHint(nowMs) {
   const show = tpHint.showShift ? tpHint.labelShift : tpHint.label;
   const other = tpHint.showShift ? tpHint.label : tpHint.labelShift;
   other.visible = false;
-  show.visible = true;
+  // The caption is only for someone who has paused on a spot; while the
+  // pointer sweeps around, the faint ring alone marks the target.
+  if (!still) tpHint.restSince = nowMs;
+  const resting = nowMs - (tpHint.restSince || nowMs) > 700;
+  show.visible = resting;
+  if (show.material) show.material.opacity = 0.7;
+  if (!resting) return;
   show.position.set(tpHint.g.position.x, tpHint.g.position.y + 0.35 * s + 0.25, tpHint.g.position.z);
   updateLabelScale(show, dist);
 }
@@ -10219,6 +10251,7 @@ window.addEventListener('keydown', (e) => {
     // objects included -- the spot the "TP here" ring marks. Needs no
     // double-click timing, and works over touchable objects too.
     case 'KeyY': if (loggedIn && !e.repeat && !e.ctrlKey && !e.metaKey) { teleportToCursor(true, null); e.preventDefault(); } break;
+    case 'KeyZ': if (!e.ctrlKey && !e.metaKey && !e.altKey) { tpHintShown = !tpHintShown; if (!tpHintShown) hideTpHint(); e.preventDefault(); } break;
     case 'KeyE': touchUnderPointer(); break;
     case 'Escape':
       // Stand up, release the mouse and bring the camera back to a sane
@@ -10248,6 +10281,7 @@ window.addEventListener('keyup', (e) => {
 window.addEventListener('blur', () => {
   keyState.w = keyState.a = keyState.s = keyState.d = false;
   keyState.space = keyState.shift = keyState.pgdn = false;
+  tapRun = false;
   mouseState.left = mouseState.right = false;
   // Clear the minimum-press latches too, or a key released by losing focus
   // keeps the avatar walking for another MIN_PRESS_MS, and tell the sim now
@@ -11062,7 +11096,7 @@ const targetHint = document.getElementById('target-hint');
 // The hint used to stay up for as long as the object stayed under the cursor,
 // which reads as stuck. Show it, then forget it after a couple of seconds --
 // looking at something else re-arms it.
-const TARGET_HINT_MS = 2000;
+const TARGET_HINT_MS = 1200;
 let targetHintTimer = 0;
 let targetHintFor = null;
 
@@ -11085,7 +11119,10 @@ function hideTargetHint() {
 }
 const crosshairEl = document.getElementById('crosshair');
 let mouseUV = new THREE.Vector2(0,0);
-renderer.domElement.addEventListener('mousemove', (e) => {
+// Window-level, capture phase: HUD panels and labels sit over the canvas, and a
+// canvas-only listener left mouseUV (and so the TP ring and Y-key target) stuck
+// at wherever the pointer last crossed the canvas.
+window.addEventListener('mousemove', (e) => {
   lastMouseClientX = e.clientX;
   lastMouseClientY = e.clientY;
   if (document.pointerLockElement !== renderer.domElement) {
@@ -11289,11 +11326,15 @@ const JUMP_SPEED = 6;
 // Holding a movement key past this long switches to a run pace, matching the
 // "hold to run" convention (distinct from SL's own double-tap Always Run).
 const RUN_HOLD_MS = 300;
-const RUN_MULTIPLIER = 5 / 3; // run lands exactly on the sim's
-// AgentControlNormalVel (4.096, sent with FAST_AT) -- same rubber-band reason.
+const RUN_MULTIPLIER = 2.5; // run lands exactly on the sim's AgentControlRunVel
+// (1.5 * AgentControlNormalVel = 6.144, sent with FAST_AT) -- same rubber-band
+// reason. Keep in step with ScenePresence.cs in craftsim.
 const clock = new THREE.Clock();
 let lastHudT = 0;
 let walkPhase = 0;
+const RUN_ACCEL = 14;   // m/s^2 ramp of the predicted ground speed
+let groundSpeedCur = 0, lastRunLogged = false;
+let selfRunning = false;   // ground run this frame (picks the run pose)
 let isMoving = false;
 let moveHoldStart = 0;
 
@@ -12177,6 +12218,10 @@ const MOVE_SEND_MS = 100;
 // the overshoot to this long rather than to the frame time.
 const MIN_PRESS_MS = 150;
 const keyLatchUntil = { w: 0, s: 0, space: 0, shift: 0, pgdn: 0 };
+// Double-tap W: a second press within DOUBLE_TAP_RUN_MS of the previous one
+// runs for as long as that second press stays held.
+const DOUBLE_TAP_RUN_MS = 450;   // down-to-down; a natural double-tap is 200-400 ms
+let lastWDownAt = 0, tapRun = false;
 function keyHeld(name) {
   return keyState[name] || performance.now() < (keyLatchUntil[name] || 0);
 }
@@ -12187,6 +12232,18 @@ function setMoveKey(name, down) {
   if (keyState[name] === down) return false;
   keyState[name] = down;
   if (down && name in keyLatchUntil) keyLatchUntil[name] = performance.now() + MIN_PRESS_MS;
+  if (name === 'w') {
+    if (down) {
+      const now = performance.now();
+      const gap = now - lastWDownAt;
+      tapRun = gap < DOUBLE_TAP_RUN_MS;
+      lastWDownAt = now;
+      console.log(`[run] W down: gap since previous press ${Math.round(gap)}ms (window ${DOUBLE_TAP_RUN_MS}ms) -> tapRun=${tapRun}, flying=${flying}`);
+    } else {
+      if (tapRun) console.log('[run] W up: tapRun cleared');
+      tapRun = false;
+    }
+  }
   sendMoveState();
   return true;
 }
@@ -12200,7 +12257,7 @@ function currentMoveKeys() {
   // Shift already means descend while flying, so it only means run on ground.
   const shiftRun = keyHeld('shift') && !flying;
   const running = (fwd || back) &&
-    (shiftRun || (moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS));
+    (shiftRun || tapRun || (moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS));
   let keys = 0;
   if (fwd) keys |= CTRL_AT_POS;
   if (back) keys |= CTRL_AT_NEG;
@@ -12400,24 +12457,36 @@ function animate() {
       if (!moveHoldStart) moveHoldStart = performance.now();
     } else {
       moveHoldStart = 0;
+      groundSpeedCur = 0;
+      lastRunLogged = false;
     }
     // Shift runs immediately; holding a direction for RUN_HOLD_MS still ramps
     // into a run on its own. Shift already means "descend" while flying, so it
     // only means "run" with both feet on the ground.
     const shiftRun = keyHeld('shift') && !flying;
-    const running = isMoving && (shiftRun || (moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS));
+    const running = isMoving && (shiftRun || tapRun || (moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS));
     if (isMoving) {
       // Flying: predict at the speed the sim is actually flying us (measured,
       // see flySpeed). The run multiplier is a ground concept -- the sim's fly
       // speed already accounts for AGENT_CONTROL_FAST_AT, which the key sender
       // includes while flying too.
-      const speed = flying ? flySpeed.horizontal : MOVE_SPEED * (running ? RUN_MULTIPLIER : 1);
+      const target = flying ? flySpeed.horizontal : MOVE_SPEED * (running ? RUN_MULTIPLIER : 1);
+      // Ease the ground speed up instead of stepping it: the sim accelerates
+      // its avatar, and a walk->run jump here showed as a lurch plus a pull-back.
+      if (flying || groundSpeedCur <= 0) groundSpeedCur = flying ? target : Math.min(target, MOVE_SPEED);
+      else groundSpeedCur = Math.min(target, groundSpeedCur + RUN_ACCEL * dt);
+      const speed = flying ? target : groundSpeedCur;
+      if (running !== lastRunLogged) {
+        lastRunLogged = running;
+        console.log(`[run] ${running ? 'RUN' : 'walk'}: tapRun=${tapRun} shift=${keyHeld('shift')} hold=${moveHoldStart ? Math.round(performance.now() - moveHoldStart) : 0}ms sentFAST=${!!(currentMoveKeys() & CTRL_FAST_AT)} flying=${flying}`);
+      }
       move.normalize();
       const hlen = Math.hypot(move.x, move.z);
       if (hlen > 1e-6) { moveDirX = move.x / hlen; moveDirZ = move.z / hlen; moveSpeedNow = speed * hlen; lastMoveT = performance.now(); }
       else moveSpeedNow = 0;
       move.multiplyScalar(speed * dt);
-      walkPhase += dt * (flying ? 4 : (running ? 12 : 8));
+      selfRunning = running && !flying;
+      walkPhase += dt * (flying ? 4 : (running ? 15 : 8));
       if (flying) flyHeldH = true;
     }
 
@@ -12557,7 +12626,7 @@ function animate() {
     selfNameSprite.position.set(selfDisplayPos.x, selfDisplayPos.y + EYE_HEIGHT + 0.55, selfDisplayPos.z);
     updateLabelScale(selfNameSprite, selfNameSprite.position.distanceTo(camera.position));
     if (selfAvatarMesh.userData.ready) {
-      const mode = flying ? 'fly' : (isMoving ? 'walk' : 'idle');
+      const mode = flying ? 'fly' : (isMoving ? (selfRunning ? 'run' : 'walk') : 'idle');
       poseAvatar(selfAvatarMesh.userData.bones, walkPhase, mode);
       // Real sim animations overlay the procedural guess (dances, sits,
       // custom walks); without clip data this is a no-op.

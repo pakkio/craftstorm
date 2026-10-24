@@ -12,6 +12,9 @@
  *   FSConsoleJwtCommand                         shell command whose last stdout line is a JWT, e.g.
  *                                               wsl -e node <craftsim>/scripts/mcp-craftsim-bridge.js --jwt -k ~/.ssh/github
  *   FSConsoleTunnelCommand                      optional command started once to open the ssh -L tunnel
+ *                                               Default when empty: ssh -L <port> to the grid host (sshd on
+ *   FSConsoleSshPort / FSConsoleSshUser         FSConsoleSshPort, default 55134) signed with the /key identity;
+ *                                               the console then talks to http://127.0.0.1:<port>/mcp-craftsim
  *   FSConsoleLlmUrl       / LLM_BASE_URL        OpenAI-compatible base, default https://opencode.ai/zen/go/v1
  *   FSConsoleLlmModel     / LLM_MODEL           default glm-5.3-flash
  *   (LLM key)               OPENCODEGO_API_KEY or LLM_API_KEY, environment/.env only: never stored in settings
@@ -144,17 +147,24 @@ namespace
         return v.empty() ? std::string(fallback) : v;
     }
 
-    // Sim MCP endpoint: the explicit URL, else the connected grid's host plus FSConsoleMcpPort.
-    // Empty while the port is still unknown (the console then asks for it).
+    // Host of the connected grid; empty when not logged in to one.
+    std::string gridHost()
+    {
+        std::vector<std::string> uris;
+        LLGridManager::getInstance()->getLoginURIs(uris);
+        return uris.empty() ? std::string() : LLURI(uris.front()).hostName();
+    }
+
+    // Sim MCP endpoint: the explicit URL, else the local end of the ssh tunnel to the connected grid
+    // (the sim listens on 127.0.0.1 only, see defaultTunnelCommand). Empty while the port is still
+    // unknown (the console then asks for it).
     std::string mcpUrl()
     {
         std::string url = cfg("FSConsoleMcpUrl", "CRAFTSIM_MCP_URL");
         if (!url.empty()) return url;
         const S32 port = gSavedSettings.getS32("FSConsoleMcpPort");
-        std::vector<std::string> uris;
-        LLGridManager::getInstance()->getLoginURIs(uris);
-        if (port <= 0 || uris.empty()) return std::string();
-        return "http://" + LLURI(uris.front()).hostName() + ":" + std::to_string(port) + "/mcp-craftsim";
+        if (port <= 0 || gridHost().empty()) return std::string();
+        return "http://127.0.0.1:" + std::to_string(port) + "/mcp-craftsim";
     }
 
     // C: -> /mnt/c/a/b, for handing a Windows path to a command run inside WSL.
@@ -168,12 +178,24 @@ namespace
         return p;
     }
 
+    // FSConsoleMcpKey / CRAFTSIM_MCP_KEY as a path for node or ssh: a "wsl:" prefix sets `wsl`, a bare
+    // name such as "craft_ed25519" is looked up in ~/.ssh. Empty when no key is configured.
+    std::string resolvedKey(bool& wsl)
+    {
+        std::string key = cfg("FSConsoleMcpKey", "CRAFTSIM_MCP_KEY");
+        wsl = key.compare(0, 4, "wsl:") == 0;
+        if (wsl) key = key.substr(4);
+        else if (!key.empty() && key.find_first_of("/\\~") == std::string::npos) key = "~/.ssh/" + key;
+        return key;
+    }
+
     // Shell command printing a JWT: FSConsoleJwtCommand, else built from FSConsoleMcpKey / CRAFTSIM_MCP_KEY.
     std::string jwtCommand()
     {
         std::string cmd = gSavedSettings.getString("FSConsoleJwtCommand");
         if (!cmd.empty()) return cmd;
-        std::string key = cfg("FSConsoleMcpKey", "CRAFTSIM_MCP_KEY");
+        bool wsl = false;
+        const std::string key = resolvedKey(wsl);
         if (key.empty()) return std::string();
         std::string script = envVar("CRAFTSIM_MCP_BRIDGE_JS");
         if (script.empty() && !envFileDir().empty())
@@ -190,24 +212,33 @@ namespace
             if (!home.empty() && std::ifstream(candidate).good()) script = candidate;
         }
         if (script.empty()) return std::string();
-        const bool wsl = key.compare(0, 4, "wsl:") == 0;
-        if (wsl) key = key.substr(4);
-        else if (key.find_first_of("/\\~") == std::string::npos)
-        {
-            // Bare name such as "craft_ed25519": look for it in ~/.ssh
-            key = "~/.ssh/" + key;
-        }
         return wsl ? "wsl -e node " + toWslPath(script) + " --jwt -k " + key + " -m 60"
                    : "node \"" + script + "\" --jwt -k " + key + " -m 60";
     }
 
-    // Shell command opening the ssh -L tunnel: FSConsoleTunnelCommand, else from CRAFTSIM_MCP_SSH.
+    // Default tunnel: ssh -L <port> to the connected grid's host (sshd listens on FSConsoleSshPort, not 22),
+    // signed with the /key identity. Skipped when the endpoint is an explicit URL, which the user manages.
+    std::string defaultTunnelCommand()
+    {
+        const S32 port = gSavedSettings.getS32("FSConsoleMcpPort");
+        const std::string host = gridHost();
+        bool wsl = false;
+        const std::string key = resolvedKey(wsl);
+        if (port <= 0 || host.empty() || key.empty() || !cfg("FSConsoleMcpUrl", "CRAFTSIM_MCP_URL").empty()) return std::string();
+        const std::string p = std::to_string(port);
+        // BatchMode: no stdin for a passphrase, so an encrypted key must be in ssh-agent
+        return std::string(wsl ? "wsl -e ssh" : "ssh") + " -N -o BatchMode=yes -o ExitOnForwardFailure=yes"
+               " -o ServerAliveInterval=30 -o StrictHostKeyChecking=accept-new -p " + std::to_string(gSavedSettings.getS32("FSConsoleSshPort")) +
+               " -i \"" + key + "\" -L 127.0.0.1:" + p + ":127.0.0.1:" + p + " " + gSavedSettings.getString("FSConsoleSshUser") + "@" + host;
+    }
+
+    // Shell command opening the ssh -L tunnel: FSConsoleTunnelCommand, else from CRAFTSIM_MCP_SSH, else the default.
     std::string tunnelCommand()
     {
         std::string cmd = gSavedSettings.getString("FSConsoleTunnelCommand");
         if (!cmd.empty()) return cmd;
         std::string host = envVar("CRAFTSIM_MCP_SSH");
-        if (host.empty()) return std::string();
+        if (host.empty()) return defaultTunnelCommand();
         std::string url = mcpUrl();
         size_t colon = url.find(':', url.find("//") == std::string::npos ? 0 : url.find("//") + 2);
         std::string port = colon == std::string::npos ? "80" : url.substr(colon + 1, url.find_first_not_of("0123456789", colon + 1) - colon - 1);

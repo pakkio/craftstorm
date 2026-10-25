@@ -218,6 +218,9 @@ FSPanelLogin::FSPanelLogin(const LLRect &rect,
 
     reshape(rect.getWidth(), rect.getHeight());
 
+    // The splash photo covers the whole window: stretch the page instead of letterboxing it
+    getChild<LLMediaCtrl>("login_html")->setMaintainAspectRatio(false);
+
     LLUICtrl& mode_combo = getChildRef<LLUICtrl>("mode_combo");
     mode_combo.setValue(gSavedSettings.getString("SessionSettingsFile"));
     mode_combo.setCommitCallback(boost::bind(&FSPanelLogin::onModeChange, this, getChild<LLUICtrl>("mode_combo")->getValue(), _2));
@@ -896,7 +899,7 @@ void FSPanelLogin::loadLoginPage()
             LLStringUtil::replaceChar(splash_url, '\\', '/');
             LLStringUtil::replaceString(splash_url, " ", "%20");
             // Random backdrop photo (splash/bg/<name>.jpg); the page reads ?bg=
-            static const char* const sSplashBackgrounds[] = {"skye", "fjord", "canyon", "waterfall", "himalaya"};
+            static const char* const sSplashBackgrounds[] = {"skye", "fjord", "canyon", "waterfall", "himalaya", "coast", "valley", "storm", "space"};
             // Picked once per run: loadLoginPage() can be called again and a new
             // URL each time would reload the page (and swap the photo) needlessly.
             static const char* const sSplashBackground = sSplashBackgrounds[ll_rand(LL_ARRAY_SIZE(sSplashBackgrounds))];

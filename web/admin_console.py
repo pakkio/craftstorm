@@ -6,9 +6,14 @@ the bridge's client for it, and an OpenAI-compatible chat loop that lets a
 cheap model drive those tools.
 
 Config comes from the environment, falling back to ../.env (next to the repo):
-  CRAFTSIM_MCP_URL     sim MCP endpoint, e.g. http://host:80/mcp-craftsim
+  CRAFTSIM_MCP_URL     sim MCP endpoint, e.g. http://host:80/mcp-craftsim. Left out, it is
+                       http://127.0.0.1:<CRAFTSIM_MCP_PORT>/mcp-craftsim (through the ssh tunnel below)
+  CRAFTSIM_MCP_PORT    MCP port on the grid host (loopback there)
+  CRAFTSIM_SSH_HOST    grid host to open the tunnel to; with CRAFTSIM_SSH_PORT (sshd), CRAFTSIM_SSH_USER
+                       (default root) and CRAFTSIM_SSH_KEY (tunnel login; bare name = ~/.ssh/<name>)
+                       ssh -L is run natively, the same settings the viewer's console reads
   CRAFTSIM_MCP_TOKEN   bearer: static [Mcp] Token, or a ready-made EdDSA JWT
-  CRAFTSIM_MCP_KEY     alternative: SSH ed25519 key; a JWT is minted with the
+  CRAFTSIM_MCP_KEY     alternative: SSH key (bare name = ~/.ssh/<name>); a JWT is minted with the
                        sim's scripts/mcp-craftsim-bridge.js --jwt (needs node).
                        Prefix with "wsl:" (wsl:~/.ssh/github) to mint inside WSL,
                        where the key and node live.
@@ -65,6 +70,19 @@ JWT_MINUTES = 60
 _jwt = {"token": "", "until": 0.0}
 
 
+def _key_path(key):
+    """A bare key name lives in ~/.ssh; anything with a separator or ~ is a path."""
+    if key and not any(c in key for c in "/\\~"):
+        key = "~/.ssh/" + key
+    return os.path.expanduser(key)
+
+
+def _mcp_url():
+    url = _cfg("CRAFTSIM_MCP_URL")
+    port = _cfg("CRAFTSIM_MCP_PORT")
+    return url or (f"http://127.0.0.1:{port}/mcp-craftsim" if port else "")
+
+
 def _bearer():
     key = _cfg("CRAFTSIM_MCP_KEY")
     if not key:
@@ -78,7 +96,7 @@ def _bearer():
                                     capture_output=True, text=True, timeout=30, check=True).stdout.strip()
         cmd = ["wsl", "-e", "node", wsl_script, "--jwt", "-k", key[4:], "-m", str(JWT_MINUTES)]
     else:
-        cmd = ["node", script, "--jwt", "-k", os.path.expanduser(key), "-m", str(JWT_MINUTES)]
+        cmd = ["node", script, "--jwt", "-k", _key_path(key), "-m", str(JWT_MINUTES)]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=True)
     _jwt["token"] = out.stdout.strip().splitlines()[-1]
     _jwt["until"] = time.time() + (JWT_MINUTES - 5) * 60  # renew before the sim's expiry check
@@ -89,10 +107,11 @@ _tunnel = {"proc": None}
 
 
 def _ensure_tunnel():
-    host = _cfg("CRAFTSIM_MCP_SSH")
-    if not host:
+    host = _cfg("CRAFTSIM_MCP_SSH")           # legacy: a host alias known to WSL
+    native_host = _cfg("CRAFTSIM_SSH_HOST")
+    if not host and not native_host:
         return
-    u = urllib.parse.urlparse(_cfg("CRAFTSIM_MCP_URL"))
+    u = urllib.parse.urlparse(_mcp_url())
     port = u.port or 80
     try:
         socket.create_connection(("127.0.0.1", port), 1).close()
@@ -101,14 +120,24 @@ def _ensure_tunnel():
         pass
     p = _tunnel["proc"]
     if p is None or p.poll() is not None:
+        fwd = f"127.0.0.1:{port}:127.0.0.1:{port}"
+        if host:
+            cmd = ["wsl", "-e", "ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-L", fwd, host]
+        else:
+            host = native_host
+            cmd = ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                   "-o", "ServerAliveInterval=30", "-o", "StrictHostKeyChecking=accept-new",
+                   "-p", _cfg("CRAFTSIM_SSH_PORT", "22"), "-L", fwd]
+            if _cfg("CRAFTSIM_SSH_KEY"):
+                cmd += ["-i", _key_path(_cfg("CRAFTSIM_SSH_KEY"))]
+            cmd.append(_cfg("CRAFTSIM_SSH_USER", "root") + "@" + host)
         _tunnel["proc"] = subprocess.Popen(
-            ["wsl", "-e", "ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-             "-L", f"127.0.0.1:{port}:127.0.0.1:{port}", host],
+            cmd,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     for _ in range(40):
         if _tunnel["proc"].poll() is not None:
-            raise RuntimeError(f"ssh tunnel to {host} exited; try 'wsl ssh {host}' by hand")
+            raise RuntimeError(f"ssh tunnel to {host} exited; try 'ssh {host}' by hand")
         try:
             socket.create_connection(("127.0.0.1", port), 0.5).close()
             return
@@ -118,7 +147,7 @@ def _ensure_tunnel():
 
 
 def configured():
-    return bool(_cfg("CRAFTSIM_MCP_URL") and (_cfg("CRAFTSIM_MCP_TOKEN") or _cfg("CRAFTSIM_MCP_KEY")))
+    return bool(_mcp_url() and (_cfg("CRAFTSIM_MCP_TOKEN") or _cfg("CRAFTSIM_MCP_KEY")))
 
 
 def _post(url, body, headers, timeout=60):
@@ -131,7 +160,7 @@ def _post(url, body, headers, timeout=60):
 def mcp_rpc(method, params=None):
     _ensure_tunnel()
     msg = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
-    resp = _post(_cfg("CRAFTSIM_MCP_URL"), msg, {
+    resp = _post(_mcp_url(), msg, {
         "Content-Type": "application/json",
         "Accept": "application/json",  # with text/event-stream the sim streams and never closes
         "Authorization": "Bearer " + _bearer(),

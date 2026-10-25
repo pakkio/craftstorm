@@ -6486,7 +6486,7 @@ async def _admin_console_tool(s, name, args):
     if s is None or not s.alive or not s.agent_id or not s.is_estate_manager:
         return "admin only: log in as an estate manager first", True
     if not admin_console.configured():
-        return "console not configured: set CRAFTSIM_MCP_URL and CRAFTSIM_MCP_TOKEN or CRAFTSIM_MCP_KEY (env or ../.env)", True
+        return "console not configured: set CRAFTSIM_MCP_URL (or CRAFTSIM_MCP_PORT) and CRAFTSIM_MCP_TOKEN or CRAFTSIM_MCP_KEY (env or ../.env)", True
     loop = asyncio.get_running_loop()
     if name == "console_command":
         return await loop.run_in_executor(None, admin_console.run_command, str(args.get("command", "")))

@@ -142,6 +142,8 @@ public:
         bool setCaretColor( unsigned int red, unsigned int green, unsigned int blue );
 
         void setDecoupleTextureSize(bool decouple) { mDecoupleTextureSize = decouple; }
+        // false: the page is stretched over the whole control instead of being letterboxed (login splash)
+        void setMaintainAspectRatio(bool maintain) { mMaintainAspectRatio = maintain; }
         bool getDecoupleTextureSize() { return mDecoupleTextureSize; }
 
         void setTextureSize(S32 width, S32 height);

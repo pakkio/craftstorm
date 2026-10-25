@@ -11,11 +11,16 @@
 #ifndef FS_FSFLOATERCONSOLE_H
 #define FS_FSFLOATERCONSOLE_H
 
+#include <string>
+#include <vector>
+
 #include "llfloater.h"
 #include "llsd.h"
+#include "v4color.h"
 
 class LLLineEditor;
 class LLLoadingIndicator;
+class LLTextBox;
 class LLTextEditor;
 
 class FSFloaterConsole : public LLFloater
@@ -28,6 +33,7 @@ public:
 
     bool postBuild() override;
     void onOpen(const LLSD& key) override;
+    void draw() override;
 
 private:
     FSFloaterConsole(const LLSD& key);
@@ -35,6 +41,14 @@ private:
 
     void onSubmit();
     void addLine(const std::string& text, bool is_error = false);
+    // Markdown subset (headings, **bold**, `code`, bullets, ``` fences) in ink colours
+    void addMarkdown(const std::string& text);
+    void addMarkdownLine(const std::string& line);
+    void appendInline(const std::string& text, const LLColor4& base, U8 base_style);
+    void flushTable();   // draws the buffered table rows
+    // LLM tokens as they arrive: whole lines are rendered as markdown, the rest waits for its newline
+    void streamText(const std::string& delta);
+    void streamFlush();
     void setBusy(bool busy);
 
     // Coroutines hold only a handle: the floater may be closed mid-request.
@@ -45,6 +59,10 @@ private:
     LLTextEditor*   mLog;
     LLLineEditor*   mInput;
     LLLoadingIndicator* mBusyIndicator;   // spinner while a request is in flight
+    LLTextBox*      mThinking;            // animated "thinking ..." label while busy
+    std::string     mStreamBuf;           // streamed text not yet ended by a newline
+    bool            mInCode;              // inside a ``` fence
+    std::vector<std::string> mTableRows;   // markdown table lines waiting for the table to end
     bool            mBusy;
     LLSD            mHistory;   // OpenAI-style message array kept across turns
 };

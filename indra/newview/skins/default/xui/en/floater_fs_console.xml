@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <floater
  legacy_header_height="18"
+ bg_opaque_color="0.89 0.80 0.60 1"
+ bg_alpha_color="0.85 0.75 0.55 0.92"
  can_resize="true"
  height="320"
  min_height="160"
@@ -13,7 +15,11 @@
  title="Sim Console (admin)"
  width="460">
     <text_editor
-     bg_visible="false"
+     bg_readonly_color="0.93 0.85 0.66 1"
+     bg_visible="true"
+     text_readonly_color="0.24 0.15 0.07 1"
+     text_color="0.24 0.15 0.07 1"
+     border_visible="true"
      follows="all"
      height="260"
      layout="topleft"
@@ -26,6 +32,8 @@
      width="448"
      word_wrap="true" />
     <line_editor
+     bg_color="0.96 0.90 0.74 1"
+     text_color="0.24 0.15 0.07 1"
      border_style="line"
      border_thickness="1"
      follows="left|right|bottom"
@@ -36,7 +44,7 @@
      name="input"
      tool_tip="Plain words go to the assistant; /command runs a console command"
      top_pad="6"
-     width="420" />
+     width="320" />
     <loading_indicator
      visible="false"
      follows="right|bottom"
@@ -46,4 +54,16 @@
      name="busy"
      top_delta="2"
      width="18" />
+    <text
+     visible="false"
+     follows="right|bottom"
+     font="SansSerifBold"
+     height="18"
+     layout="topleft"
+     left_pad="6"
+     name="thinking"
+     top_delta="0"
+     width="100">
+        thinking
+    </text>
 </floater>

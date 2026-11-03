@@ -4,6 +4,11 @@
 
 This repository contains the official source code for the Firestorm viewer.
 
+## CraftStorm additions
+
+- **Admin console** (viewer floater and web bridge) for a [craftsim](../craftsim) grid: see [doc/admin_console.md](doc/admin_console.md).
+- **Web client** (`web/`): browser client with a Python bridge, now with touch controls, a PWA manifest and `SimulatorFeatures` forwarding. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md).
+
 ## Open Source
 
 Firestorm is a third party viewer derived from the official [Second Life](https://github.com/secondlife/viewer) client. The client codebase has been open source since 2007 and is available under the LGPL license.

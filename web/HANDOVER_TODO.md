@@ -262,3 +262,12 @@ For each landed task:
 4. Capture before/after measurements on the same scene and camera route: p50/p95/p99 frame time, draw calls, triangles, texture/geometry estimated bytes, cache evictions, queue depths, worker queue age, and long-task count.
 
 Do not use a lower frame time alone as proof of correctness. Confirm that texture upgrades arrive, objects survive cache pressure, collision still hits small scaled heavy meshes, and voice rejoin produces a fresh connection.
+
+## Touch controls, PWA and SimulatorFeatures (status 2026-11-03)
+
+**Files:** `input/touch_controls.js`, `index.html`, `manifest.webmanifest`, `icons/`, `bridge.py`, `app.js`, `tests/touch_controls.test.mjs`, `tests/test_sim_features.py`
+
+- `input/touch_controls.js`: on-screen thumb-stick, look pad and jump / fly / descend buttons. It drives the same `setMoveKey` / `setFlying` as the keyboard. Shown only on a coarse pointer (or `?touchui=1`) and while logged in; it releases every key when hidden.
+- `index.html` now has a viewport meta (phones rendered at ~980px before), `manifest.webmanifest`, theme-color and apple-touch-icon / web-app meta tags. The bridge serves `.webmanifest` as `application/manifest+json`. There is no service worker, so it is installable but not offline. The icons are placeholders.
+- `bridge.py` requests the `SimulatorFeatures` capability, fetches the region's map and forwards it to the browser as a `sim_features` message (LLSD converted to capped plain JSON). A failure is logged and never affects the session. `app.js` keeps the map in `window.simFeatures`.
+- Open: replace the placeholder icons; decide whether a service worker is wanted; nothing consumes `window.simFeatures` yet.

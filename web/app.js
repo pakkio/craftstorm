@@ -17,6 +17,7 @@ import { createAnimTarget, reconcileTracks, jointContributors, targetJoints } fr
 import { BridgeClient } from './runtime/bridge_client.js';
 import { VoiceClient } from './voice/voice_client.js';
 import { parseChatCommand } from './input/chat_commands.js';
+import { createTouchControls, wantsTouchUI, LOOK_RATE } from './input/touch_controls.js';
 import { createImPanel } from './ui/im_panel.js';
 import { createObjectRegistry } from './scene/object_registry.js';
 import { sculptGridResolution } from './assets/sculpt_grid.js';
@@ -7296,6 +7297,7 @@ const bridge = new BridgeClient({
     console.log('[craftstorm] websocket closed', ev.code, ev.reason);
     const wasLoggedIn = loggedIn;
     loggedIn = false;
+    touchControls?.setActive(false);
     // Media cannot survive the signaling path going away; drop the call
     // silently (reconnect re-provisions on demand, same as Firestorm).
     if (voiceClient && voiceClient.state !== 'off') voiceClient.stop();
@@ -8080,9 +8082,16 @@ function handleBridgeMessage(msg) {
       break;
     case 'login_ok':
       loggedIn = true;
+      touchControls?.setActive(true);
       setLoginInProgress(false);
       onLoggedIn(msg);
       maybeAutoStartVoice();
+      break;
+    case 'sim_features':
+      // The region's SimulatorFeatures map (mesh, voice type, ...). Kept for
+      // feature checks and the debug report; nothing is hidden by it yet.
+      window.simFeatures = msg.features && typeof msg.features === 'object' ? msg.features : null;
+      console.log(`[caps] SimulatorFeatures: ${Object.keys(window.simFeatures || {}).length} keys`, window.simFeatures);
       break;
     case 'voice_caps':
       voiceCaps = { provision: !!msg.provision, signaling: !!msg.signaling };
@@ -9545,6 +9554,7 @@ function handleRegionTeleport(cmd) {
   // giving the grid time to release the old session.
   pendingRegionHop = { region, startType: 'custom', startX: x, startY: y, startZ: z };
   loggedIn = false;
+  touchControls?.setActive(false);
   reconnectAttempts = MAX_RECONNECT_ATTEMPTS - 1;
   bridge.close();
   scheduleBridgeReconnect();
@@ -12278,6 +12288,22 @@ function sendMoveState() {
          cameraPos: [camera.position.x, -camera.position.z, camera.position.y] });
 }
 setInterval(sendMoveState, MOVE_SEND_MS);
+
+// On-screen controls for touch devices (input/touch_controls.js). They call the
+// same setMoveKey/setFlying the keyboard does; shown only on a coarse-pointer
+// device (or ?touchui=1) and only while logged in.
+const touchControls = wantsTouchUI(window) ? createTouchControls({
+  document,
+  setMoveKey,
+  setFlying,
+  isFlying: () => flying,
+  jump: () => { jumpRequested = true; },
+  look: (dx, dy) => {
+    yawEuler -= dx * LOOK_RATE;
+    pitchEuler -= dy * LOOK_RATE;
+    pickDirty = true;
+  },
+}) : null;
 
 function animate() {
   requestAnimationFrame(animate);

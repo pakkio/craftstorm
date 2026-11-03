@@ -1169,6 +1169,8 @@ class Session:
         self.get_display_names_url = None
         self.provision_voice_url = None    # WebRTC voice (wolfvoice via sim relay)
         self.voice_signaling_url = None
+        self.sim_features_url = None
+        self.sim_features = None
         self.fetch_inventory_url = None
         self.viewer_asset_url = None
         self.update_nc_agent_url = None
@@ -1411,7 +1413,11 @@ class Session:
                    "UpdateNotecardAgentInventory", "UpdateNotecardTaskInventory",
                    # Long-poll event queue: OpenSim delivers ParcelProperties
                    # (parcel name, music stream URL) only through it.
-                   "EventQueueGet")
+                   "EventQueueGet",
+                   # What the region supports (mesh, WebRTC voice, physics
+                   # shapes, ...). Read once after the seed reply and passed to
+                   # the browser as a `sim_features` message.
+                   "SimulatorFeatures")
 
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
@@ -1438,6 +1444,35 @@ class Session:
                 found[children[i].text] = children[i + 1].text
         return found, None
 
+    def _fetch_sim_features_blocking(self, url):
+        parsed = urllib.parse.urlsplit(url)
+        conn = _make_cap_conn(parsed)
+        try:
+            conn.request("GET", _cap_path(parsed), headers={"Accept": "application/llsd+xml"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"SimulatorFeatures returned {resp.status}")
+        finally:
+            conn.close()
+        return _llsd_to_jsonable(llsd.parse(raw))
+
+    async def _send_sim_features(self, url):
+        """Fetch the region's SimulatorFeatures map and forward it to the browser.
+        Informational: a failure is logged and never affects the session."""
+        loop = asyncio.get_event_loop()
+        try:
+            features = await loop.run_in_executor(None, self._fetch_sim_features_blocking, url)
+        except Exception as e:
+            _log(f"SimulatorFeatures fetch failed: {e}")
+            return
+        if not isinstance(features, dict):
+            _log("SimulatorFeatures: reply was not a map")
+            return
+        self.sim_features = features
+        _log(f"SimulatorFeatures: {len(features)} keys")
+        await self.to_browser({"type": "sim_features", "features": features})
+
     async def _negotiate_caps(self, seed_cap):
         loop = asyncio.get_event_loop()
         for _attempt in range(6):
@@ -1460,6 +1495,9 @@ class Session:
                 self.update_appearance_url = found.get("UpdateAvatarAppearance")
                 self.upload_baked_url = found.get("UploadBakedTexture")
                 self.event_queue_url = found.get("EventQueueGet")
+                self.sim_features_url = found.get("SimulatorFeatures")
+                if self.sim_features_url:
+                    asyncio.ensure_future(self._send_sim_features(self.sim_features_url))
                 if self.event_queue_url and not getattr(self, "_eq_task", None):
                     self._eq_task = asyncio.ensure_future(self._event_queue_loop())
                 _log(f"appearance caps: UpdateAvatarAppearance={bool(self.update_appearance_url)} "
@@ -4578,6 +4616,27 @@ async def ws_handshake(headers, writer):
     return True
 
 
+def _llsd_to_jsonable(value, depth=0):
+    """LLSD -> plain JSON types. UUIDs and dates become strings, binary becomes
+    its length (never its bytes), and depth is capped, so a hostile or odd region
+    reply cannot produce something the browser cannot parse or that is huge."""
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        return {str(k): _llsd_to_jsonable(v, depth + 1) for k, v in list(value.items())[:256]}
+    if isinstance(value, (list, tuple)):
+        return [_llsd_to_jsonable(v, depth + 1) for v in list(value)[:256]]
+    if isinstance(value, (bool, int, str)) or value is None:
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (bytes, bytearray)):
+        return f"<binary {len(value)} bytes>"
+    if isinstance(value, (datetime.datetime, datetime.date)):
+        return value.isoformat()
+    return str(value)
+
+
 async def serve_static(path, writer):
     # URL paths are always '/'-separated regardless of host OS, so normalize
     # with posixpath (not os.path, which would use '\' on Windows and break
@@ -4601,6 +4660,8 @@ async def serve_static(path, writer):
     # module loading silently (no console error, script body just never runs).
     if full.endswith((".js", ".mjs")):
         ctype = "text/javascript"
+    elif full.endswith(".webmanifest"):
+        ctype = "application/manifest+json"
     else:
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
     header = (

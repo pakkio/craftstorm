@@ -11331,6 +11331,11 @@ document.addEventListener('wheel', (e) => {
 // "in front of the avatar", so this puts the camera facing back at them.
 const FRONT_DISTANCE = 2.2;
 const NEAR_FLOOR_EPS = 0.15;
+// playerPos is the agent's centre; its feet are this far below (the sim's
+// standing height is centre-over-floor, and so is groundY).
+const AVATAR_HALF_HEIGHT = 0.8;
+// Feet position handed to collision.js each frame (reused, no per-frame alloc).
+const _collFeet = new THREE.Vector3();
 const GRAVITY = 20;
 const JUMP_SPEED = 6;
 // Holding a movement key past this long switches to a run pace, matching the
@@ -12522,11 +12527,19 @@ function animate() {
     // avatar stops moving, while timer-driven work (the diag heartbeat) carries
     // on and makes it look like the client is still alive. Report the fault
     // once, then keep playing without collision.
+    // playerPos is the avatar's centre (feet + AVATAR_HALF_HEIGHT; see groundY
+    // below), but collision.js measures every probe from the feet: floor ray from
+    // feet + STEP_UP, wall ray at waist height, the 1.8 m height slab. Passing the
+    // centre ran all of them 0.8 m high -- any upward face up to 1.3 m above the
+    // feet became floor, so walking past a counter or sign lifted the avatar 0.8 m
+    // and each server tick pulled it back (a vertical sawtooth), and the wall ray
+    // at 1.7 m let low walls and railings through.
     let coll = null;
     if (!collisionDisabled) {
       try {
         perfStarted = performance.now();
-        coll = checkCollision(playerPos, move, {
+        _collFeet.set(playerPos.x, playerPos.y - AVATAR_HALF_HEIGHT, playerPos.z);
+        coll = checkCollision(_collFeet, move, {
           // Probe static contact at 5Hz; movement/gravity always gets a fresh
           // floor. A ceiling ray only matters while ascending.
           probeFloor: isMoving || verticalVel !== 0 || jumpRequested || frameCount % 12 === 0,
@@ -12568,7 +12581,6 @@ function animate() {
         lastBlockDirX = move.x / want; lastBlockDirZ = move.z / want;
       }
     }
-    const AVATAR_HALF_HEIGHT = 0.8;
     let groundY = terrainHeightAt(playerPos.x, -playerPos.z) + AVATAR_HALF_HEIGHT;
     if (coll.floorY !== null && coll.floorY + AVATAR_HALF_HEIGHT > groundY) {
       groundY = coll.floorY + AVATAR_HALF_HEIGHT;

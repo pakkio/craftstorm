@@ -230,6 +230,33 @@ test('collision blocks visible, culled, and instanced-proxy walls but not phanto
   assert.equal(move(), 0.1);
 });
 
+test('collision probes are measured from the feet: a 1 m counter is not floor, a 0.3 m step is', () => {
+  // app.js passes feet = centre - AVATAR_HALF_HEIGHT. It used to pass the centre,
+  // which started the floor ray 1.3 m above the feet: walking past a counter or
+  // sign lifted the avatar onto it and the next server tick pulled it back down.
+  globalThis.window = { location: { search: '' } };
+  const slab = (topY, x) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(2, 0.2, 2), new THREE.MeshBasicMaterial());
+    m.position.set(x, topY - 0.1, 0);
+    return m;
+  };
+  const meshes = new Map([[1, slab(0, 0)], [2, slab(1.0, 3)], [3, slab(0.3, 6)]]);
+  const states = new Map([[1, {}], [2, {}], [3, {}]]);
+  const collision = createCollisionSystem({ objectMeshes: meshes, objectState: states });
+  for (const lid of [1, 2, 3]) collision.updateSpatialHash(lid);
+  const floorAt = (x) => collision.checkCollision(new THREE.Vector3(x, 0, 0), new THREE.Vector3(),
+    { probeFloor: true, checkCeiling: false }).floorY;
+  assert.ok(Math.abs(floorAt(0) - 0) < 1e-6, 'standing on the floor slab');
+  assert.equal(floorAt(3), null, 'a surface 1 m above the feet is an obstacle, not floor');
+  assert.ok(Math.abs(floorAt(6) - 0.3) < 1e-6, 'a 0.3 m step is walked onto');
+});
+
+test('app.js hands collision the feet position, not the avatar centre', () => {
+  const src = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  assert.match(src, /_collFeet\.set\(playerPos\.x, playerPos\.y - AVATAR_HALF_HEIGHT, playerPos\.z\);\s*coll = checkCollision\(_collFeet,/);
+  assert.doesNotMatch(src, /checkCollision\(playerPos,/);
+});
+
 function mulberry32(seed) {
   let a = seed >>> 0;
   return () => {

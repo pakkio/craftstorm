@@ -31,15 +31,28 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
   // worth of rigged mesh into the scene at once and froze the tab. Instead the
   // geometry's own local bounding box is computed once, cached by three.js on
   // the geometry, and only its eight corners are transformed per update.
+  // True when the prim is worn: it, or any ancestor in its linkset, hangs off an
+  // avatar. Only checking the direct parent missed every child prim of a worn
+  // multi-prim attachment (their parent is the attachment root, not the avatar),
+  // so the avatar's own skirt, greaves and tunic stayed solid to its floor ray:
+  // it stood on its own clothing, lifted itself, and the ray then found a higher
+  // part -- visible as 0.2-1.3 m height jumps while walking.
+  function isWorn(st) {
+    let p = st.parentId ? objectState.get(st.parentId) : null;
+    for (let depth = 0; p && depth < 8; depth++) {
+      if (p.isAvatar) return true;
+      p = p.parentId ? objectState.get(p.parentId) : null;
+    }
+    return false;
+  }
+
   function updateSpatialHash(lid) {
     const mesh = objectMeshes.get(lid);
     const st = objectState.get(lid);
     // Avatars move under their own code; a phantom prim is marked walk-through
     // by the sim; and an attachment is worn, so it is part of an avatar rather
     // than part of the world.
-    const parent = st && st.parentId ? objectState.get(st.parentId) : null;
-    if (!mesh || !st || !mesh.geometry || st.isAvatar || st.isPhantom ||
-        (parent && parent.isAvatar)) {
+    if (!mesh || !st || !mesh.geometry || st.isAvatar || st.isPhantom || isWorn(st)) {
       spatialHash.remove(lid);
       return;
     }
@@ -152,6 +165,9 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
       const mesh = objectMeshes.get(lid);
       // Render culling must not make offscreen walls or floors non-solid.
       if (!st || !mesh || st.minY === undefined) continue;
+      // Attachment state can arrive after the prim was hashed (child before
+      // parent, or the avatar's own object after its attachments): re-check.
+      if (isWorn(st)) continue;
       if (st.maxY < playerPos.y - FLOOR_PROBE) continue;
       if (st.minY > playerPos.y + PLAYER_HEIGHT) continue;
       if ((st.triCount || 0) > HEAVY_TRIANGLES && st.sphereR !== undefined) {

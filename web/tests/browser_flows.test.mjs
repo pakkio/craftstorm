@@ -269,6 +269,39 @@ test('collision reports which prim supplied the floor (used by ?recordheights)',
   assert.equal(at(20).floorY, null);
 });
 
+test('prims worn by an avatar, at any linkset depth, are not solid to the wearer', () => {
+  // Child prims of a worn multi-prim attachment have the attachment ROOT as
+  // parent, not the avatar. Only checking the direct parent left them solid, so
+  // the avatar stood on its own skirt/greaves and lifted itself while walking.
+  globalThis.window = { location: { search: '' } };
+  const box = (x, y, w = 1) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, 0.1, w), new THREE.MeshBasicMaterial());
+    m.position.set(x, y, 0);
+    return m;
+  };
+  const meshes = new Map([[1, box(0, -0.05, 20)],   // world floor, top at 0
+                          [3, box(0, 0.25)],          // child of the worn root: a surface 0.3 m up
+                          [5, box(0, 0.35)]]);        // directly worn prim
+  const states = new Map([
+    [10, { isAvatar: true }],
+    [1, {}],
+    [2, { parentId: 10 }],           // attachment root (no mesh of its own)
+    [3, { parentId: 2 }],            // child prim of the attachment
+    [5, { parentId: 10 }],           // single-prim attachment
+  ]);
+  const collision = createCollisionSystem({ objectMeshes: meshes, objectState: states });
+  for (const lid of [1, 3, 5]) collision.updateSpatialHash(lid);
+  const probe = () => collision.checkCollision(new THREE.Vector3(0, 0, 0), new THREE.Vector3(),
+    { probeFloor: true, checkCeiling: false });
+  const r = probe();
+  assert.equal(r.floorLid, 1, "the world floor, not the avatar's own clothing");
+  assert.ok(Math.abs(r.floorY - 0) < 1e-6);
+  // The same prim, unworn, is a real step and must still count.
+  states.get(2).parentId = 0;
+  for (const lid of [1, 3, 5]) collision.updateSpatialHash(lid);
+  assert.equal(probe().floorLid, 3, 'once it is rezzed in the world it is solid again');
+});
+
 test('app.js hands collision the feet position, not the avatar centre', () => {
   const src = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
   assert.match(src, /_collFeet\.set\(playerPos\.x, playerPos\.y - AVATAR_HALF_HEIGHT, playerPos\.z\);\s*coll = checkCollision\(_collFeet,/);

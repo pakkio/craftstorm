@@ -124,6 +124,8 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
   // every display refresh. Refresh this contact only when movement, gravity,
   // or a short watchdog interval asks for it.
   let cachedFloorY = null;
+  // localId of the prim that supplied cachedFloorY (diagnostics: ?recordheights).
+  let cachedFloorLid = null;
 
   // Broad phase. The hash narrows by XZ; the cached vertical extent then drops
   // anything above our head or below the floor probe, because raycasting is
@@ -220,8 +222,10 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
     for (const h of hits) {
       const n = worldNormal(h);
       if (!n || n.y <= 0) continue;  // an underside is not a floor
+      cachedFloorLid = _meshLid.get(h.object) ?? null;
       return h.point.y;
     }
+    cachedFloorLid = null;
     return null;
   }
 
@@ -238,19 +242,20 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
     // The common grounded-idle path avoids spatial lookup, subtree traversal,
     // and raycasts while retaining the last verified floor contact.
     if (!hasHorizontalMove && !wantsFloor && !checkCeiling) {
-      return { move, floorY: cachedFloorY, hitCeiling: false };
+      return { move, floorY: cachedFloorY, floorLid: cachedFloorLid, hitCeiling: false };
     }
     lastBlockerLid = null;
     const meshes = collectCandidates(playerPos);
     if (!meshes.length) {
-      if (wantsFloor) cachedFloorY = null;
-      return { move, floorY: cachedFloorY, hitCeiling: false };
+      if (wantsFloor) { cachedFloorY = null; cachedFloorLid = null; }
+      return { move, floorY: cachedFloorY, floorLid: cachedFloorLid, hitCeiling: false };
     }
     const allowed = hasHorizontalMove ? slideMove(playerPos, move, meshes) : move;
     if (wantsFloor) cachedFloorY = probeFloor(playerPos, allowed, meshes);
     return {
       move: allowed,
       floorY: cachedFloorY,
+      floorLid: cachedFloorLid,
       hitCeiling: checkCeiling && probeCeiling(playerPos, meshes),
       blockerLid: lastBlockerLid,
     };

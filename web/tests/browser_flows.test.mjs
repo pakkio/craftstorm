@@ -251,6 +251,24 @@ test('collision probes are measured from the feet: a 1 m counter is not floor, a
   assert.ok(Math.abs(floorAt(6) - 0.3) < 1e-6, 'a 0.3 m step is walked onto');
 });
 
+test('collision reports which prim supplied the floor (used by ?recordheights)', () => {
+  globalThis.window = { location: { search: '' } };
+  const slab = (x) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(2, 0.2, 2), new THREE.MeshBasicMaterial());
+    m.position.set(x, -0.1, 0);
+    return m;
+  };
+  const meshes = new Map([[41, slab(0)], [42, slab(5)]]);
+  const states = new Map([[41, {}], [42, {}]]);
+  const collision = createCollisionSystem({ objectMeshes: meshes, objectState: states });
+  collision.updateSpatialHash(41); collision.updateSpatialHash(42);
+  const at = (x) => collision.checkCollision(new THREE.Vector3(x, 0, 0), new THREE.Vector3(), { probeFloor: true, checkCeiling: false });
+  assert.equal(at(0).floorLid, 41);
+  assert.equal(at(5).floorLid, 42);
+  assert.equal(at(20).floorLid, null);
+  assert.equal(at(20).floorY, null);
+});
+
 test('app.js hands collision the feet position, not the avatar centre', () => {
   const src = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
   assert.match(src, /_collFeet\.set\(playerPos\.x, playerPos\.y - AVATAR_HALF_HEIGHT, playerPos\.z\);\s*coll = checkCollision\(_collFeet,/);

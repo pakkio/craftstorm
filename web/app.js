@@ -28,6 +28,7 @@ import { createFlySpeedEstimator, observeFlySample, resetFlySpeed } from './asse
 import { restFromBind } from './assets/anim_rest.js';
 import { slAffineToThree } from './assets/anim_frame.js';
 import { createStaticBatcher } from './assets/static_batch.js';
+import { createHeightRecorder } from './assets/height_recorder.js';
 
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
@@ -11351,6 +11352,15 @@ const RUN_ACCEL = 14;   // m/s^2 ramp of the predicted ground speed
 let groundSpeedCur = 0, lastRunLogged = false;
 let selfRunning = false;   // ground run this frame (picks the run pose)
 let isMoving = false;
+// ?recordheights: on-screen recorder that explains vertical stutter (assets/height_recorder.js).
+let HEIGHT_REC = null;
+if (new URLSearchParams(location.search).has('recordheights')) {
+  HEIGHT_REC = createHeightRecorder({
+    secs: 8,
+    nameOf: (lid) => { const st = lid == null ? null : objectState.get(lid); return st ? (st.name || null) : null; },
+    copyText,
+  });
+}
 let moveHoldStart = 0;
 
 // --------------------------------------------------------------------
@@ -12661,6 +12671,10 @@ function animate() {
     // The mesh and tag follow the smoothed position so 10Hz server steps
     // never read as bobbing.
     selfAvatarMesh.position.copy(selfDisplayPos);
+    if (HEIGHT_REC && HEIGHT_REC.recording) {
+      HEIGHT_REC.sample([performance.now(), selfDisplayPos.y, playerPos.y, haveServerPos ? serverPlayerPos.y : null,
+        coll.floorY ?? null, groundY, coll.floorLid ?? null, isMoving ? 1 : 0, playerPos.x, playerPos.z]);
+    }
     selfNameSprite.position.set(selfDisplayPos.x, selfDisplayPos.y + EYE_HEIGHT + 0.55, selfDisplayPos.z);
     updateLabelScale(selfNameSprite, selfNameSprite.position.distanceTo(camera.position));
     if (selfAvatarMesh.userData.ready) {

@@ -19839,7 +19839,7 @@ Change of this parameter will affect the layout of buttons in notification toast
 			<key>Type</key>
 			<string>String</string>
 			<key>Value</key>
-			<string></string>
+			<string>http://127.0.0.1:9200/mcp-craftsim</string>
 		</map>
 		<key>FSConsoleMcpToken</key>
 		<map>
@@ -19861,7 +19861,7 @@ Change of this parameter will affect the layout of buttons in notification toast
 			<key>Type</key>
 			<string>S32</string>
 			<key>Value</key>
-			<integer>0</integer>
+			<integer>9200</integer>
 		</map>
 		<key>FSConsoleMcpKey</key>
 		<map>
@@ -19872,7 +19872,7 @@ Change of this parameter will affect the layout of buttons in notification toast
 			<key>Type</key>
 			<string>String</string>
 			<key>Value</key>
-			<string></string>
+			<string>craft_ed25519</string>
 		</map>
 		<key>FSConsoleJwtCommand</key>
 		<map>
@@ -19894,7 +19894,7 @@ Change of this parameter will affect the layout of buttons in notification toast
 			<key>Type</key>
 			<string>String</string>
 			<key>Value</key>
-			<string></string>
+			<string>ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -L 127.0.0.1:9200:127.0.0.1:9200 craft</string>
 		</map>
 		<key>FSConsoleLlmUrl</key>
 		<map>

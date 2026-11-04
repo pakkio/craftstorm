@@ -71,7 +71,7 @@ namespace
     const char* const LLM_TOOLS[] = { "run_console_command", "list_console_commands", "console_tail", "server_version", "largest_objects", "object_size" };
     const char* const WAIT_TOOL = "wait_seconds";   // handled locally, not a sim tool
     const F32 MAX_WAIT_SECS = 60.f;
-    const S32 MAX_ROUNDS = 20;
+    const S32 MAX_ROUNDS = 29;
     const S32 MAX_HISTORY = 40;
     const F64 JWT_LIFETIME_SECS = 55.0 * 60.0;  // minted for 60 minutes, renewed before expiry
 

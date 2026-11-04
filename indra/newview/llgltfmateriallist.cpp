@@ -592,7 +592,12 @@ void LLGLTFMaterialList::onAssetLoadComplete(const LLUUID& id, LLAssetType::ETyp
                 }
                 else
                 {
-                    LL_WARNS("GLTF") << "Failed to deserialize material LLSD" << LL_ENDL;
+                    // Name the asset and show how it starts, so a non-LLSD payload (error page,
+                    // legacy material, empty body) can be told apart from a parser problem.
+                    std::string head(buffer.data(), std::min<size_t>(buffer.size(), 96));
+                    for (char& c : head) { if (c < 0x20 || c > 0x7e) c = '.'; }
+                    LL_WARNS("GLTF") << "Failed to deserialize material LLSD " << id << " (" << buffer.size()
+                                     << " bytes): " << head << LL_ENDL;
                 }
             }
 

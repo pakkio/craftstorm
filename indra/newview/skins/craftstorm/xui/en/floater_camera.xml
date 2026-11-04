@@ -10,7 +10,7 @@
  legacy_header_height="0"
  can_minimize="false"
  can_close="false"
- height="85"
+ height="135"
  layout="topleft"
  name="camera_floater"
  help_topic="camera_floater"
@@ -19,7 +19,7 @@
  single_instance="true"
  title="Camera Controls"
  chrome="true"
- save_rect="true"
+ save_rect="false"
  width="360">
     <floater.string
      name="rotate_tooltip">

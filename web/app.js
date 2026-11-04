@@ -3472,7 +3472,7 @@ function unregisterPickRoot(localId) {
   pickRootIndex.delete(localId);
 }
 const { updateSpatialHash, removeFromSpatialHash, checkCollision, markNonSolid } =
-  createCollisionSystem({ objectMeshes, objectState });
+  createCollisionSystem({ objectMeshes, objectState, isAvatarId: isAvatarLocalId });
 // llTargetOmega: localIds with a nonzero sim angular velocity. A Set (not a
 // per-frame scan of all objects) because spinning objects are rare and the
 // check must run every animation frame.

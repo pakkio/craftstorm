@@ -302,6 +302,35 @@ test('prims worn by an avatar, at any linkset depth, are not solid to the wearer
   assert.equal(probe().floorLid, 3, 'once it is rezzed in the world it is solid again');
 });
 
+test("the wearer's OWN attachments are not solid even though self has no objectState entry", () => {
+  // app.js never stores an objectState entry for the self avatar (self updates
+  // return early), so walking the parent chain dead-ends at selfLocalId unless
+  // collision is told which ids are avatars.
+  globalThis.window = { location: { search: '' } };
+  const box = (x, y, w = 1) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, 0.1, w), new THREE.MeshBasicMaterial());
+    m.position.set(x, y, 0);
+    return m;
+  };
+  const SELF = 77;
+  const meshes = new Map([[1, box(0, -0.05, 20)], [3, box(0, 0.25)]]);
+  const states = new Map([[1, {}], [2, { parentId: SELF }], [3, { parentId: 2 }]]);   // no entry for SELF
+  const probe = (c) => c.checkCollision(new THREE.Vector3(0, 0, 0), new THREE.Vector3(),
+    { probeFloor: true, checkCeiling: false }).floorLid;
+  const without = createCollisionSystem({ objectMeshes: meshes, objectState: states });
+  for (const lid of [1, 3]) without.updateSpatialHash(lid);
+  assert.equal(probe(without), 3, 'without the hint the own skirt is (wrongly) floor -- the bug');
+  const withHint = createCollisionSystem({ objectMeshes: meshes, objectState: states, isAvatarId: (id) => id === SELF });
+  for (const lid of [1, 3]) withHint.updateSpatialHash(lid);
+  assert.equal(probe(withHint), 1, 'with it the own skirt is ignored');
+});
+
+test('app.js tells collision which ids are avatars (self has no objectState entry)', () => {
+  const src = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  assert.match(src, /createCollisionSystem\(\{ objectMeshes, objectState, isAvatarId: isAvatarLocalId \}\)/);
+  assert.match(src, /function isAvatarLocalId\(id\) \{\s*if \(!id\) return false;\s*if \(selfLocalId && id === selfLocalId\) return true;/);
+});
+
 test('app.js hands collision the feet position, not the avatar centre', () => {
   const src = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
   assert.match(src, /_collFeet\.set\(playerPos\.x, playerPos\.y - AVATAR_HALF_HEIGHT, playerPos\.z\);\s*coll = checkCollision\(_collFeet,/);

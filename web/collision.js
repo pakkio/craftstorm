@@ -13,7 +13,11 @@ const STEP_UP = 0.5;
 const QUERY_RADIUS = 5.0;
 const CELL_SIZE = 16;
 
-export function createCollisionSystem({ objectMeshes, objectState }) {
+export function createCollisionSystem({ objectMeshes, objectState, isAvatarId = null }) {
+  // The wearer's own avatar has no objectState entry (app.js handles self updates
+  // separately), so "is this id an avatar" must come from app.js, which knows
+  // selfLocalId. The fallback only recognises other avatars.
+  const avatarId = isAvatarId || ((id) => !!objectState.get(id)?.isAvatar);
   const spatialHash = new SpatialHash(CELL_SIZE);
   // Reused across frames so the per-frame query allocates nothing.
   const candidates = new Set();
@@ -38,10 +42,12 @@ export function createCollisionSystem({ objectMeshes, objectState }) {
   // it stood on its own clothing, lifted itself, and the ray then found a higher
   // part -- visible as 0.2-1.3 m height jumps while walking.
   function isWorn(st) {
-    let p = st.parentId ? objectState.get(st.parentId) : null;
-    for (let depth = 0; p && depth < 8; depth++) {
-      if (p.isAvatar) return true;
-      p = p.parentId ? objectState.get(p.parentId) : null;
+    let id = st.parentId;
+    for (let depth = 0; id && depth < 8; depth++) {
+      if (avatarId(id)) return true;
+      const p = objectState.get(id);
+      if (!p) return false;
+      id = p.parentId;
     }
     return false;
   }

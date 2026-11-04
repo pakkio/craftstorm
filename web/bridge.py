@@ -2394,7 +2394,7 @@ class Session:
         await self.send_agent_update()
         self.keys &= ~CTRL_STAND_UP
 
-    async def send_teleport_local(self, x, y, z):
+    async def send_teleport_local(self, x, y, z, handle=None, timeout=6.0):
         """Same-region teleport (TeleportLocationRequest -> TeleportLocal).
 
         The browser cannot simply move its own playerPos: the sim keeps sending
@@ -2416,16 +2416,112 @@ class Session:
         seq = self._tp_seq
 
         async def _watchdog():
-            await asyncio.sleep(6.0)
+            await asyncio.sleep(timeout)
             if getattr(self, "_tp_seq", 0) == seq:
                 _log("teleport: no answer from the sim")
                 await self.to_browser({"type": "teleport_result", "ok": False, "reason": "no answer from the sim"})
         asyncio.ensure_future(_watchdog())
         body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
-        body += struct.pack("<Q", self.region_handle)
+        body += struct.pack("<Q", handle if handle else self.region_handle)
         body += struct.pack("<fff", x, y, z)          # Position
         body += struct.pack("<fff", 1.0, 0.0, 0.0)    # LookAt
         await self.send("TeleportLocationRequest", body, reliable=True)
+
+    async def send_teleport_region(self, gx, gy, x, y, z):
+        """Teleport to another region, in-session (no relogin).
+
+        gx, gy are the region's grid coordinates (what MapBlockReply reports);
+        the region handle is their metre position packed X<<32 | Y. The sim
+        answers with a TeleportFinish event (event queue) naming the new sim's
+        address and seed capability; _complete_teleport follows it. Hypergrid
+        destinations work the same way once linked (a map search for
+        'host:port:Region' creates the link and returns its grid position).
+        """
+        try:
+            handle = ((int(gx) * 256) << 32) | (int(gy) * 256)
+        except (TypeError, ValueError):
+            await self.to_browser({"type": "teleport_result", "ok": False, "reason": "bad region position"})
+            return
+        _log(f"teleport to region grid=({gx},{gy}) handle={handle} pos=({x:.0f},{y:.0f},{z:.0f})")
+        # Crossing grids (Hypergrid) goes through the gatekeeper and is slow.
+        await self.send_teleport_local(x, y, z, handle=handle, timeout=45.0)
+
+    @staticmethod
+    def _llsd_handle(v):
+        """RegionHandle in an event-queue body: 8 big-endian bytes (binary) or an integer."""
+        if isinstance(v, (bytes, bytearray)):
+            return int.from_bytes(bytes(v)[:8], "big")
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return 0
+
+    async def _complete_teleport(self, info):
+        """Follow a TeleportFinish: move the UDP circuit to the new sim and
+        restart everything that was bound to the old one (the same steps a
+        login performs after the XML-RPC reply, minus the XML-RPC)."""
+        try:
+            ip_raw = info.get("SimIP")
+            if isinstance(ip_raw, (bytes, bytearray)) and len(ip_raw) == 4:
+                sim_ip = ".".join(str(b) for b in ip_raw)
+            else:
+                sim_ip = str(ip_raw)
+            sim_port = int(info.get("SimPort"))
+            seed = info.get("SeedCapability")
+            handle = self._llsd_handle(info.get("RegionHandle"))
+            rsx = int(info.get("RegionSizeX") or 256)
+            rsy = int(info.get("RegionSizeY") or 256)
+        except Exception as e:
+            _log(f"teleport finish unreadable: {e!r} {info!r}")
+            await self.to_browser({"type": "teleport_result", "ok": False, "reason": "bad TeleportFinish from the sim"})
+            return
+        _log(f"teleport finish -> {sim_ip}:{sim_port} handle={handle} size={rsx}x{rsy}")
+        self._tp_seq = getattr(self, "_tp_seq", 0) + 1   # cancels the watchdog
+        # Stop everything tied to the old circuit.
+        for name in ("_send_task", "_visibility_task", "_cache_task", "_cache_miss_task"):
+            t = getattr(self, name, None)
+            if t:
+                t.cancel()
+                setattr(self, name, None)
+        recv_task = getattr(self, "_recv_task", None)
+        self._recv_task = None
+        if recv_task is not None and recv_task is not asyncio.current_task():
+            recv_task.cancel()
+            await asyncio.gather(recv_task, return_exceptions=True)
+        if self.sock:
+            self.sock.close()
+            self.sock = None
+        # New circuit.
+        self.sim_host = (sim_ip, sim_port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        self.sock.connect(self.sim_host)
+        self.region_handle = handle
+        self._tp_arriving = True
+        self.region_size = [rsx, rsy]
+        self.region_key = None
+        self.objects = {}
+        self.object_crcs = {}
+        self._cache_miss_queue = []
+        self._cache_miss_sent = {}
+        self._sent_to_browser = set()
+        self._visibility_cells = {}
+        self._visibility_cells_dirty = True
+        self._browser_objects = {}
+        self._browser_transforms = {}
+        self.avatar_anims = {}
+        self.object_anims = {}
+        await self.to_browser({"type": "scene_reset", "reason": "teleport"})
+        await self.to_browser({"type": "region_changed", "regionSize": [rsx, rsy], "handle": str(handle)})
+        self.alive = True
+        self._recv_task = asyncio.ensure_future(self._recv_loop())
+        await self._handshake()
+        self._send_task = asyncio.ensure_future(self._agent_update_loop())
+        self._visibility_task = asyncio.ensure_future(self._visibility_loop())
+        self.event_queue_url = None
+        self._eq_task = None
+        if seed:
+            asyncio.ensure_future(self._negotiate_caps(seed))
 
     async def send_request_object_properties(self, target_full_id):
         _log(f"request object properties {target_full_id}")
@@ -2735,6 +2831,14 @@ class Session:
             ack = res.get("id", ack) if isinstance(res, dict) else ack
             for ev in (res.get("events") or []) if isinstance(res, dict) else []:
                 try:
+                    if ev.get("message") == "TeleportFinish":
+                        infos = (ev.get("body") or {}).get("Info") or [{}]
+                        # This queue belongs to the old region: stop polling it
+                        # and let _complete_teleport start the new one.
+                        self.event_queue_url = None
+                        self._eq_task = None
+                        asyncio.ensure_future(self._complete_teleport(infos[0]))
+                        return
                     if ev.get("message") == "ParcelProperties":
                         self._handle_parcel_properties(ev.get("body") or {})
                 except Exception as e:
@@ -2862,6 +2966,9 @@ class Session:
         # parse that carries it, and TeleportLocationRequest cannot be built
         # without it.
         self.region_handle = struct.unpack_from("<Q", data, pos + 24)[0]
+        if getattr(self, "_tp_arriving", False):
+            self._tp_arriving = False
+            asyncio.ensure_future(self.to_browser({"type": "teleport_result", "ok": True, "pos": [x, y, z]}))
         _log(f"movement complete pos=({x:.1f},{y:.1f},{z:.1f}) handle={self.region_handle}")
         self.cam_pos = [x, y, z]
         asyncio.ensure_future(self.to_browser({"type": "self_pos", "pos": [x, y, z]}))
@@ -4695,12 +4802,14 @@ def _fetch_texture_raw(get_texture_url, texture_id, viewer_asset_url=None):
     # Some grids' legacy GetTexture handler 404s textures that the modern
     # ViewerAsset cap (what current viewers use) serves fine -- flags at Hydra
     # on Craft-World were invisible here but shown by the desktop viewer.
+    va_status = None
     if (status != 200 or not raw) and viewer_asset_url and viewer_asset_url != get_texture_url:
         va_status, va_raw = _fetch_texture_bytes(viewer_asset_url, texture_id)
         if va_status == 200 and va_raw:
             status, raw = va_status, va_raw
     if status != 200:
-        raise RuntimeError(f"GetTexture returned {status}")
+        raise RuntimeError(f"GetTexture returned {status}"
+                           + (f", ViewerAsset returned {va_status}" if va_status is not None else ", no ViewerAsset cap"))
     return raw
 
 
@@ -4741,7 +4850,16 @@ def _decode_texture_raw(raw, texture_id, max_edge=MAX_TEXTURE_EDGE, format="auto
             try:
                 im = Image.open(io.BytesIO(raw)).convert("RGBA")
             except Exception:
-                raise j2k_err
+                # Neither JPEG2000 nor anything PIL knows: keep the bytes so the
+                # format can be identified instead of guessed at.
+                try:
+                    d = os.path.join(CACHE_DIR, "undecodable")
+                    os.makedirs(d, exist_ok=True)
+                    with open(os.path.join(d, f"{texture_id}.bin"), "wb") as fh:
+                        fh.write(raw)
+                except Exception:
+                    pass
+                raise RuntimeError(f"{j2k_err} (len={len(raw)}, head={raw[:16].hex()})") from j2k_err
     return _encode_for_browser(im, max_edge, format)
 
 
@@ -7092,7 +7210,15 @@ async def dispatch(session: Session, cmd: dict):
         # faults are invisible from here -- this log only ever saw what was
         # *sent* -- so the browser reports what it actually built, and it
         # lands next to the object traffic that produced it.
-        _log(f"[client-diag] {cmd.get('text', '')}")
+        # The scene snapshot arrives every 3 s and is several KB: logged at
+        # that rate it pushed every real error out of the scrollback. One full
+        # snapshot per 30 s; event lines (snaps, walk-throughs) always.
+        text = cmd.get('text', '')
+        now = time.monotonic()
+        if not text.startswith('{"build"') or now - getattr(session, "_last_diag_log", 0) >= 30:
+            if text.startswith('{"build"'):
+                session._last_diag_log = now
+            _log(f"[client-diag] {text}")
     elif t == "map_search":
         await session.send_map_name_request(str(cmd.get("name", ""))[:63])
     elif t == "teleport":
@@ -7102,6 +7228,13 @@ async def dispatch(session: Session, cmd: dict):
             return
         _log(f"dispatch teleport ({x:.1f},{y:.1f},{z:.1f})")
         await session.send_teleport_local(x, y, z)
+    elif t == "teleport_region":
+        try:
+            gx, gy = int(cmd["gx"]), int(cmd["gy"])
+            x, y, z = (float(cmd.get("x", 128)), float(cmd.get("y", 128)), float(cmd.get("z", 30)))
+        except (TypeError, ValueError, KeyError):
+            return
+        await session.send_teleport_region(gx, gy, x, y, z)
     elif t in ("obj_select", "obj_deselect"):
         if cmd.get("localId") is not None:
             await session.obj_select(cmd["localId"], t == "obj_select")

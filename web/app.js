@@ -82,10 +82,12 @@ camera.position.set(0, 20, 0);
 // anything -- including the pause button. Full quality is NOT restored
 // automatically in safe mode; reload without the parameter for that.
 const SAFE_MODE = /[?&]safe=1/.test(location.search);
-// Operator quality defaults for heavy regions: shadow pass OFF (a full extra
-// scene render nobody asked for here) -- ?shadows=1 restores full-quality
-// default; severe auto-rescue never re-enables shadows by itself.
-const SHADOWS_DEFAULT = /[?&]shadows=1/.test(location.search);
+// Shadow pass ON by default since 2026-11-04 (it was off, as an extra scene
+// render on heavy regions): without it an interior is lit like open ground in
+// full sun and reads as washed-out white next to the desktop viewer. Measured
+// 31 fps in SynthSim with it on. ?shadows=0 turns it off; the severe
+// auto-rescue still sheds it on a struggling device.
+const SHADOWS_DEFAULT = !/[?&]shadows=0/.test(location.search);
 // ?debug: log every bridge object/kill/avatar-texture message to the console.
 // Off by default -- DevTools keeps each logged object alive (no GC) and
 // logging is slow while the console is open.
@@ -1201,7 +1203,10 @@ function maybeSnapToServer(serverPos) {
     const dx = serverPos.x - playerPos.x, dz = serverPos.z - playerPos.z;
     const along = dx * moveDirX + dz * moveDirZ;          // < 0: sim behind us
     const lateral = Math.abs(dx * moveDirZ - dz * moveDirX);
-    if (along < 0 && -along <= moveSpeedNow * 1.2 + 1 && lateral <= SERVER_SNAP_DISTANCE &&
+    // 1.2 s of lag was enough on CraftSim; a busy stock sim (SynthSim, 3000+
+    // objects in view) delivers our own position ~1.5-2 s late, and every tick
+    // past the window was a pull-back felt as a stutter.
+    if (along < 0 && -along <= moveSpeedNow * 2.2 + 1 && lateral <= SERVER_SNAP_DISTANCE &&
         Math.abs(serverPos.y - playerPos.y) <= SERVER_SNAP_DISTANCE) return false;
   }
   // Pushing into a wall: local collision stopped us but the sim kept its own
@@ -3600,6 +3605,14 @@ window.copyHintReport = () => copyHintReport();
 // For ui/inventory.js: talk to the bridge, and where to drop a rezzed object
 // (two metres in front of the avatar, in sim coordinates).
 window.craftSend = (obj) => send(obj);
+// For ui/map.js: region hop (same path as the /t chat command).
+window.craftRegionTeleport = (region, x, y, z) => handleRegionTeleport({ region, x, y, z });
+// In-session teleport by grid position (from a map search); no relogin, works across grids.
+window.craftTeleportRegion = (name, gx, gy, x, y, z) => {
+  send({ type: 'teleport_region', gx, gy, x: x ?? 128, y: y ?? 128, z: z ?? 30 });
+  addChatLine('System', `Teleporting to ${name} (${x ?? 128}, ${y ?? 128}, ${z ?? 30})…`);
+  worldAudio.uiSound('send');
+};
 window.craftHoveredId = () => selectedLocalId;
 // For ui/editor.js: an object's editable state in sim terms. Children of a
 // linkset report position/rotation relative to their root, as the sim does.
@@ -3661,7 +3674,7 @@ window.craftInspect = (id) => {
   return json;
 };
 
-let currentRegionName = 'Nexus';
+let currentRegionName = 'SynthSim';
 let _objCount = 0, _avatarCount = 0;
 // Called from several hot per-message paths (an object arriving, a texture
 // finishing) as well as one-off UI actions. During a burst of hundreds of
@@ -8072,6 +8085,16 @@ function handleBridgeMessage(msg) {
         for (const lid of Array.from(objectMeshes.keys())) killObject(lid);
       } catch {}
       break;
+    case 'region_changed': {
+      // In-session teleport to another region: the bridge moved its circuit.
+      if (Array.isArray(msg.regionSize) && msg.regionSize.length >= 2) {
+        regionSize = [Number(msg.regionSize[0]) || 256, Number(msg.regionSize[1]) || 256];
+        waterUniforms.uRegionSize.value.set(regionSize[0], regionSize[1]);
+        if (waterHeightmapArmed) refreshWaterHeightmap();
+      }
+      addChatLine('System', 'Arrived in a new region.');
+      break;
+    }
     case 'clear_cache':
       if (confirm('The server requested a cache wipe. Clear all downloaded geometry and reload the page?')) {
         Promise.resolve().then(() => indexedDB.databases ? indexedDB.databases() : []).then(dbs => {
@@ -8127,6 +8150,7 @@ function handleBridgeMessage(msg) {
       const p = simToThree(msg.pos);
       const firstServerPosition = !haveServerPos;
       sampleFlySpeed(p);
+      sampleRunSpeed(p);
       serverPlayerPos.copy(p);
       haveServerPos = true;
       if (customStartPos) {
@@ -8296,6 +8320,7 @@ function handleBridgeMessage(msg) {
     }
     case 'map_blocks': {
       clearTimeout(regionSearchTimer);
+      window.dispatchEvent(new CustomEvent('craft-mapblocks', { detail: msg.regions || [] }));   // ui/map.js
       // A miss comes back as a placeholder at (0,0); real regions have coordinates.
       const found = (msg.regions || []).filter(r => r.x || r.y);
       if (found.length) {
@@ -8467,7 +8492,7 @@ loginForm.addEventListener('submit', async (e) => {
   }
   setLoginStatus('Logging in...');
 
-  const region = document.getElementById('region-name')?.value.trim() || 'Nexus';
+  const region = document.getElementById('region-name')?.value.trim() || 'SynthSim';
   currentRegionName = region;
   const startType = startTypeSelect ? startTypeSelect.value : 'custom';
   const startX = parseFloat(document.getElementById('start-x')?.value) || 128;
@@ -8592,7 +8617,13 @@ drawDistanceInput.addEventListener('change', sendDrawDistance);
 // setting they wanted. Pinned here instead, with the storage key dropped so a
 // dimmer value remembered from an earlier session cannot resurrect itself
 // with no control left to undo it.
-const SCENE_EXPOSURE = 2.5;
+// 1.2 since 2026-11-04 (was 2.5, which clipped bright interiors to white;
+// chosen side by side against the desktop viewer, with shadows on).
+// ?exposure=N (0.5-4) overrides it.
+const SCENE_EXPOSURE = (() => {
+  const v = Number(new URLSearchParams(location.search).get('exposure'));
+  return Number.isFinite(v) && v >= 0.5 && v <= 4 ? v : 1.2;
+})();
 renderer.toneMappingExposure = SCENE_EXPOSURE;
 
 // Manual time of day. This grid's OpenSim build has no sun module (its
@@ -10217,6 +10248,11 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyM') {
+    window.craftMap?.toggle();   // ui/map.js: find a region (Hypergrid too) and teleport
+    e.preventDefault();
+    return;
+  }
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyI') {
     window.craftWindows?.toggle('inventory');   // see ui/windows.js, ui/inventory.js
     e.preventDefault();
@@ -10229,6 +10265,9 @@ window.addEventListener('keydown', (e) => {
     }
     return;
   }
+  // Ctrl/Cmd+C/X/V/A belong to the browser (copy chat text, etc.): the plain
+  // C (wireframe) and X (cycle appearance) hotkeys must not swallow them.
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && ['KeyC', 'KeyX', 'KeyV', 'KeyA'].includes(e.code)) return;
   const k = (e.key || '').toLowerCase();
   if (e.code === 'KeyX' || k === 'x') {
     cycleSex();
@@ -10252,7 +10291,7 @@ window.addEventListener('keydown', (e) => {
     case 'PageDown': case 'Numpad3': setMoveKey('pgdn', true); e.preventDefault(); break;
     case 'KeyF': setFlying(!flying); break;
     case 'KeyR': if (!e.ctrlKey && !e.metaKey) { refreshObjectTextures(); e.preventDefault(); } break;
-    case 'KeyC': toggleWireframe(scene); e.preventDefault(); break;
+    case 'KeyC': if (!e.ctrlKey && !e.metaKey) { toggleWireframe(scene); e.preventDefault(); } break;
     case 'KeyH': { const hh = document.getElementById('hud-help'); if (hh) hh.open = !hh.open; e.preventDefault(); break; }
     case 'KeyI': if (!e.ctrlKey) { copyHintReport(); e.preventDefault(); } break;
     case 'KeyN': showNamePrompt(); e.preventDefault(); break;
@@ -11345,6 +11384,41 @@ const RUN_HOLD_MS = 300;
 const RUN_MULTIPLIER = 2.5; // run lands exactly on the sim's AgentControlRunVel
 // (1.5 * AgentControlNormalVel = 6.144, sent with FAST_AT) -- same rubber-band
 // reason. Keep in step with ScenePresence.cs in craftsim.
+// ...but that is CraftSim's own run speed. Stock OpenSim (Craft-World's
+// regions, SynthSim, OSgrid) runs at AgentControlNormalVel = 4.096: predicting
+// 6.144 there put us 2 m/s ahead of the sim and every few seconds it pulled us
+// back -- a steady stutter while running. The real value is learned from the
+// sim's own position updates (sampleRunSpeed) and is one of these two.
+const RUN_SPEED_CRAFTSIM = MOVE_SPEED * RUN_MULTIPLIER;   // 6.144
+const RUN_SPEED_STOCK = 4.096;
+let runSpeed = RUN_SPEED_CRAFTSIM;
+// Measure the sim's ground run speed from consecutive positions of our own
+// avatar while we have been running straight for a while, and predict at the
+// median of the recent readings. Builds differ: CraftSim 6.144, stock 4.096,
+// and SynthSim measured 5.08 -- a fixed guess rubber-bands on all but one.
+// Slow samples (a wall, a slope, the ramp-up) are dropped.
+let _runSample = null;   // { t, x, z }
+const _runReadings = [];
+function sampleRunSpeed(p) {
+  const now = performance.now();
+  const steady = selfRunning && !flying && moveHoldStart && now - moveHoldStart > RUN_HOLD_MS + 1200;
+  if (!steady) { _runSample = null; return; }
+  if (!_runSample) { _runSample = { t: now, x: p.x, z: p.z }; return; }
+  const dt = (now - _runSample.t) / 1000;
+  if (dt < 0.5) return;
+  const v = Math.hypot(p.x - _runSample.x, p.z - _runSample.z) / dt;
+  _runSample = { t: now, x: p.x, z: p.z };
+  if (v < MOVE_SPEED * 1.3 || v > RUN_SPEED_CRAFTSIM * 1.3) return;   // blocked, sloped, or a jump in the data
+  _runReadings.push(v);
+  if (_runReadings.length > 7) _runReadings.shift();
+  if (_runReadings.length < 2) return;
+  const sorted = [..._runReadings].sort((a, b) => a - b);
+  const med = sorted[Math.floor(sorted.length / 2)];
+  if (Math.abs(med - runSpeed) > 0.15) {
+    runSpeed = med;
+    console.log(`[run] sim run speed measured ${v.toFixed(2)} m/s -> predicting ${runSpeed.toFixed(2)} m/s`);
+  }
+}
 const clock = new THREE.Clock();
 let lastHudT = 0;
 let walkPhase = 0;
@@ -11880,6 +11954,32 @@ function rigPoseDiag(mesh) {
     return null;
   }
 }
+// Where an attachment ends up relative to our avatar (box centre offset and
+// size in metres), and how many of its materials have no texture / are fully
+// transparent / are hidden -- the things that make a worn item "missing".
+function attachGeomInfo(m) {
+  if (!m) return {};
+  try {
+    const box = new THREE.Box3().setFromObject(m);
+    if (box.isEmpty()) return { box: 'empty' };
+    const c = box.getCenter(new THREE.Vector3()), sz = box.getSize(new THREE.Vector3());
+    const base = selfAvatarMesh.position;
+    let mats = 0, noMap = 0, clear = 0, hidden = 0;
+    m.traverse((n) => {
+      if (!n.isMesh) return;
+      if (!n.visible) hidden++;
+      for (const mt of (Array.isArray(n.material) ? n.material : [n.material])) {
+        if (!mt) continue;
+        mats++;
+        if (!mt.map) noMap++;
+        if (mt.visible === false || (mt.transparent && mt.opacity < 0.05)) clear++;
+      }
+    });
+    const r = (v) => +v.toFixed(2);
+    return { off: [r(c.x - base.x), r(c.y - base.y), r(c.z - base.z)], size: [r(sz.x), r(sz.y), r(sz.z)],
+             mats, noMap, clear, hiddenNodes: hidden };
+  } catch (e) { return { box: String(e) }; }
+}
 function sendSceneDiag() {
   if (!loggedIn) return;
   // The diagnostic must never BE the hitch (50ms rule): under load send
@@ -11965,6 +12065,50 @@ function sendSceneDiag() {
     cam: round1(camera.position), camDist: +camDistance.toFixed(1), mode: cameraMode,
     objs: objectMeshes.size, avatars, biggest,
     drift: haveServerPos ? +playerPos.distanceTo(serverPlayerPos).toFixed(2) : null,
+    // Sunk-avatar debugging: sim height of the agent centre vs the ground the
+    // viewer drew there. The viewer assumes the centre is AVATAR_HALF_HEIGHT
+    // (0.8) above the ground; `above` far from that explains sunk/floating.
+    feet: (() => {
+      const g = terrainHeightAt(playerPos.x, -playerPos.z);
+      // Height of the terrain mesh actually drawn under the player (raycast
+      // straight down); if it differs from `ground`, the height lookup and the
+      // drawn terrain disagree.
+      let rendered = null;
+      try {
+        const rc = new THREE.Raycaster(new THREE.Vector3(playerPos.x, 2000, playerPos.z), new THREE.Vector3(0, -1, 0));
+        const hit = rc.intersectObjects([...terrainMeshes.values()], false)[0];
+        if (hit) rendered = +hit.point.y.toFixed(2);
+      } catch {}
+      const worn = [];
+      if (selfLocalId) for (const [lid, st] of objectState) {
+        if (st.isAvatar || st.parentId !== selfLocalId) continue;
+        const m = objectMeshes.get(lid);
+        let verts = 0, kids = 0;
+        if (m) m.traverse((n) => { kids++; if (n.geometry?.attributes?.position) verts += n.geometry.attributes.position.count; });
+        worn.push({ lid, ap: st.attachPoint || 0, name: st.name || null, shape: st.shape || null,
+                    meshAsset: !!(m && m.userData._meshId), vis: m ? m.visible : null, nodes: kids, verts,
+                    scale: m ? +m.scale.x.toFixed(2) : null, ...attachGeomInfo(m) });
+      }
+      return { simZ: +playerPos.y.toFixed(2), ground: +g.toFixed(2), rendered, above: +(playerPos.y - g).toFixed(2),
+               patches: terrainPatches.size, region: regionSize, worn };
+    })(),
+    // System body parts and the Bakes-on-Mesh slots our attachments claim: a
+    // worn BOM placeholder hides the matching system part (hideSystemPartsForBom).
+    body: (() => {
+      const ud = selfAvatarMesh.userData || {};
+      const vis = (k) => (ud[k] ? ud[k].visible !== false : null);
+      const bom = [];
+      for (const [ph, slot] of BOM_PLACEHOLDERS) if (selfWearsPlaceholder(ph)) bom.push(slot);
+      return { head: vis('headMat'), upper: vis('upperMat'), lower: vis('lowerMat'), bom };
+    })(),
+    // Baked textures the sim announced for us, and what the viewer got of them.
+    baked: (() => {
+      const t = avatarTexByFullId.get(selfAgentId) || avatarTexByFullId.get('self');
+      if (!t) return null;
+      const o = {};
+      for (const k of ['head', 'upper', 'lower', 'eyes', 'skirt', 'hair']) o[k] = t[k] ? String(t[k]).slice(0, 8) : null;
+      return o;
+    })(),
     // Animesh debugging: per target, whether the rig exists, whether any
     // track actually has clip data, and whether the mesh carries a mesh id.
     // A target with tracks but no rig (or no mesh id) explains a frozen pet.
@@ -12511,7 +12655,7 @@ function animate() {
       // see flySpeed). The run multiplier is a ground concept -- the sim's fly
       // speed already accounts for AGENT_CONTROL_FAST_AT, which the key sender
       // includes while flying too.
-      const target = flying ? flySpeed.horizontal : MOVE_SPEED * (running ? RUN_MULTIPLIER : 1);
+      const target = flying ? flySpeed.horizontal : (running ? runSpeed : MOVE_SPEED);
       // Ease the ground speed up instead of stepping it: the sim accelerates
       // its avatar, and a walk->run jump here showed as a lurch plus a pull-back.
       if (flying || groundSpeedCur <= 0) groundSpeedCur = flying ? target : Math.min(target, MOVE_SPEED);
@@ -12601,12 +12745,35 @@ function animate() {
     // When idle, we trust the server unconditionally so we don't bounce off 
     // high unloaded platforms. When walking, we cap the lift so we can fall off cliffs.
     const maxLift = isMoving ? SERVER_FLOOR_MAX_LIFT : 10000;
+    // While moving, the sim's copy trails us by speed x latency (several metres
+    // at a run), so a fixed 2 m window switched this rule off exactly when it
+    // was needed: on a floor the viewer does not model (a high platform over low
+    // terrain) we fell toward the terrain, the sim pulled us back, and the walk
+    // stuttered. Widen the window by the distance we can have travelled meanwhile.
+    // Moving: the same along-track lag window maybeSnapToServer allows.
+    // Standing: always -- after a run the sim's copy can sit metres behind
+    // (the glide below closes that), and refusing its height meanwhile let
+    // gravity pull us toward terrain far below, only for the sim to lift us
+    // back: the upward stutter.
+    const floorDrift = isMoving ? SERVER_FLOOR_MAX_DRIFT + Math.max(moveSpeedNow, 4) * 2.4 : Infinity;
     if (haveServerPos && !flying && serverPlayerPos.y > groundY &&
         serverPlayerPos.y - groundY < maxLift &&
-        Math.hypot(playerPos.x - serverPlayerPos.x, playerPos.z - serverPlayerPos.z) < SERVER_FLOOR_MAX_DRIFT) {
+        Math.hypot(playerPos.x - serverPlayerPos.x, playerPos.z - serverPlayerPos.z) < floorDrift) {
       groundY = serverPlayerPos.y;
     }
 
+    // Standing still: the along-track lag tolerance in maybeSnapToServer can
+    // leave us metres ahead of the sim when we stop, and a standing avatar gets
+    // no more position updates to correct it -- we stayed 6 m off for good (and
+    // started the next walk from the wrong spot). Glide to the sim's position.
+    if (haveServerPos && !isMoving && !flying && !selfSitting && performance.now() - lastMoveT > 1500) {
+      const ex = serverPlayerPos.x - playerPos.x, ez = serverPlayerPos.z - playerPos.z;
+      if (ex * ex + ez * ez > 0.09) {
+        const k = Math.min(1, dt * 5);
+        playerPos.x += ex * k;
+        playerPos.z += ez * k;
+      }
+    }
     if (flying && keyHeld('pgdn')) {
       if (playerPos.y <= groundY + NEAR_FLOOR_EPS) {
         setFlying(false);

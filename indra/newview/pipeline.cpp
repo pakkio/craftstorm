@@ -3476,13 +3476,20 @@ void LLPipeline::stateSort(LLDrawable* drawablep, LLCamera& camera)
 
     if (drawablep->isAvatar())
     { //don't draw avatars beyond render distance or if we don't have a spatial group.
+        LLVOAvatar* avatarp = (LLVOAvatar*) drawablep->getVObj().get();
+
+        // <FS> Craftstorm: never distance-cull our own avatar. mDistance is the
+        // distance to the centre of the avatar's spatial group, not to the avatar,
+        // so with a draw distance around 168m it drifts past sRenderDistance
+        // while walking and the body (but not attachments) vanishes for a few
+        // frames at a time even though the camera is right behind the avatar.
+        const bool is_self = avatarp && avatarp->isSelf();
         if ((drawablep->getSpatialGroup() == NULL) ||
-            (drawablep->getSpatialGroup()->mDistance > LLVOAvatar::sRenderDistance))
+            (!is_self && drawablep->getSpatialGroup()->mDistance > LLVOAvatar::sRenderDistance))
         {
             return;
         }
-
-        LLVOAvatar* avatarp = (LLVOAvatar*) drawablep->getVObj().get();
+        // </FS>
         if (!avatarp->isVisible())
         {
             return;

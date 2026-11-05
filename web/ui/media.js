@@ -132,6 +132,7 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
   }
   function showFull(src, pageUrl) {
     closeLightbox();
+    const armedAt = Date.now() + 400;
     const el = document.createElement('div');
     Object.assign(el.style, { position: 'fixed', inset: '0', zIndex: '100000', background: 'rgba(0,0,0,0.88)',
       display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out' });
@@ -147,8 +148,9 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     // The picture itself opens the real page (a normal, interactive tab: the site
     // refuses to be framed, so it cannot run inside the viewer); the dark margin closes.
     img.style.cursor = 'pointer';
-    img.addEventListener('click', (e) => { e.stopPropagation(); window.open(pageUrl, '_blank', 'noopener'); });
-    el.addEventListener('click', closeLightbox);
+    img.addEventListener('click', (e) => { e.stopPropagation(); if (Date.now() >= armedAt) window.open(pageUrl, '_blank', 'noopener'); });
+    // Ignore clicks for a moment: the click that opened this must not close it again.
+    el.addEventListener('click', () => { if (Date.now() >= armedAt) closeLightbox(); });
     const onKey = (e) => { if (e.key === 'Escape' || e.code === 'Escape') { e.stopPropagation(); e.preventDefault(); closeLightbox(); } };
     window.addEventListener('keydown', onKey, true);
     el.append(img, link);

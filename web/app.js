@@ -9928,9 +9928,8 @@ let smoothLookInit = false;
 // Render the damped position instead; gameplay (playerPos, collision,
 // camera) is untouched. Teleports snap, grounded steps absorb.
 const selfDisplayPos = new THREE.Vector3(0, 20, 0);
-const AIRBORNE_SPEED = 1.5;      // m/s, vertical: above this the height is not damped
-// Height damping shared by the avatar and the camera anchor. With different rates
-// (they were 12 and 8) every height change moves the avatar against the camera.
+const AIRBORNE_SPEED = 1.5;      // m/s, vertical: above this the height tracks faster
+const AIRBORNE_DAMP_RATE = 30;   // jumps and falls: quick, but never a one-frame snap
 const HEIGHT_DAMP_RATE = 12;
 let selfDisplayInit = false;
 
@@ -13051,16 +13050,14 @@ function animate() {
     if (!selfDisplayInit || playerPos.distanceToSquared(selfDisplayPos) > 25) {
       selfDisplayPos.copy(playerPos);
       selfDisplayInit = true;
-    } else if (flying || Math.abs(verticalVel) > AIRBORNE_SPEED) {
-      // Only really airborne. A one-frame gravity tick on the floor (about 0.2 m/s)
-      // must stay damped: snapping here while the camera stayed damped measured as
-      // single-frame jumps of up to 57 mm between avatar and camera (craftJitter).
+    } else if (flying) {
       selfDisplayPos.copy(playerPos);
     } else {
       // Horizontal follows input exactly (any smoothing there reads as input
       // lag); only height is damped, which is where the server jitter lives.
       selfDisplayPos.x = playerPos.x; selfDisplayPos.z = playerPos.z;
-      selfDisplayPos.y += (playerPos.y - selfDisplayPos.y) * (1 - Math.exp(-dt * HEIGHT_DAMP_RATE));
+      const rate = Math.abs(verticalVel) > AIRBORNE_SPEED ? AIRBORNE_DAMP_RATE : HEIGHT_DAMP_RATE;
+      selfDisplayPos.y += (playerPos.y - selfDisplayPos.y) * (1 - Math.exp(-dt * rate));
     }
     // While seated the sim owns our facing (sit rotation); rendering the
     // stale walk yaw instead is the 90°-off sit. Standing/flying keep yaw.
@@ -13110,7 +13107,9 @@ function animate() {
       // X/Z track the avatar with no lag so the camera never trails a move
       // or stop; Y keeps its damping against sub-cm jitter.
       smoothLook.x = lookTarget.x; smoothLook.z = lookTarget.z;
-      smoothLook.y += (lookTarget.y - smoothLook.y) * (1 - Math.exp(-dt * HEIGHT_DAMP_RATE));
+      // Hung from the avatar's displayed height: two separate filters let the avatar
+      // jump against the camera by up to 71 mm in one frame (measured with craftJitter).
+      smoothLook.y = selfDisplayPos.y + (lookTarget.y - playerPos.y);
     }
     if (cameraMode === 'front') {
       // Camera in front of the avatar looking back at their face -- fixed to

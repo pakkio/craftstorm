@@ -24,7 +24,7 @@ export const RESCAN_MS = 400;
 export const PICTURE_RANGE = 60;
 export const PICTURE_MAX = 8;
 export const PICTURE_REFRESH_MS = 5 * 60 * 1000;
-export const PICTURE_BRIGHTNESS = 0.8;   // a screen, so unlit, but not brighter than daylight on white
+export const PICTURE_BRIGHTNESS = 0.6;   // a screen, so unlit, but not brighter than daylight on white
 const PICTURE_OFFSET = 0.01;  // metres off the face, so it never fights the prim for depth
 const ELEMENT_WIDTH = 1024;
 
@@ -255,6 +255,7 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     const cam = camera.position;
     _v.copy(center).sub(cam).normalize();
     rc.set(cam, _v);
+    rc.camera = camera;   // sprites (name tags) in the hit set need it to raycast
     rc.near = 0.05;
     rc.far = Math.max(0, dist - 0.15);
     const near = [];

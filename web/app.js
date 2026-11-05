@@ -3668,7 +3668,44 @@ window.craftBodies = () => {
       solidShare: mats.map(opaqueShare), transparent: mats.map((m) => !!m.transparent), alphaTest: mats.map((m) => m.alphaTest) });
   });
   rows.sort((a, b) => b.verts - a.verts);
-  const result = { self: selfLocalId, bakedTex: (() => { const t = avatarTexByFullId.get(selfAgentId) || avatarTexByFullId.get('self'); return t ? { head: String(t.head).slice(0, 8), upper: String(t.upper).slice(0, 8), lower: String(t.lower).slice(0, 8) } : null; })(), count: rows.length, rows };
+  // Anything else skinned near me: a stale copy of my avatar would be a second body.
+  const near = [];
+  const me = av.position;
+  scene.traverse((o) => {
+    if (!o.isSkinnedMesh) return;
+    for (let p = o; p; p = p.parent) if (p === av) return;
+    const b = o.skeleton && o.skeleton.bones[0];
+    if (b) b.getWorldPosition(v); else o.getWorldPosition(v);
+    const d = v.distanceTo(me);
+    if (d < 10) near.push({ distM: +d.toFixed(2), visible: o.visible, verts: o.geometry.attributes.position.count });
+  });
+  let avatarObjects = 0;
+  for (const st of objectState.values()) if (st && st.isAvatar) avatarObjects++;
+  // What I am wearing, and whether rigged assets really got skinned. A rigged asset drawn
+  // as a static prim stands still in its bind pose while the body animates through it.
+  const onSelf = (lid) => {
+    for (let id = lid, depth = 0; id && depth < 8; depth++) {
+      if (id === selfLocalId) return true;
+      id = objectState.get(id)?.parentId || 0;
+    }
+    return false;
+  };
+  const worn = [];
+  for (const [lid, st] of objectState) {
+    if (!st || st.isAvatar || !onSelf(lid)) continue;
+    const m = objectMeshes.get(lid);
+    if (!m) { worn.push({ lid, name: st.name || null, noMesh: true }); continue; }
+    const meshId = m.userData._meshId || null, md = meshId ? meshAssetCache.get(meshId) : null;
+    const mats = Array.isArray(m.material) ? m.material : (m.material ? [m.material] : []);
+    worn.push({ lid, ap: st.attachPoint || 0, name: st.name || null, shape: st.shape || null,
+      mesh: meshId ? meshId.slice(0, 8) : null, rigged: md ? !!md.skin : null, skinned: !!m.userData._riggedMesh,
+      host: !!riggedHostFor(lid), vis: m.visible, inSelf: (() => { for (let p = m; p; p = p.parent) if (p === av) return true; return false; })(),
+      scale: (st.scale || m.userData._scale || []).map((n) => +(+n).toFixed(2)), blend: mats.filter((x) => x && x.transparent).length, faces: mats.length });
+  }
+  const wornSummary = { total: worn.length, mesh: worn.filter((w) => w.mesh).length, rigged: worn.filter((w) => w.rigged).length,
+    skinned: worn.filter((w) => w.skinned).length, riggedNotSkinned: worn.filter((w) => w.rigged && !w.skinned).length,
+    notUnderAvatar: worn.filter((w) => w.inSelf === false).length, withBlend: worn.filter((w) => w.blend).length };
+  const result = { avatarObjects, nearSkinned: near, wornSummary, worn: worn.slice(0, 80), self: selfLocalId, bakedTex: (() => { const t = avatarTexByFullId.get(selfAgentId) || avatarTexByFullId.get('self'); return t ? { head: String(t.head).slice(0, 8), upper: String(t.upper).slice(0, 8), lower: String(t.lower).slice(0, 8) } : null; })(), count: rows.length, rows };
   console.log('[craftBodies]', JSON.stringify(result));
   return result;
 };

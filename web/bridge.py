@@ -623,6 +623,11 @@ MSG = {
     "ChatFromViewer": (FREQ_LOW, 80),
     "ChatFromSimulator": (FREQ_LOW, 139),
     "LoadURL": (FREQ_LOW, 194),           # llLoadURL from a script (e.g. after a touch)
+    "ScriptDialog": (FREQ_LOW, 190),      # llDialog / llTextBox
+    "ScriptDialogReply": (FREQ_LOW, 191),
+    "ScriptQuestion": (FREQ_LOW, 188),    # llRequestPermissions
+    "ScriptAnswerYes": (FREQ_LOW, 132),
+    "AlertMessage": (FREQ_LOW, 134),
     "PacketAck": (FREQ_LOW, 0xFFFB),      # "Fixed" 0xFFFFFFFB -> low freq, low 16 bits
     "StartPingCheck": (FREQ_HIGH, 1),
     "CompletePingCheck": (FREQ_HIGH, 2),
@@ -2814,6 +2819,12 @@ class Session:
                 self._handle_chat(data, pos)
             elif name == "LoadURL":
                 self._handle_load_url(data, pos)
+            elif name == "ScriptDialog":
+                self._handle_script_dialog(data, pos)
+            elif name == "ScriptQuestion":
+                self._handle_script_question(data, pos)
+            elif name == "AlertMessage":
+                self._handle_alert_message(data, pos)
             elif name == "AvatarAnimation":
                 self._handle_avatar_animation(data, pos)
             elif name in ("SoundTrigger", "AttachedSound", "AttachedSoundGainChange", "PreloadSound"):
@@ -2989,11 +3000,78 @@ class Session:
         val = data[pos:pos + n]
         return val, pos + n
 
+    @staticmethod
+    def _txt(b):
+        return b.rstrip(b"\x00").decode("utf-8", "replace")
+
+    def _handle_script_dialog(self, data, pos):
+        """llDialog / llTextBox: object, message, channel and the button labels."""
+        try:
+            object_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+            first, pos = self._read_variable(data, pos, 1)
+            last, pos = self._read_variable(data, pos, 1)
+            obj_name, pos = self._read_variable(data, pos, 1)
+            message, pos = self._read_variable(data, pos, 2)
+            channel = struct.unpack_from("<i", data, pos)[0]; pos += 4
+            pos += 16  # ImageID
+            count = data[pos]; pos += 1
+            buttons = []
+            for _ in range(count):
+                label, pos = self._read_variable(data, pos, 1)
+                buttons.append(self._txt(label))
+        except Exception as e:
+            _log(f"ScriptDialog parse failed: {e}")
+            return
+        owner = (self._txt(first) + " " + self._txt(last)).strip()
+        textbox = buttons == ["!!llTextBox!!"]
+        _log(f"script dialog obj={self._txt(obj_name)} ch={channel} buttons={len(buttons)} textbox={textbox}")
+        asyncio.ensure_future(self.to_browser({
+            "type": "script_dialog", "objectId": object_id, "name": self._txt(obj_name), "owner": owner,
+            "message": self._txt(message), "channel": channel, "buttons": buttons, "textbox": textbox}))
+
+    def _handle_script_question(self, data, pos):
+        """llRequestPermissions: ask the user which of the requested permissions to grant."""
+        try:
+            task_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+            item_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16
+            obj_name, pos = self._read_variable(data, pos, 1)
+            owner, pos = self._read_variable(data, pos, 1)
+            questions = struct.unpack_from("<i", data, pos)[0]
+        except Exception as e:
+            _log(f"ScriptQuestion parse failed: {e}")
+            return
+        _log(f"script question obj={self._txt(obj_name)} mask={questions:#x}")
+        asyncio.ensure_future(self.to_browser({
+            "type": "script_question", "taskId": task_id, "itemId": item_id, "name": self._txt(obj_name),
+            "owner": self._txt(owner), "questions": questions}))
+
+    def _handle_alert_message(self, data, pos):
+        try:
+            message, pos = self._read_variable(data, pos, 1)
+        except Exception:
+            return
+        text = self._txt(message)
+        _log(f"alert: {text[:120]}")
+        asyncio.ensure_future(self.to_browser({"type": "alert", "message": text}))
+
+    async def send_script_dialog_reply(self, object_id, channel, index, label):
+        agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body = agent + uuid_to_bytes(object_id) + struct.pack("<ii", int(channel), int(index))
+        body += variable_field(str(label).encode("utf-8") + b"\x00", 1)
+        _log(f"script dialog reply ch={channel} idx={index} label={str(label)[:40]!r}")
+        await self.send("ScriptDialogReply", body, reliable=True)
+
+    async def send_script_answer(self, task_id, item_id, questions):
+        agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body = agent + uuid_to_bytes(task_id) + uuid_to_bytes(item_id) + struct.pack("<i", int(questions))
+        _log(f"script answer mask={int(questions):#x}")
+        await self.send("ScriptAnswerYes", body, reliable=True)
+
     def _handle_load_url(self, data, pos):
         """llLoadURL: the script offers a page. The browser asks the user before opening it."""
         try:
             obj_name, pos = self._read_variable(data, pos, 1)
-            pos += 16 + 1  # OwnerID, OwnerIsGroup
+            pos += 16 + 16 + 1  # ObjectID, OwnerID, OwnerIsGroup
             message, pos = self._read_variable(data, pos, 1)
             url, pos = self._read_variable(data, pos, 1)
         except Exception as e:
@@ -7908,6 +7986,10 @@ async def dispatch(session: Session, cmd: dict):
     elif t == "touch":
         _log(f"dispatch touch {cmd.get('localId')}")
         await session.send_touch(int(cmd["localId"]))
+    elif t == "script_dialog_reply":
+        await session.send_script_dialog_reply(cmd["objectId"], cmd.get("channel", 0), cmd.get("index", 0), cmd.get("label", ""))
+    elif t == "script_answer":
+        await session.send_script_answer(cmd["taskId"], cmd["itemId"], cmd.get("questions", 0))
     elif t == "sit":
         _log(f"dispatch sit {cmd.get('fullId')}")
         await session.send_sit(cmd["fullId"])

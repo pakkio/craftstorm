@@ -19,6 +19,7 @@ import { VoiceClient } from './voice/voice_client.js';
 import { parseChatCommand } from './input/chat_commands.js';
 import { createTouchControls, wantsTouchUI, LOOK_RATE } from './input/touch_controls.js';
 import { createImPanel } from './ui/im_panel.js';
+import { createScriptDialogs } from './ui/script_dialogs.js';
 import { createObjectRegistry } from './scene/object_registry.js';
 import { sculptGridResolution } from './assets/sculpt_grid.js';
 import { sculptGridPositions, computeIndexedNormals, boundingSphereOfPositions } from './assets/sculpt_build.js';
@@ -7387,6 +7388,12 @@ function connectBridge() {
   return bridge.connect(url).then(() => console.log('[craftstorm] websocket connected'));
 }
 
+// llDialog / llTextBox / llRequestPermissions / llLoadURL / alerts (ui/script_dialogs.js)
+let _scriptDialogs = null;
+function scriptDialogs() {
+  return _scriptDialogs || (_scriptDialogs = createScriptDialogs({ send, notify: (t) => { try { addChatLine('System', t); } catch {} } }));
+}
+
 function send(obj) {
   bridge.send(obj);
 }
@@ -8424,30 +8431,10 @@ function handleBridgeMessage(msg) {
       currentParcelName = msg.name || '';
       refreshAudioPanel();
       break;
-    case 'load_url': {
-      // llLoadURL from a script: never opened on its own; the user decides.
-      if (!msg.url || !/^https?:\/\//i.test(msg.url)) break;
-      document.getElementById('load-url-bar')?.remove();
-      const bar = document.createElement('div');
-      bar.id = 'load-url-bar';
-      Object.assign(bar.style, { position: 'fixed', left: '50%', bottom: '90px', transform: 'translateX(-50%)', zIndex: '100001',
-        maxWidth: 'min(90vw, 560px)', padding: '12px 16px', borderRadius: '10px', background: 'rgba(20,24,32,0.94)',
-        color: '#e8eef8', font: '14px system-ui, sans-serif', boxShadow: '0 6px 24px rgba(0,0,0,0.5)' });
-      const t = document.createElement('div');
-      t.textContent = (msg.name ? msg.name + ': ' : '') + (msg.message || 'Open this page?');
-      const u = document.createElement('div');
-      Object.assign(u.style, { margin: '6px 0 10px', color: '#9fd0ff', wordBreak: 'break-all', fontSize: '12px' });
-      u.textContent = msg.url;
-      const open = document.createElement('button'); open.textContent = 'Open page';
-      const no = document.createElement('button'); no.textContent = 'Not now';
-      for (const b of [open, no]) Object.assign(b.style, { marginRight: '8px', padding: '6px 14px', borderRadius: '6px', border: '0', cursor: 'pointer' });
-      open.onclick = () => { window.open(msg.url, '_blank', 'noopener'); bar.remove(); };
-      no.onclick = () => bar.remove();
-      bar.append(t, u, open, no);
-      document.body.appendChild(bar);
-      setTimeout(() => bar.remove(), 60000);
-      break;
-    }
+    case 'load_url': scriptDialogs().loadUrl(msg); break;
+    case 'script_dialog': scriptDialogs().scriptDialog(msg); break;
+    case 'script_question': scriptDialogs().scriptQuestion(msg); break;
+    case 'alert': scriptDialogs().alert(msg); break;
     case 'chat': {
       const dName = (msg.sourceId && displayNames.get(msg.sourceId)) || msg.from;
       addChatLine(dName, msg.message);

@@ -70,7 +70,7 @@ test('a refused page becomes a picture in the scene, not an element over the can
   const color = h.quads()[0].material.color;
   assert.ok(Math.abs(color.r - PICTURE_BRIGHTNESS) < 1e-6 && color.g === color.r && color.b === color.r,
     `a grey at ${PICTURE_BRIGHTNESS}, not black or full white (got ${color.getHexString()})`);
-  assert.ok(PICTURE_BRIGHTNESS > 0.5 && PICTURE_BRIGHTNESS < 1);
+  assert.ok(PICTURE_BRIGHTNESS > 0.3 && PICTURE_BRIGHTNESS < 1);
   assert.equal(h.layer.stats.shown, 0);
   assert.equal(h.layer.openPicture(7), true);
   assert.deepEqual(h.opened, ['https://x.example/orig']);

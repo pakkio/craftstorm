@@ -237,6 +237,7 @@ sun.shadow.camera.right = 300;
 sun.shadow.camera.top = 300;
 sun.shadow.camera.bottom = -300;
 sun.shadow.bias = -0.0005;
+sun.shadow.normalBias = 0.05;   // double-sided skinned avatars self-shadowed into near-black without it
 scene.add(sun);
 // Severe-rescue shadow state (see updateShedLevel): toggling the light's
 // shadow flag lets three re-key its programs once (one hitch), then every

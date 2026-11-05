@@ -2814,6 +2814,20 @@ function liftAvatarMaterial(m) {
   return m;
 }
 
+// Worn attachments are ordinary prim materials (cached, shared) attached after the
+// avatar is built, so no single construction path sees them all. Sweep every
+// avatar's subtree a couple of times a second instead.
+function liftAvatarTrees() {
+  const lift = (root) => { if (!root) return; root.traverse((o) => {
+    if (!o.material) return;
+    for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
+      if (m && m.isMeshStandardMaterial) liftAvatarMaterial(m);
+    }
+  }); };
+  try { lift(selfAvatarMesh); } catch {}
+  try { for (const m of avatarMeshByFullId.values()) lift(m); } catch {}
+}
+
 function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
   const group = new THREE.Group();
   sex = (sex || 'U').toUpperCase();
@@ -12972,6 +12986,7 @@ function animate() {
     // refresh rate -- the LOD lever -- once they're far enough that a choppier
     // walk cycle won't be noticed.
     frameCount++;
+    if (frameCount % 30 === 0) liftAvatarTrees();
     // One-time migration for sessions that loaded before these sets existed:
     // a single O(n) scan, then O(avatars)/O(flexibles) forever after.
     if (!window._memberSetsMigrated) {

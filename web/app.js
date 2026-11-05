@@ -2798,7 +2798,7 @@ function getDefaultAvatarTexture(type, sex = 'U') {
 // own shadow and mostly face away from the sun. Add a fraction of the albedo
 // as emission (a flat fill, following the map) to every avatar body and
 // worn-rig material.
-const AVATAR_FILL = 1.5;
+const AVATAR_FILL = 2.2;
 function liftAvatarMaterial(m) {
   if (!m || m.userData._avatarLift) return m;
   m.userData._avatarLift = true;
@@ -10241,10 +10241,14 @@ window.addEventListener('mouseup', (e) => {
     raycaster.setFromCamera(mouseUV, camera);
     raycaster.far = 200;
     const ph = mediaLayer.pictureHit(raycaster);
+    let solidDist = null;
     if (ph) {
       const solid = raycaster.intersectObjects(pickRoots, true)[0];
-      if (!solid || ph.distance <= solid.distance + 0.1) pictureOpened = mediaLayer.openPicture(ph.lid);
+      solidDist = solid ? solid.distance : null;
+      // 0.5 m: a wall or frame sitting a few cm proud of the screen must not eat the click.
+      if (!solid || ph.distance <= solid.distance + 0.5) pictureOpened = mediaLayer.openPicture(ph.lid);
     }
+    console.info('[media] click: picture', ph ? ph.distance.toFixed(2) + 'm' : 'none', 'solid', solidDist == null ? 'none' : solidDist.toFixed(2) + 'm', pictureOpened ? '-> opened' : '');
   }
   if (!pictureOpened && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
     if (e.button === 0) mediaLayer.openPicture(selectedLocalId);

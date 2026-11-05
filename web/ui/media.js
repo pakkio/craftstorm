@@ -140,10 +140,14 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     Object.assign(img.style, { maxWidth: '100vw', maxHeight: '100vh', objectFit: 'contain', background: '#fff' });
     const link = document.createElement('a');
     link.href = pageUrl; link.target = '_blank'; link.rel = 'noopener';
-    link.textContent = 'Open page ↗';
+    link.textContent = 'Click the page to open it ↗';
     Object.assign(link.style, { position: 'absolute', top: '12px', right: '16px', padding: '6px 12px', borderRadius: '6px',
       background: 'rgba(20,24,32,0.85)', color: '#9fd0ff', font: '14px system-ui, sans-serif', textDecoration: 'none', cursor: 'pointer' });
     link.addEventListener('click', (e) => e.stopPropagation());
+    // The picture itself opens the real page (a normal, interactive tab: the site
+    // refuses to be framed, so it cannot run inside the viewer); the dark margin closes.
+    img.style.cursor = 'pointer';
+    img.addEventListener('click', (e) => { e.stopPropagation(); window.open(pageUrl, '_blank', 'noopener'); });
     el.addEventListener('click', closeLightbox);
     const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); closeLightbox(); } };
     window.addEventListener('keydown', onKey, true);

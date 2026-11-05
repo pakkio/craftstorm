@@ -3612,12 +3612,19 @@ window.craftMovers = (n = 8) => {
 // told apart: position against the camera, pelvis and head against the avatar
 // root, parts switching visibility, textures being swapped or re-uploaded.
 // Jitter = RMS of the second difference, in mm (smooth motion is near 0).
+const frameStampNow = () => performance.now();
 window.craftJitter = (secs = 5) => new Promise((resolve) => {
   const series = { relY: [], relXZ: [], pelvisY: [], headY: [], yaw: [], t: [] };
   const dts = [];
   const flips = new Map(), maps = new Map();
   let visFlips = 0, mapSwaps = 0, reuploads = 0, last = null, lastT = 0, frames = 0;
   const seenVis = new Map(), seenMat = new Map();
+  // Per-joint, in the avatar's own frame: does the skeleton itself shake?
+  const boneTrack = new Map();       // name -> [x, y, z, ...] per frame
+  const boneScale = new Map(), boneScaleChanges = new Map();
+  const topContributor = new Map(), contributorFlips = new Map();
+  let lastBodyMatrix = null, bodyMoves = 0;
+  const _bw = new THREE.Vector3();
   const v = new THREE.Vector3(), w = new THREE.Vector3();
   const label = (o) => (o.userData && o.userData._localId != null) ? String(o.userData._localId) : (o.type + ':' + o.id);
   // The console has the keyboard while the command is typed, so nobody can be
@@ -3649,6 +3656,35 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
       for (const [key, name] of [['pelvisY', 'mPelvis'], ['headY', 'mHead']]) {
         const b = bones.get(name);
         if (b && last) { b.getWorldPosition(w); series[key].push(w.y - av.position.y); }
+      }
+      if (last) {
+        for (const [name, b] of bones) {
+          if (!/^m[A-Z]/.test(name)) continue;
+          _bw.setFromMatrixPosition(b.matrixWorld);
+          av.worldToLocal(_bw);
+          let a = boneTrack.get(name);
+          if (!a) boneTrack.set(name, a = []);
+          a.push(_bw.x, _bw.y, _bw.z);
+          const sc = b.scale.x + ',' + b.scale.y + ',' + b.scale.z, was = boneScale.get(name);
+          if (was !== undefined && was !== sc) boneScaleChanges.set(name, (boneScaleChanges.get(name) || 0) + 1);
+          boneScale.set(name, sc);
+        }
+        const body = bones.get('mPelvis')?.parent;
+        if (body) {
+          const k = body.matrix.elements.join(',');
+          if (lastBodyMatrix !== null && lastBodyMatrix !== k) bodyMoves++;
+          lastBodyMatrix = k;
+        }
+        const st = objectState.get(selfLocalId);
+        const target = findAnimTargetForLid(selfLocalId, st && st.fullId);
+        if (target) {
+          for (const joint of target.union || []) {
+            const top = jointContributors(target, joint, frameStampNow())[0];
+            const id = top ? top.id : null, prev = topContributor.get(joint);
+            if (prev !== undefined && prev !== id) contributorFlips.set(joint, (contributorFlips.get(joint) || 0) + 1);
+            topContributor.set(joint, id);
+          }
+        }
       }
       last = true; lastT = t;
       av.traverse((o) => {
@@ -3691,7 +3727,34 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
     };
     const sorted = [...dts].sort((x, y) => x - y);
     const top = (m) => [...m.entries()].sort((x, y) => y[1] - x[1]).slice(0, 8);
-    const result = { frames, walkedSecs: +((t - t0) / 1000).toFixed(1), mode: selfRunning ? 'run' : 'walk', fps: +(dts.length / (dts.reduce((s, d) => s + d, 0) / 1000 || 1)).toFixed(1),
+    // Residual of each joint from the line through its neighbours at real times. Smooth
+    // motion, however curved, keeps the residual pointing the same way from frame to frame;
+    // shaking flips it. altFrac is the share of frames where it flips (shaking is near 0.5+).
+    const boneRows = [];
+    for (const [name, a] of boneTrack) {
+      let sum = 0, max = 0, n = 0, flips = 0, pair = 0, px = 0, py = 0, pz = 0, have = false;
+      const frames3 = a.length / 3;
+      for (let i = 1; i < frames3 - 1 && i + 1 < series.t.length; i++) {
+        const span = series.t[i + 1] - series.t[i - 1];
+        if (!(span > 0)) continue;
+        const u = (series.t[i] - series.t[i - 1]) / span;
+        const ex = a[i * 3] - (a[i * 3 - 3] + (a[i * 3 + 3] - a[i * 3 - 3]) * u);
+        const ey = a[i * 3 + 1] - (a[i * 3 - 2] + (a[i * 3 + 4] - a[i * 3 - 2]) * u);
+        const ez = a[i * 3 + 2] - (a[i * 3 - 1] + (a[i * 3 + 5] - a[i * 3 - 1]) * u);
+        const m = Math.hypot(ex, ey, ez);
+        sum += m * m; max = Math.max(max, m); n++;
+        if (have) { pair++; if (ex * px + ey * py + ez * pz < 0) flips++; }
+        px = ex; py = ey; pz = ez; have = true;
+      }
+      if (n) boneRows.push({ name, rmsMm: +(Math.sqrt(sum / n) * 1000).toFixed(2), maxMm: +(max * 1000).toFixed(1), altFrac: pair ? +(flips / pair).toFixed(2) : 0 });
+    }
+    const shakiest = [...boneRows].sort((x, y) => (y.rmsMm * y.altFrac) - (x.rmsMm * x.altFrac)).slice(0, 10);
+    const stNow = objectState.get(selfLocalId);
+    const targetNow = findAnimTargetForLid(selfLocalId, stNow && stNow.fullId);
+    const tracks = targetNow ? [...targetNow.tracks.entries()].map(([id, tr]) => ({ id: String(id).slice(0, 8),
+      pr: tr.clip ? tr.clip.priority : null, dur: tr.clip ? +(+tr.clip.duration).toFixed(2) : null, loop: tr.clip ? !!tr.clip.loop : null,
+      joints: tr.clip && tr.clip.joints ? Object.keys(tr.clip.joints).length : 0 })) : [];
+    const result = { shakiest, boneScaleChanges: top(boneScaleChanges), contributorFlips: top(contributorFlips), bodyMoves, tracks, frames, walkedSecs: +((t - t0) / 1000).toFixed(1), mode: selfRunning ? 'run' : 'walk', fps: +(dts.length / (dts.reduce((s, d) => s + d, 0) / 1000 || 1)).toFixed(1),
       frameMs: { p50: +(sorted[sorted.length >> 1] || 0).toFixed(1), p99: +(sorted[Math.floor(sorted.length * 0.99)] || 0).toFixed(1) },
       avatarVsCameraY: jitter(series.relY), avatarVsCameraXZ: jitter(series.relXZ), pelvisVsRootY: jitter(series.pelvisY), headVsRootY: jitter(series.headY),
       yawMilliRad: jitter(series.yaw), visFlips, mapSwaps, reuploads, topVisFlips: top(flips), topTextureChanges: top(maps), anims: animTargets.size };

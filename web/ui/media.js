@@ -130,7 +130,7 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     lightbox.el.remove();
     lightbox = null;
   }
-  function showFull(src, pageUrl) {
+  function showFull(src, pageUrl, onClick) {
     closeLightbox();
     const armedAt = Date.now() + 400;
     const el = document.createElement('div');
@@ -147,8 +147,13 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     link.addEventListener('click', (e) => e.stopPropagation());
     // The picture itself opens the real page (a normal, interactive tab: the site
     // refuses to be framed, so it cannot run inside the viewer); the dark margin closes.
-    img.style.cursor = pageUrl ? 'pointer' : 'zoom-out';
-    img.addEventListener('click', (e) => { e.stopPropagation(); if (pageUrl && Date.now() >= armedAt) window.open(pageUrl, '_blank', 'noopener'); });
+    img.style.cursor = (pageUrl || onClick) ? 'pointer' : 'zoom-out';
+    img.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (Date.now() < armedAt) return;
+      if (onClick) { closeLightbox(); onClick(); }          // a panel: the click is a touch on the prim
+      else if (pageUrl) window.open(pageUrl, '_blank', 'noopener');
+    });
     // Ignore clicks for a moment: the click that opened this must not close it again.
     el.addEventListener('click', () => { if (Date.now() >= armedAt) closeLightbox(); });
     const onKey = (e) => { if (e.key === 'Escape' || e.code === 'Escape') { e.stopPropagation(); e.preventDefault(); closeLightbox(); } };
@@ -412,7 +417,7 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
       for (const [key, p] of pictures) dropPicture(key, p);
     },
     // Show an already-loaded texture (a panel / poster in the world) full screen.
-    viewTexture(texture) {
+    viewTexture(texture, onClick) {
       const img = texture && texture.image;
       const w = img && (img.width || img.naturalWidth), h = img && (img.height || img.naturalHeight);
       if (!w || !h || w < 2) return false;
@@ -438,7 +443,7 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
         ctx.fillRect(0, 0, Wo, Ho);
       } catch { return false; }
       Object.assign(c.style, { maxWidth: '100vw', maxHeight: '100vh', objectFit: 'contain', background: '#fff' });
-      showFull(c, null);
+      showFull(c, null, onClick);
       return true;
     },
     // Console diagnosis for a click that finds no picture.

@@ -10273,7 +10273,11 @@ window.addEventListener('mouseup', (e) => {
           const d = [...sc].map(Math.abs).sort((x, y) => x - y);
           const mats = o.userData._realMaterial || o.material;
           const mat = Array.isArray(mats) ? mats[hit.face ? hit.face.materialIndex : 0] : mats;
-          if (d[0] <= 0.4 && d[1] >= 0.7 && mat && mat.map) mediaLayer.viewTexture(mat.map);
+          if (d[0] <= 0.4 && d[1] >= 0.7 && mat && mat.map) {
+            const panelLid = o.userData._localId;
+            // Clicking the picture in the full-screen view touches the panel, like clicking it in-world.
+            mediaLayer.viewTexture(mat.map, panelLid != null ? () => touchObject(panelLid) : null);
+          }
         }
       }
     } catch (err) { console.info('[media] panel view failed', err); }

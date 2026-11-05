@@ -2798,7 +2798,7 @@ function getDefaultAvatarTexture(type, sex = 'U') {
 // own shadow and mostly face away from the sun. Add a fraction of the albedo
 // as emission (a flat fill, following the map) to every avatar body and
 // worn-rig material.
-const AVATAR_FILL = 0.9;
+const AVATAR_FILL = 1.5;
 function liftAvatarMaterial(m) {
   if (!m || m.userData._avatarLift) return m;
   m.userData._avatarLift = true;

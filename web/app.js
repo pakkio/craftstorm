@@ -3731,6 +3731,10 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
   const boneScale = new Map(), boneScaleChanges = new Map();
   const topContributor = new Map(), contributorFlips = new Map();
   let lastBodyMatrix = null, bodyMoves = 0;
+  // Worn prims are rigid: nothing should rewrite their local transform or swap their shape.
+  const seenGeo = new Map(), seenLocal = new Map();
+  const geoSwapBy = new Map(), localMoveBy = new Map(), frameHist = new Map();
+  let geoSwaps = 0, localMoves = 0;
   const _bw = new THREE.Vector3();
   const v = new THREE.Vector3(), w = new THREE.Vector3();
   const label = (o) => (o.userData && o.userData._localId != null) ? String(o.userData._localId) : (o.type + ':' + o.id);
@@ -3759,6 +3763,8 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
         series.relXZ.push(Math.hypot(rel.x, rel.z));
         series.yaw.push(av.rotation.y);
         dts.push(t - lastT);
+        const bucket = Math.round(t - lastT);
+        frameHist.set(bucket, (frameHist.get(bucket) || 0) + 1);
       }
       for (const [key, name] of [['pelvisY', 'mPelvis'], ['headY', 'mHead']]) {
         const b = bones.get(name);
@@ -3798,6 +3804,17 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
         const was = seenVis.get(o);
         if (was !== undefined && was !== o.visible) { visFlips++; flips.set(label(o), (flips.get(label(o)) || 0) + 1); }
         seenVis.set(o, o.visible);
+        if (o.userData && o.userData._localId != null) {
+          const k = o.position.x + ',' + o.position.y + ',' + o.position.z + ',' + o.quaternion.x + ',' + o.quaternion.y + ',' + o.quaternion.z + ',' + o.scale.x;
+          const was2 = seenLocal.get(o);
+          if (was2 !== undefined && was2 !== k) { localMoves++; localMoveBy.set(label(o), (localMoveBy.get(label(o)) || 0) + 1); }
+          seenLocal.set(o, k);
+        }
+        if (o.geometry) {
+          const was3 = seenGeo.get(o);
+          if (was3 !== undefined && was3 !== o.geometry) { geoSwaps++; geoSwapBy.set(label(o), (geoSwapBy.get(label(o)) || 0) + 1); }
+          seenGeo.set(o, o.geometry);
+        }
         if (!o.material) return;
         for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
           if (!m) continue;
@@ -3861,7 +3878,8 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
     const tracks = targetNow ? [...targetNow.tracks.entries()].map(([id, tr]) => ({ id: String(id).slice(0, 8),
       pr: tr.clip ? tr.clip.priority : null, dur: tr.clip ? +(+tr.clip.duration).toFixed(2) : null, loop: tr.clip ? !!tr.clip.loop : null,
       joints: tr.clip && tr.clip.joints ? Object.keys(tr.clip.joints).length : 0 })) : [];
-    const result = { shakiest, boneScaleChanges: top(boneScaleChanges), contributorFlips: top(contributorFlips), bodyMoves, tracks, frames, walkedSecs: +((t - t0) / 1000).toFixed(1), mode: selfRunning ? 'run' : 'walk', fps: +(dts.length / (dts.reduce((s, d) => s + d, 0) / 1000 || 1)).toFixed(1),
+    const result = { geoSwaps, topGeoSwaps: top(geoSwapBy), localMoves, topLocalMoves: top(localMoveBy),
+      frameMsHistogram: [...frameHist.entries()].sort((x, y) => y[1] - x[1]).slice(0, 8), shakiest, boneScaleChanges: top(boneScaleChanges), contributorFlips: top(contributorFlips), bodyMoves, tracks, frames, walkedSecs: +((t - t0) / 1000).toFixed(1), mode: selfRunning ? 'run' : 'walk', fps: +(dts.length / (dts.reduce((s, d) => s + d, 0) / 1000 || 1)).toFixed(1),
       frameMs: { p50: +(sorted[sorted.length >> 1] || 0).toFixed(1), p99: +(sorted[Math.floor(sorted.length * 0.99)] || 0).toFixed(1) },
       avatarVsCameraY: jitter(series.relY), avatarVsCameraXZ: jitter(series.relXZ), pelvisVsRootY: jitter(series.pelvisY), headVsRootY: jitter(series.headY),
       yawMilliRad: jitter(series.yaw), visFlips, mapSwaps, reuploads, topVisFlips: top(flips), topTextureChanges: top(maps), anims: animTargets.size };

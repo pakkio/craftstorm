@@ -122,3 +122,16 @@ test('moving out of range or removing the prim frees the picture', () => {
   h.layer.remove(7);
   assert.equal(h.quads().length, 0);
 });
+
+test('pictureHit finds the picture under the ray, not the prim behind it', () => {
+  const h = harness();
+  h.layer.setFaces(7, [refused()]);
+  h.tick();
+  h.requests[0].done(new THREE.Texture());
+  const rc = new THREE.Raycaster();
+  rc.set(new THREE.Vector3(0.5, 0.5, 5), new THREE.Vector3(0, 0, -1));
+  const hit = h.layer.pictureHit(rc);
+  assert.ok(hit && hit.lid === 7 && hit.distance > 4 && hit.distance < 5.1);
+  rc.set(new THREE.Vector3(5, 5, 5), new THREE.Vector3(0, 0, -1));
+  assert.equal(h.layer.pictureHit(rc), null, 'a ray that misses the picture hits nothing');
+});

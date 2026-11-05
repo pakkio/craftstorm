@@ -10234,7 +10234,19 @@ window.addEventListener('mouseup', (e) => {
       && selectedLocalId == null && loggedIn && !mouseDownWasLocked) {
     teleportToCursor(false, e);
   }
-  if (!altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
+  // A click straight on a web picture (MOAP snapshot) shows it full screen,
+  // provided nothing solid is in front of it.
+  let pictureOpened = false;
+  if (e.button === 0 && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && loggedIn) {
+    raycaster.setFromCamera(mouseUV, camera);
+    raycaster.far = 200;
+    const ph = mediaLayer.pictureHit(raycaster);
+    if (ph) {
+      const solid = raycaster.intersectObjects(pickRoots, true)[0];
+      if (!solid || ph.distance <= solid.distance + 0.1) pictureOpened = mediaLayer.openPicture(ph.lid);
+    }
+  }
+  if (!pictureOpened && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
     if (e.button === 0) mediaLayer.openPicture(selectedLocalId);
     raycaster.setFromCamera(mouseUV, camera);
     raycaster.far = TOUCH_RANGE;

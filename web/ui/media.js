@@ -402,6 +402,23 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
       active.clear();
       for (const [key, p] of pictures) dropPicture(key, p);
     },
+    // Nearest visible picture under a ready raycaster: {distance, lid} or null.
+    // The quad sits just off the prim's face and is not in the pick roots, so
+    // the selection (which is what openPicture goes by) can land on whatever
+    // is behind it; this lets a click on the picture itself win.
+    pictureHit(raycaster) {
+      // The quads opt out of ordinary picking (mesh.raycast is a no-op), so test
+      // them with the real Mesh raycast here.
+      let best = null;
+      for (const pic of pictures.values()) {
+        if (!pic.mesh || !pic.mesh.visible || !pic.texture) continue;
+        pic.mesh.updateMatrixWorld();
+        const out = [];
+        THREE.Mesh.prototype.raycast.call(pic.mesh, raycaster, out);
+        if (out.length && (!best || out[0].distance < best.distance)) best = { distance: out[0].distance, lid: pic.lid };
+      }
+      return best;
+    },
     // A click on a prim showing a picture opens the real page. True if it did.
     openPicture(lid) {
       for (const p of pictures.values()) {

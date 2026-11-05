@@ -40,9 +40,34 @@ export function clipTime(clip, t) {
 const _qa = new THREE.Quaternion();
 const _qb = new THREE.Quaternion();
 
-function sampleRotTrack(keys, t, out) {
+// Exported .anim files have no key at t=0 (the stock walk starts at 0.067 s), so a
+// looping clip had a gap: the pose jumped from the last key to the first at the wrap,
+// up to 17 degrees at the ankle in one frame, then held still until the first key's
+// time. That is a visible twitch every loop. Cross the gap by interpolating last ->
+// first. Returns the fraction across the gap, or -1 when t is not in one.
+export function loopSeamU(clip, keys, t) {
+  if (!clip || !clip.loop || keys.length < 2) return -1;
+  const lo = +clip.loopIn || 0, hi = +clip.loopOut || +clip.duration || 0;
+  const first = keys[0][0], last = keys[keys.length - 1][0];
+  if (!(hi > lo) || first < lo || last > hi) return -1;
+  const gap = (hi - last) + (first - lo);
+  if (gap <= 1e-6) return -1;
+  if (t >= lo && t < first) return ((hi - last) + (t - lo)) / gap;
+  if (t > last && t <= hi) return (t - last) / gap;
+  return -1;
+}
+
+function sampleRotTrack(keys, t, out, clip) {
   // keys: [[time, x, y, z, w], ...] sorted ascending.
   if (!keys.length) return null;
+  const seam = loopSeamU(clip, keys, t);
+  if (seam >= 0) {
+    slQuatToThree(keys[keys.length - 1].slice(1), _qa);
+    slQuatToThree(keys[0].slice(1), _qb);
+    out = out || new THREE.Quaternion();
+    out.copy(_qa).slerp(_qb, seam);
+    return out.normalize();
+  }
   if (t <= keys[0][0] || keys.length === 1) {
     return slQuatToThree(keys[0].slice(1), out);
   }
@@ -64,8 +89,19 @@ function sampleRotTrack(keys, t, out) {
   return out.normalize();
 }
 
-function samplePosTrack(keys, t, out) {
+function samplePosTrack(keys, t, out, clip) {
   if (!keys.length) return null;
+  const seam = loopSeamU(clip, keys, t);
+  if (seam >= 0) {
+    const a = keys[keys.length - 1], b = keys[0];
+    out = (out && out.isVector3) ? out : new THREE.Vector3();
+    out.set(
+      a[1] + (b[1] - a[1]) * seam,
+      a[3] + (b[3] - a[3]) * seam,
+      -(a[2] + (b[2] - a[2]) * seam)
+    );
+    return out;
+  }
   if (t <= keys[0][0] || keys.length === 1) {
     return slPosToThree(keys[0].slice(1), out);
   }
@@ -97,10 +133,10 @@ export function sampleJoint(clip, joint, t, out) {
   if (!track) return out;
   const tc = clipTime(clip, t);
   out.q = (track.r && track.r.length)
-    ? sampleRotTrack(track.r, tc, out.q && out.q.isQuaternion ? out.q : undefined)
+    ? sampleRotTrack(track.r, tc, out.q && out.q.isQuaternion ? out.q : undefined, clip)
     : null;
   out.p = (track.p && track.p.length)
-    ? samplePosTrack(track.p, tc, out.p && out.p.isVector3 ? out.p : undefined)
+    ? samplePosTrack(track.p, tc, out.p && out.p.isVector3 ? out.p : undefined, clip)
     : null;
   return out;
 }

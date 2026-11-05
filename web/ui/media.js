@@ -149,9 +149,12 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     img.style.cursor = 'pointer';
     img.addEventListener('click', (e) => { e.stopPropagation(); window.open(pageUrl, '_blank', 'noopener'); });
     el.addEventListener('click', closeLightbox);
-    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); closeLightbox(); } };
+    const onKey = (e) => { if (e.key === 'Escape' || e.code === 'Escape') { e.stopPropagation(); e.preventDefault(); closeLightbox(); } };
     window.addEventListener('keydown', onKey, true);
     el.append(img, link);
+    // With the mouse captured (look mode) the browser eats the first Escape to release
+    // it, so Escape would never reach us: release it ourselves.
+    try { document.exitPointerLock && document.exitPointerLock(); } catch {}
     document.body.appendChild(el);
     lightbox = { el, onKey };
   }

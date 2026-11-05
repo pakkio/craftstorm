@@ -46,7 +46,9 @@ import posixpath
 import socket
 import ssl
 import struct
+import re
 import urllib.parse
+import urllib.request
 import uuid as uuidlib
 import xml.etree.ElementTree as ET
 import xml.sax.saxutils as saxutils
@@ -1171,6 +1173,12 @@ class Session:
         self.voice_signaling_url = None
         self.sim_features_url = None
         self.sim_features = None
+        # Media on a prim (web pages on faces): ObjectMedia cap, last media
+        # version seen per localId, and the viewer page's host (for framing checks).
+        self.object_media_url = None
+        self._media_versions = {}
+        self._media_sem = asyncio.Semaphore(2)
+        self.page_host = ""
         self.fetch_inventory_url = None
         self.viewer_asset_url = None
         self.update_nc_agent_url = None
@@ -1417,7 +1425,9 @@ class Session:
                    # What the region supports (mesh, WebRTC voice, physics
                    # shapes, ...). Read once after the seed reply and passed to
                    # the browser as a `sim_features` message.
-                   "SimulatorFeatures")
+                   "SimulatorFeatures",
+                   # Media on a prim: per-face web page URLs (GET verb).
+                   "ObjectMedia")
 
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
@@ -1456,6 +1466,65 @@ class Session:
         finally:
             conn.close()
         return _llsd_to_jsonable(llsd.parse(raw))
+
+    # --- Media on a prim -------------------------------------------------
+    def _note_object_media(self, obj):
+        """Fetch an object's per-face media when its MediaURL version changes.
+
+        MediaURL in an object update is only a version stamp ("x-mv:..."); the
+        URLs come from the ObjectMedia capability. Fetched once per version, at
+        most two at a time; replayed from the caps handler for objects that
+        arrived before the capability was known.
+        """
+        lid = obj["localId"]
+        fid = obj.get("fullId")
+        version = obj.get("mediaUrl")
+        if not fid or not version or self._media_versions.get(lid) == version:
+            return
+        self._media_versions[lid] = version
+        if self.object_media_url:
+            asyncio.ensure_future(self._fetch_object_media(lid, fid, version))
+
+    def _object_media_blocking(self, fid):
+        body = ('<?xml version="1.0" encoding="UTF-8"?><llsd><map>'
+                '<key>verb</key><string>GET</string>'
+                f'<key>object_id</key><uuid>{fid}</uuid></map></llsd>').encode()
+        parsed = urllib.parse.urlsplit(self.object_media_url)
+        conn = _make_cap_conn(parsed)
+        try:
+            conn.request("POST", _cap_path(parsed), body=body,
+                         headers={"Content-Type": "application/llsd+xml", "Accept": "application/llsd+xml"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+        finally:
+            conn.close()
+        return _llsd_to_jsonable(llsd.parse(raw))
+
+    async def _fetch_object_media(self, lid, fid, version):
+        loop = asyncio.get_event_loop()
+        async with self._media_sem:
+            try:
+                data = await loop.run_in_executor(None, self._object_media_blocking, fid)
+            except Exception as e:
+                _log(f"ObjectMedia {fid}: {e}")
+                return
+            if self._media_versions.get(lid) != version:
+                return  # superseded by a newer version while we waited
+            faces = []
+            entries = data.get("object_media_data") if isinstance(data, dict) else None
+            for face, entry in enumerate(entries or []):
+                url = _media_face_url(entry)
+                if not url:
+                    continue
+                src = _media_embed_url(url)
+                frameable = await loop.run_in_executor(None, _frame_check, src, self.page_host)
+                faces.append({"face": face, "url": src, "originalUrl": url, "frameable": frameable,
+                              "width": int(entry.get("width_pixels") or 0),
+                              "height": int(entry.get("height_pixels") or 0)})
+            _log(f"ObjectMedia {fid}: {len(faces)} face(s)")
+            await self.to_browser({"type": "object_media", "localId": lid, "fullId": fid, "faces": faces})
 
     async def _send_sim_features(self, url):
         """Fetch the region's SimulatorFeatures map and forward it to the browser.
@@ -1496,6 +1565,13 @@ class Session:
                 self.upload_baked_url = found.get("UploadBakedTexture")
                 self.event_queue_url = found.get("EventQueueGet")
                 self.sim_features_url = found.get("SimulatorFeatures")
+                self.object_media_url = found.get("ObjectMedia")
+                if self.object_media_url:
+                    # Objects that announced media before the caps arrived.
+                    for o in list(self.objects.values()):
+                        if o.get("mediaUrl"):
+                            self._media_versions.pop(o["localId"], None)
+                            self._note_object_media(o)
                 if self.sim_features_url:
                     asyncio.ensure_future(self._send_sim_features(self.sim_features_url))
                 if self.event_queue_url and not getattr(self, "_eq_task", None):
@@ -3836,6 +3912,8 @@ class Session:
         local_id = obj["localId"]
         if not obj.get("isAvatar"):
             self._visibility_cells_dirty = True
+            if obj.get("mediaUrl"):
+                self._note_object_media(obj)
         if obj.get("isAvatar") and obj.get("fullId"):
             self.queue_display_name(obj["fullId"])
         self._log_if_attachment(obj)
@@ -4120,6 +4198,8 @@ class Session:
                 obj["faceColors"] = extras["faceColors"]
             if extras.get("faceTexTransforms"):
                 obj["faceTexTransforms"] = extras["faceTexTransforms"]
+            if extras.get("mediaUrl"):
+                obj["mediaUrl"] = extras["mediaUrl"]
             # propagate shape hint if present
             if extras.get("shape"):
                 obj["shape"] = extras["shape"]
@@ -4190,9 +4270,11 @@ class Session:
                     return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
                 if p + 4 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
                 p += 4  # Color4U
+            media_url = None
             if flags & 0x200:
                 try:
-                    _, p = self._read_cstring(b, p)  # MediaURL
+                    mu_raw, p = self._read_cstring(b, p)  # MediaURL
+                    media_url = mu_raw.decode("utf-8", "replace").strip() or None
                 except Exception:
                     return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
             particle = None
@@ -4358,7 +4440,8 @@ class Session:
                 "sound": sound,
                 "faceColors": face_colors,
                 "faceTexTransforms": face_tex,
-                "firstName": first_name, "lastName": last_name, "name": obj_name, "title": obj_title, "text": text
+                "firstName": first_name, "lastName": last_name, "name": obj_name, "title": obj_title, "text": text,
+                "mediaUrl": media_url,
             }
         except Exception as e:
             print(f"[bridge] _extract_compressed_extras truncated: {e}")
@@ -4567,6 +4650,10 @@ class Session:
                 txt = _tx.rstrip(b"\x00").decode("utf-8", "replace").strip()
                 if txt:
                     obj["text"] = txt
+            if len(_mu) > 0:
+                mu = _mu.rstrip(b"\x00").decode("utf-8", "replace").strip()
+                if mu:
+                    obj["mediaUrl"] = mu
             if len(_nv) > 0:
                 nvs = self._parse_name_values(_nv)
                 if obj["isAvatar"]:
@@ -4721,6 +4808,86 @@ async def ws_handshake(headers, writer):
     writer.write(resp.encode())
     await writer.drain()
     return True
+
+
+def _media_face_url(entry):
+    """The page a media face shows: current_url, else home_url; http(s) only."""
+    if not isinstance(entry, dict):
+        return None
+    for key in ("current_url", "home_url"):
+        url = str(entry.get(key) or "").strip()
+        if url and url.lower().startswith(("http://", "https://")):
+            return url
+    return None
+
+
+_YT_ID = re.compile(r"[A-Za-z0-9_-]{6,20}")
+_YT_LIST = re.compile(r"[A-Za-z0-9_-]{10,64}")
+
+
+def _media_embed_url(url):
+    """YouTube watch / youtu.be links -> the /embed/ form, which allows framing."""
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    host = (p.hostname or "").lower()
+    q = urllib.parse.parse_qs(p.query)
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com") and p.path == "/watch":
+        vid = (q.get("v") or [None])[0]
+    elif host == "youtu.be":
+        vid = p.path.lstrip("/").split("/")[0] or None
+    else:
+        return url
+    if not vid or not _YT_ID.fullmatch(vid):
+        return url
+    out = f"https://www.youtube.com/embed/{vid}"
+    lst = (q.get("list") or [None])[0]
+    if lst and _YT_LIST.fullmatch(lst):
+        out += f"?list={lst}"
+    return out
+
+
+def _headers_allow_framing(headers, page_host):
+    """Would a browser let a page on page_host put this response in an iframe?
+
+    CSP frame-ancestors wins when present (browsers then ignore X-Frame-Options);
+    otherwise X-Frame-Options DENY/SAMEORIGIN refuses (the viewer is never the
+    same origin as the site)."""
+    host = (page_host or "").lower()
+    for csp in (headers.get_all("Content-Security-Policy") or []):
+        for directive in csp.split(";"):
+            parts = directive.strip().split()
+            if parts and parts[0].lower() == "frame-ancestors":
+                sources = [s.lower() for s in parts[1:]]
+                if "*" in sources:
+                    return True
+                return bool(host) and any(host in s for s in sources)
+    xfo = (headers.get("X-Frame-Options") or "").strip().upper()
+    return xfo not in ("DENY", "SAMEORIGIN")
+
+
+_FRAME_CHECK_CACHE = {}
+_FRAME_CHECK_TTL = 3600.0
+
+
+def _frame_check(url, page_host, timeout=8.0):
+    """GET the page's headers once an hour and decide whether it can be framed.
+    A network failure answers True: let the browser try rather than hide it."""
+    key = (url, page_host)
+    now = time.time()
+    hit = _FRAME_CHECK_CACHE.get(key)
+    if hit and now - hit[1] < _FRAME_CHECK_TTL:
+        return hit[0]
+    ok = True
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (CraftStorm media check)"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ok = _headers_allow_framing(resp.headers, page_host)
+    except Exception as e:
+        _log(f"media frame check {url}: {e}")
+    _FRAME_CHECK_CACHE[key] = (ok, now)
+    return ok
 
 
 def _llsd_to_jsonable(value, depth=0):
@@ -7134,6 +7301,7 @@ async def handle_ws_client(reader, writer):
 async def dispatch(session: Session, cmd: dict):
     t = cmd.get("type")
     if t == "login":
+        session.page_host = str(cmd.get("pageHost") or "")[:253]
         _log(f"dispatch login {cmd.get('first')} {cmd.get('last')} @ {cmd.get('loginUri')}")
         reg = cmd.get("region", "").strip()
         start_type = cmd.get("startType", "custom")

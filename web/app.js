@@ -29,6 +29,7 @@ import { restFromBind } from './assets/anim_rest.js';
 import { slAffineToThree } from './assets/anim_frame.js';
 import { createStaticBatcher } from './assets/static_batch.js';
 import { createHeightRecorder } from './assets/height_recorder.js';
+import { createMediaLayer } from './ui/media.js';
 
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
@@ -5616,6 +5617,11 @@ const _proxyMaterial = new THREE.MeshBasicMaterial({ visible: false });
 // (syncStaticBatch); ?nobatch restores one draw per face.
 const STATIC_BATCHING_ENABLED = !/[?&]nobatch\b/.test(location.search);
 const staticBatcher = createStaticBatcher({ THREE, scene, proxyLayer: PROXY_LAYER });
+// Web pages on prim faces (bridge `object_media`): live iframes laid over the
+// canvas, nearest few only, hidden when something is in front (ui/media.js).
+const mediaLayer = createMediaLayer({ THREE, camera, renderer, container: wrap, objectMeshes, objectState,
+  pickRoots, pickLocalId, intersect: intersectObjectsAccelerated, proxyLayer: PROXY_LAYER });
+window.craftMedia = mediaLayer;   // console: craftMedia.stats
 
 // Anything that moves on its own, or rides on something that does, is drawn
 // as a normal mesh: a batch instance only follows its source once per cull
@@ -6841,6 +6847,7 @@ function isDefaultGuestAvatar(msg) {
 }
 
 function killObject(localId) {
+  mediaLayer.remove(localId);
   const killedFullId = objectState.get(localId)?.fullId;
   if (killedFullId) { worldAudio.removeObject(killedFullId); lidByFullId.delete(killedFullId); }
   releaseInstance(localId);
@@ -8111,6 +8118,9 @@ function handleBridgeMessage(msg) {
       onLoggedIn(msg);
       maybeAutoStartVoice();
       break;
+    case 'object_media':
+      mediaLayer.setFaces(msg.localId, msg.faces);
+      break;
     case 'sim_features':
       // The region's SimulatorFeatures map (mesh, voice type, ...). Kept for
       // feature checks and the debug report; nothing is hidden by it yet.
@@ -8509,6 +8519,7 @@ loginForm.addEventListener('submit', async (e) => {
 
   lastLoginRequest = {
     type: 'login',
+    pageHost: location.hostname,   // bridge: can a site be framed on this page?
     loginUri: document.getElementById('login-uri').value.trim(),
     first: document.getElementById('first').value.trim(),
     last: document.getElementById('last').value.trim(),
@@ -13043,6 +13054,7 @@ function animate() {
   perfStarted = performance.now();
   updatePrimLights(dt);
   if (sun.castShadow && frameCount % SHADOW_UPDATE_EVERY === 0) renderer.shadowMap.needsUpdate = true;
+  mediaLayer.update();
   renderer.render(scene, camera);
   lastDrawCalls = renderer.info.render.calls;
   updateTriBudget(renderer.info.render.triangles);

@@ -66,6 +66,8 @@ test('a refused page becomes a picture in the scene, not an element over the can
   h.requests[0].done(texture);
   assert.equal(h.quads()[0].visible, true);
   assert.equal(h.quads()[0].material.map, texture);
+  assert.equal(h.quads()[0].material.toneMapped, true, 'tone mapped like the scene');
+  assert.ok(h.quads()[0].material.color.r < 1, 'a little below full white');
   assert.equal(h.layer.stats.shown, 0);
   assert.equal(h.layer.openPicture(7), true);
   assert.deepEqual(h.opened, ['https://x.example/orig']);

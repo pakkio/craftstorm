@@ -405,9 +405,43 @@ class SnapshotImageTests(unittest.TestCase):
         self.assertEqual(result.size, (64, 64))
         self.assertGreater(min(result.convert("RGB").getpixel((32, 63))), 200)   # still white, no bar
 
-    def test_capture_window_is_taller_than_the_picture(self):
+    def test_capture_window_is_narrow_taller_than_the_picture_and_twice_as_dense(self):
         args = bridge._media_snapshot_args("https://e.example/", 1024, 768, "/p", "/s.png", 4321)
-        self.assertIn(f"--window-size=1024,{768 + bridge.MEDIA_SNAPSHOT_BOTTOM_CROP}", args)
+        vw = bridge.MEDIA_SNAPSHOT_VIEWPORT
+        self.assertIn(f"--window-size={vw},{round(vw * 768 / 1024) + bridge.MEDIA_SNAPSHOT_BOTTOM_CROP}", args)
+        self.assertIn(f"--force-device-scale-factor={bridge.MEDIA_SNAPSHOT_SCALE}", args)
+
+    def test_dense_capture_is_cropped_to_the_faces_shape_then_scaled_down(self):
+        s, vw = bridge.MEDIA_SNAPSHOT_SCALE, bridge.MEDIA_SNAPSHOT_VIEWPORT
+        image = bridge.Image.new("RGB", (vw * s, (vw // 2 + bridge.MEDIA_SNAPSHOT_BOTTOM_CROP) * s), (255, 255, 255))
+        image.paste((0, 0, 0), (0, vw // 2 * s, image.width, image.height))   # the part to throw away
+        image.putpixel((0, 0), (200, 0, 0))
+        out = io.BytesIO()
+        image.save(out, "PNG")
+        result = bridge.Image.open(io.BytesIO(bridge._media_snapshot_to_jpeg(out.getvalue(), 1024, 512)))
+        self.assertEqual(result.size, (1024, 512))
+        self.assertGreater(min(result.convert("RGB").getpixel((512, 505))), 200)   # no black bar left
+
+    def test_picture_keeps_the_faces_shape_with_the_long_side_at_full_size(self):
+        size = bridge._media_snapshot_size
+        out = bridge.MEDIA_SNAPSHOT_OUTPUT
+        self.assertEqual(size(1024, 1024), (out, out))
+        self.assertEqual(size(0, 0), (out, out))
+        self.assertEqual(size(1600, 800), (out, out // 2))
+        self.assertEqual(size(800, 1600), (out // 2, out))
+        self.assertEqual(size(100, 100000), (out // 4, out))    # absurd shapes are limited
+
+    def test_capture_is_dense_enough_for_the_full_size_picture(self):
+        self.assertGreaterEqual(bridge.MEDIA_SNAPSHOT_VIEWPORT * bridge.MEDIA_SNAPSHOT_SCALE,
+                                bridge.MEDIA_SNAPSHOT_OUTPUT)
+
+    def test_a_new_render_style_is_a_new_picture(self):
+        with mock.patch.object(bridge, "_chromium_path", lambda: "/usr/bin/chromium"), \
+                mock.patch.object(bridge, "MEDIA_SNAPSHOT_DIR", tempfile.mkdtemp()):
+            before = bridge._media_snapshot_register("https://example.com/", 1024, 1024)
+            with mock.patch.object(bridge, "MEDIA_SNAPSHOT_RENDER", "next"):
+                after = bridge._media_snapshot_register("https://example.com/", 1024, 1024)
+        self.assertNotEqual(before, after)
 
     def test_blank_capture_is_a_failure_not_a_picture(self):
         with self.assertRaises(ValueError):

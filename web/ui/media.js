@@ -24,7 +24,8 @@ export const RESCAN_MS = 400;
 export const PICTURE_RANGE = 60;
 export const PICTURE_MAX = 8;
 export const PICTURE_REFRESH_MS = 5 * 60 * 1000;
-const PICTURE_OFFSET = 0.01;   // metres off the face, so it never fights the prim for depth
+export const PICTURE_BRIGHTNESS = 0.8;   // a screen, so unlit, but not brighter than daylight on white
+const PICTURE_OFFSET = 0.01;  // metres off the face, so it never fights the prim for depth
 const ELEMENT_WIDTH = 1024;
 
 // Geometry for a picture on a face: corners tl, tr, br, bl in world space, pushed
@@ -162,7 +163,9 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     let p = pictures.get(key);
     if (p && p.entry !== c.entry) { dropPicture(key, p); p = null; }
     if (!p) {
-      const material = new THREE.MeshBasicMaterial({ toneMapped: false, fog: false, side: THREE.FrontSide,
+      // Tone mapped like the rest of the scene: skipping it drew a white page at full
+      // pixel brightness next to surfaces that ACES compresses, and it glared.
+      const material = new THREE.MeshBasicMaterial({ color: PICTURE_BRIGHTNESS, fog: false, side: THREE.FrontSide,
         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
       const mesh = new THREE.Mesh(pictureQuadGeometry(THREE, c.wc), material);
       mesh.visible = false;           // nothing to show until the picture arrives

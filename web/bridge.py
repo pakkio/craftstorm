@@ -4984,6 +4984,13 @@ MEDIA_SNAPSHOT_PORTS = (80, 443)
 # Captured taller than needed, then cut back: cookie notices and similar bars are
 # pinned to the bottom of the window, so they land in the part that is thrown away.
 MEDIA_SNAPSHOT_BOTTOM_CROP = 160
+# The page is laid out this many CSS pixels wide: 1024 keeps a desktop layout, so a
+# page like the Calendar shows three events at once instead of one. It is captured
+# at twice the density so the picture is MEDIA_SNAPSHOT_OUTPUT pixels of real detail.
+MEDIA_SNAPSHOT_VIEWPORT = int(os.environ.get("CRAFTSTORM_MEDIA_SNAPSHOT_VIEWPORT", "1024"))
+MEDIA_SNAPSHOT_SCALE = 2      # 1024 CSS px x 2 = 2048 px, exactly the output: no resampling
+MEDIA_SNAPSHOT_OUTPUT = max(256, min(2048, int(os.environ.get("CRAFTSTORM_MEDIA_SNAPSHOT_OUTPUT", "2048"))))
+MEDIA_SNAPSHOT_RENDER = "3"   # in the key: a change to how pages are rendered is a new picture
 _MEDIA_SNAPSHOT_KEY = re.compile(r"[0-9a-f]{32}\.jpg")
 _MEDIA_SNAPSHOT_TASKS = {}                # key -> render in progress in this process
 _MEDIA_SNAPSHOT_SEM = None
@@ -5208,9 +5215,16 @@ class _SnapshotProxy:
 
 
 def _media_snapshot_size(width, height):
-    """Capture size from the face's media settings; 1024 square when unset."""
-    clamp = lambda v: max(256, min(2048, int(v or 1024)))
-    return clamp(width), clamp(height)
+    """Picture size: the shape of the face's media settings (square when unset),
+    with the longer side MEDIA_SNAPSHOT_OUTPUT pixels. The settings' own size is
+    ignored: it is what the page is laid out at in a desktop viewer, not how sharp
+    the picture on a big wall should be."""
+    w, h = int(width or 0) or 1024, int(height or 0) or 1024
+    ratio = max(0.25, min(4.0, h / w))
+    out = MEDIA_SNAPSHOT_OUTPUT
+    if ratio >= 1:
+        return max(256, round(out / ratio)), out
+    return out, max(256, round(out * ratio))
 
 
 def _media_snapshot_register(url, width=0, height=0):
@@ -5218,7 +5232,7 @@ def _media_snapshot_register(url, width=0, height=0):
     if not _chromium_path() or not _media_snapshot_url_ok(url):
         return None
     w, h = _media_snapshot_size(width, height)
-    key = hashlib.sha256(f"{url}|{w}|{h}".encode()).hexdigest()[:32] + ".jpg"
+    key = hashlib.sha256(f"{MEDIA_SNAPSHOT_RENDER}|{url}|{w}|{h}".encode()).hexdigest()[:32] + ".jpg"
     try:
         _media_snapshot_write(_media_snapshot_path(key, ".json"),
                               json.dumps({"url": url, "width": w, "height": h}).encode())
@@ -5235,12 +5249,13 @@ def _media_snapshot_to_jpeg(png, width, height):
     if image.width * image.height > 16_000_000:
         raise ValueError(f"capture too large: {image.size}")
     image = image.convert("RGB")
-    if image.height > height:
-        image = image.crop((0, 0, image.width, height))   # see MEDIA_SNAPSHOT_BOTTOM_CROP
+    wanted = round(image.width * height / width)
+    if image.height > wanted:
+        image = image.crop((0, 0, image.width, wanted))   # see MEDIA_SNAPSHOT_BOTTOM_CROP
     if all(low == high for low, high in image.getextrema()):
         raise ValueError("capture is blank")
     if image.size != (width, height):
-        image = image.resize((width, height))
+        image = image.resize((width, height), Image.LANCZOS)
     out = io.BytesIO()
     image.save(out, "JPEG", quality=85)
     return out.getvalue()
@@ -5254,7 +5269,9 @@ def _media_snapshot_args(url, width, height, profile, shot, proxy_port):
         "--disable-component-update", "--disable-default-apps", "--disable-dev-shm-usage",
         "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         f"--proxy-server=http://127.0.0.1:{proxy_port}", "--proxy-bypass-list=<-loopback>",
-        f"--user-data-dir={profile}", f"--window-size={width},{height + MEDIA_SNAPSHOT_BOTTOM_CROP}",
+        f"--user-data-dir={profile}", f"--force-device-scale-factor={MEDIA_SNAPSHOT_SCALE}",
+        f"--window-size={MEDIA_SNAPSHOT_VIEWPORT},"
+        f"{round(MEDIA_SNAPSHOT_VIEWPORT * height / width) + MEDIA_SNAPSHOT_BOTTOM_CROP}",
         "--virtual-time-budget=10000", f"--screenshot={shot}", url,
     ]
 

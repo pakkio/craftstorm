@@ -1966,6 +1966,16 @@ function liveTextureIds() {
   return used;
 }
 
+let _evictedPixel = null;
+function evictedPixel() {
+  if (!_evictedPixel) {
+    _evictedPixel = document.createElement('canvas');
+    _evictedPixel.width = _evictedPixel.height = 1;
+    const g = _evictedPixel.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, 1, 1);
+  }
+  return _evictedPixel;
+}
 function enforceTextureBudget(budgetMs = 4) {
   if (cacheStats.texBytes <= TEX_BUDGET_BYTES) { textureBudgetCursor = null; return; }
   const t0 = performance.now();
@@ -1994,6 +2004,9 @@ function enforceTextureBudget(budgetMs = 4) {
       const img = tex.image;
       try { tex.dispose(); } catch {}
       if (img && img.close) { try { img.close(); } catch {} }
+      // A closed ImageBitmap reports 0x0; anything still holding this texture
+      // would re-upload it every frame (glTexStorage2D / texSubImage2D errors).
+      try { tex.image = evictedPixel(); } catch {}
       cacheStats.texBytes -= (tex.userData.estBytes || 0);
       textureCache.delete(tid);
       // The material cache is keyed partly on this id, so leaving its entries

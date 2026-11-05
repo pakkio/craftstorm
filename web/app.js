@@ -3622,6 +3622,66 @@ window.craftMovers = (n = 8) => {
 // told apart: position against the camera, pelvis and head against the avatar
 // root, parts switching visibility, textures being swapped or re-uploaded.
 // Jitter = RMS of the second difference, in mm (smooth motion is near 0).
+// `craftBodies()` lists every skinned surface on the self avatar with its posed bounds, so a
+// second body shows up as a second entry: the baked system body still visible under a mesh
+// body, a part bound to another skeleton, or the same asset worn twice.
+window.craftBodies = () => {
+  const av = selfAvatarMesh, ud = av.userData;
+  const ownBones = new Set(ud.bones ? ud.bones.values() : []);
+  const bodyMats = new Set([ud.headMat, ud.upperMat, ud.lowerMat]);
+  const opaqueShare = (m) => {
+    const img = m && m.map && m.map.image;
+    if (!img || !img.width) return null;
+    try {
+      const c = document.createElement('canvas');
+      c.width = c.height = 64;
+      const g = c.getContext('2d');
+      g.drawImage(img, 0, 0, 64, 64);
+      const d = g.getImageData(0, 0, 64, 64).data;
+      let solid = 0;
+      for (let i = 3; i < d.length; i += 4) if (d[i] >= 128) solid++;
+      return +(solid / (64 * 64)).toFixed(2);
+    } catch { return null; }
+  };
+  const v = new THREE.Vector3(), rows = [];
+  av.updateMatrixWorld(true);
+  av.traverse((o) => {
+    if (!o.isSkinnedMesh) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    const pos = o.geometry.attributes.position;
+    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    const step = Math.max(1, Math.floor(pos.count / 400));
+    for (let i = 0; i < pos.count; i += step) {
+      o.getVertexPosition(i, v);
+      o.localToWorld(v);
+      av.worldToLocal(v);
+      const a = v.toArray();
+      for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], a[k]); max[k] = Math.max(max[k], a[k]); }
+    }
+    let lid = null;
+    for (let p = o; p && lid == null; p = p.parent) lid = p.userData ? p.userData._localId ?? null : null;
+    const st = lid != null ? objectState.get(lid) : null;
+    rows.push({ kind: mats.some((m) => bodyMats.has(m)) ? 'SYSTEM-BODY' : 'worn', visible: o.visible, lid,
+      meshId: st && st.meshId ? String(st.meshId).slice(0, 8) : (o.parent?.userData?._meshId ? String(o.parent.userData._meshId).slice(0, 8) : null),
+      verts: pos.count, ownSkeleton: o.skeleton.bones.every((b) => ownBones.has(b)),
+      centerM: min.map((n, k) => +((n + max[k]) / 2).toFixed(2)), sizeM: min.map((n, k) => +(max[k] - n).toFixed(2)),
+      solidShare: mats.map(opaqueShare), transparent: mats.map((m) => !!m.transparent), alphaTest: mats.map((m) => m.alphaTest) });
+  });
+  rows.sort((a, b) => b.verts - a.verts);
+  const result = { self: selfLocalId, bakedTex: (() => { const t = avatarTexByFullId.get(selfAgentId) || avatarTexByFullId.get('self'); return t ? { head: String(t.head).slice(0, 8), upper: String(t.upper).slice(0, 8), lower: String(t.lower).slice(0, 8) } : null; })(), count: rows.length, rows };
+  console.log('[craftBodies]', JSON.stringify(result));
+  return result;
+};
+// `craftBodyToggle()` hides or shows the baked system body, to see whether it is the second body.
+window.craftBodyToggle = () => {
+  const ud = selfAvatarMesh.userData, mats = new Set([ud.headMat, ud.upperMat, ud.lowerMat]);
+  let state = null;
+  selfAvatarMesh.traverse((o) => {
+    if (!o.isSkinnedMesh) return;
+    if ((Array.isArray(o.material) ? o.material : [o.material]).some((m) => mats.has(m))) { o.visible = !o.visible; state = o.visible; }
+  });
+  return state === null ? 'no system body found' : (state ? 'system body shown' : 'system body hidden');
+};
 const frameStampNow = () => performance.now();
 window.craftJitter = (secs = 5) => new Promise((resolve) => {
   const series = { relY: [], relXZ: [], pelvisY: [], headY: [], yaw: [], t: [] };
@@ -12733,7 +12793,7 @@ function currentMoveKeys() {
   // Shift already means descend while flying, so it only means run on ground.
   const shiftRun = keyHeld('shift') && !flying;
   const running = (fwd || back) &&
-    (shiftRun || tapRun || (moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS));
+    (shiftRun || tapRun);
   let keys = 0;
   if (fwd) keys |= CTRL_AT_POS;
   if (back) keys |= CTRL_AT_NEG;
@@ -12955,11 +13015,11 @@ function animate(rafStamp) {
       groundSpeedCur = 0;
       lastRunLogged = false;
     }
-    // Shift runs immediately; holding a direction for RUN_HOLD_MS still ramps
-    // into a run on its own. Shift already means "descend" while flying, so it
-    // only means "run" with both feet on the ground.
+    // Shift or a double-tap runs; holding a direction walks, as on the desktop
+    // viewer. Shift already means "descend" while flying, so it only means "run"
+    // with both feet on the ground.
     const shiftRun = keyHeld('shift') && !flying;
-    const running = isMoving && (shiftRun || tapRun || (moveHoldStart && (performance.now() - moveHoldStart) > RUN_HOLD_MS));
+    const running = isMoving && (shiftRun || tapRun);
     if (isMoving) {
       // Flying: predict at the speed the sim is actually flying us (measured,
       // see flySpeed). The run multiplier is a ground concept -- the sim's fly

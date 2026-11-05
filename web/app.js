@@ -2781,6 +2781,26 @@ function getDefaultAvatarTexture(type, sex = 'U') {
   return tex;
 }
 
+// Avatars read far darker than the sunlit world around them: they sit in their
+// own shadow and mostly face away from the sun. Add a fraction of the albedo
+// as emission (a flat fill, following the map) to every avatar body and
+// worn-rig material.
+const AVATAR_FILL = 0.35;
+function liftAvatarMaterial(m) {
+  if (!m || m.userData._avatarLift) return m;
+  m.userData._avatarLift = true;
+  const prev = m.onBeforeCompile;
+  m.onBeforeCompile = (shader, r) => {
+    if (prev) prev(shader, r);
+    shader.fragmentShader = shader.fragmentShader.replace('#include <emissivemap_fragment>',
+      '#include <emissivemap_fragment>\ntotalEmissiveRadiance += diffuseColor.rgb * ' + AVATAR_FILL.toFixed(2) + ';');
+  };
+  const prevKey = m.customProgramCacheKey ? m.customProgramCacheKey.bind(m) : () => '';
+  m.customProgramCacheKey = () => prevKey() + '|avfill';
+  m.needsUpdate = true;
+  return m;
+}
+
 function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
   const group = new THREE.Group();
   sex = (sex || 'U').toUpperCase();
@@ -2819,6 +2839,7 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
     side: THREE.DoubleSide,
     alphaTest: 0.5,
   });
+  liftAvatarMaterial(headMat); liftAvatarMaterial(upperMat); liftAvatarMaterial(lowerMat);
   const hairMat = new THREE.MeshStandardMaterial({ color: sex==='F' ? 0x5a3a1a : sex==='M' ? 0x3a2a1a : 0x4a3520, roughness: 0.8 });
   const eyeWhiteMat = new THREE.MeshStandardMaterial({ color: 0xfafafa, roughness: 0.3 });
   const irisMat = new THREE.MeshStandardMaterial({ color: 0x4a7a96, roughness: 0.3 });
@@ -4862,6 +4883,7 @@ function buildRiggedSkinnedMesh(geo, mats, meshData, avatarMesh) {
     if (b) { boneList.push(b); inverses.push(slInverseBindToThree(skin.inverseBindMatrix[i])); }
     else { boneList.push(rootBone); inverses.push(new THREE.Matrix4()); }
   });
+  (Array.isArray(mats) ? mats : [mats]).forEach(liftAvatarMaterial);
   const sm = new THREE.SkinnedMesh(geo, mats);
   sm.bind(new THREE.Skeleton(boneList, inverses), new THREE.Matrix4());
   sm.frustumCulled = false;   // its bounds live wherever the bones are, not at the placeholder

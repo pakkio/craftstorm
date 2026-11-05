@@ -2820,9 +2820,19 @@ function liftAvatarMaterial(m) {
 // Worn attachments are ordinary prim materials (cached, shared) attached after the
 // avatar is built, so no single construction path sees them all. Sweep every
 // avatar's subtree a couple of times a second instead.
+let avatarDrawOrderCounter = 0;
 function liftAvatarTrees() {
   const lift = (root) => { if (!root) return; root.traverse((o) => {
     if (!o.material) return;
+    // three sorts see-through surfaces by distance from the camera to each object's
+    // origin. Every worn layer has nearly the same origin, so walking keeps swapping
+    // their draw order and straps flash on and off the body. A fixed order per mesh stops
+    // that. Negative: before the world's own see-through surfaces, so a window in front
+    // of an avatar still draws over it instead of hiding it.
+    if (o.userData._avatarDrawOrder === undefined) {
+      o.userData._avatarDrawOrder = ++avatarDrawOrderCounter;
+      o.renderOrder = o.userData._avatarDrawOrder - 1000000;
+    }
     for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
       if (m && m.isMeshStandardMaterial) liftAvatarMaterial(m);
     }

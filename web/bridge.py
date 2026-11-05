@@ -38,6 +38,7 @@ import hashlib
 import hmac
 import http.client
 import io
+import ipaddress
 import json
 import math
 import mimetypes
@@ -153,7 +154,7 @@ SOUND_CACHE_DIR = os.path.join(CACHE_DIR, "sounds")   # raw Ogg assets, served a
 # Bump when the decoding of anything stored in an object entry changes: cached
 # entries are replayed verbatim and are never re-parsed, so a decoder fix would
 # otherwise keep serving values produced by the old, wrong parser.
-OBJECT_CACHE_VERSION = "v5"     # v3: animated (animesh) flag; v4: attached sound; v5: animesh flag also from compressed updates
+OBJECT_CACHE_VERSION = "v6"     # v3: animated (animesh) flag; v4: attached sound; v5: animesh flag also from compressed updates; v6: media on a prim (mediaUrl)
 OBJECT_CACHE_DIR = os.path.join(CACHE_DIR, "objects", OBJECT_CACHE_VERSION)
 OBJECT_CACHE_SAVE_INTERVAL = 60.0
 CACHE_MAX_AGE_DAYS = float(os.environ.get("CRAFTSTORM_CACHE_MAX_AGE_DAYS", "7"))
@@ -1520,9 +1521,15 @@ class Session:
                     continue
                 src = _media_embed_url(url)
                 frameable = await loop.run_in_executor(None, _frame_check, src, self.page_host)
-                faces.append({"face": face, "url": src, "originalUrl": url, "frameable": frameable,
-                              "width": int(entry.get("width_pixels") or 0),
-                              "height": int(entry.get("height_pixels") or 0)})
+                width = int(entry.get("width_pixels") or 0)
+                height = int(entry.get("height_pixels") or 0)
+                item = {"face": face, "url": src, "originalUrl": url, "frameable": frameable,
+                        "width": width, "height": height}
+                if not frameable:
+                    snapshot = _media_snapshot_register(src, width, height)
+                    if snapshot:
+                        item["snapshot"] = snapshot
+                faces.append(item)
             _log(f"ObjectMedia {fid}: {len(faces)} face(s)")
             await self.to_browser({"type": "object_media", "localId": lid, "fullId": fid, "faces": faces})
 
@@ -3745,6 +3752,10 @@ class Session:
                 self.objects[local_id] = cached["obj"]
                 self.object_crcs[local_id] = crc
                 from_disk += 1
+                # The sim sends no update for this object, so nothing else will
+                # ask for its media. The URLs are not cached, only the version.
+                if cached["obj"].get("mediaUrl"):
+                    self._note_object_media(cached["obj"])
                 continue
             last = self._cache_miss_sent.get(local_id)
             if last is not None and (time.monotonic() - last) < self.CACHE_MISS_RETRY:
@@ -4888,6 +4899,360 @@ def _frame_check(url, page_host, timeout=8.0):
         _log(f"media frame check {url}: {e}")
     _FRAME_CHECK_CACHE[key] = (ok, now)
     return ok
+
+
+# --- Media on a prim: pictures of pages that refuse framing ------------------
+#
+# A page that sends X-Frame-Options cannot go in an iframe, but nothing stops a
+# browser opening it directly. So a headless Chromium on this machine opens it,
+# and the client draws the capture on the prim's face as a normal texture.
+#
+# Prim media URLs are chosen by whoever built the prim, so Chromium is treated as
+# running hostile pages on behalf of strangers:
+#  * only URLs a sim announced can be rendered: the route takes a key, never a URL;
+#  * every request goes through _SnapshotProxy, which refuses anything but public
+#    addresses on ports 80/443 and connects to the address it checked itself, so
+#    redirects, subresources and DNS rebinding cannot reach this host's services;
+#  * it runs as an unprivileged user with an empty environment and a profile that
+#    is deleted afterwards, one render at a time, with time and byte limits.
+MEDIA_SNAPSHOT_ENABLED = os.environ.get("CRAFTSTORM_MEDIA_SNAPSHOT", "1") != "0"
+MEDIA_SNAPSHOT_USER = os.environ.get("CRAFTSTORM_MEDIA_SNAPSHOT_USER", "nobody")
+MEDIA_SNAPSHOT_TTL = float(os.environ.get("CRAFTSTORM_MEDIA_SNAPSHOT_TTL", "300"))
+MEDIA_SNAPSHOT_RETRY = 60.0       # after a failure, do not try again for this long
+MEDIA_SNAPSHOT_TIMEOUT = 45.0     # whole render, including Chromium startup
+MEDIA_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024   # per render, through the proxy
+MEDIA_SNAPSHOT_MAX_SOURCES = 256
+MEDIA_SNAPSHOT_MAX_KEPT = 32
+MEDIA_SNAPSHOT_PORTS = (80, 443)
+_MEDIA_SNAPSHOT_KEY = re.compile(r"[0-9a-f]{32}\.jpg")
+_MEDIA_SNAPSHOT_SOURCES = OrderedDict()   # key -> (url, width, height)
+_MEDIA_SNAPSHOTS = OrderedDict()          # key -> (jpeg bytes, time rendered)
+_MEDIA_SNAPSHOT_FAILED = {}               # key -> time of the last failure
+_MEDIA_SNAPSHOT_TASKS = {}                # key -> render in progress
+_MEDIA_SNAPSHOT_SEM = None
+
+
+def _chromium_path():
+    if not MEDIA_SNAPSHOT_ENABLED:
+        return None
+    configured = os.environ.get("CRAFTSTORM_CHROMIUM")
+    if configured:
+        return configured
+    for name in ("chromium", "chromium-browser", "google-chrome", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _media_snapshot_url_ok(url):
+    """A URL Chromium may be given: plain http(s) on a standard port, no credentials."""
+    if not isinstance(url, str) or len(url) > 2048 or re.search(r"[\s\x00-\x1f\x7f]", url):
+        return False
+    try:
+        u = urllib.parse.urlsplit(url)
+        port = u.port
+    except ValueError:
+        return False
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
+        return False
+    return port is None or port in MEDIA_SNAPSHOT_PORTS
+
+
+def _ip_is_public(address):
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_global and not ip.is_multicast
+
+
+async def _public_addresses(host, port):
+    """Addresses to connect to, or [] if the name fails to resolve or ANY of its
+    addresses is not public: a name that mixes both is not worth trusting."""
+    try:
+        infos = await asyncio.get_event_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return []
+    addresses = [info[4][0] for info in infos]
+    if not addresses or not all(_ip_is_public(a) for a in addresses):
+        return []
+    return addresses
+
+
+class _SnapshotProxy:
+    """The only way out for the headless browser: a forward proxy on loopback that
+    reaches public addresses only. Lives for exactly one render."""
+
+    def __init__(self, main_host, max_bytes=MEDIA_SNAPSHOT_MAX_BYTES):
+        self.main_host = (main_host or "").lower()
+        self.main_host_connected = False
+        self.remaining = max_bytes
+        self.port = None
+        self._server = None
+        self._writers = set()
+
+    async def __aenter__(self):
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0, limit=65536)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc):
+        self._server.close()
+        for w in list(self._writers):
+            try:
+                w.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _parse_target(method, target):
+        """(host, port, origin-form path); path is None for a CONNECT tunnel."""
+        if method == "CONNECT":
+            u = urllib.parse.urlsplit("//" + target)
+            return u.hostname, u.port or 443, None
+        u = urllib.parse.urlsplit(target)
+        if u.scheme != "http":
+            return None, None, None
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        return u.hostname, u.port or 80, path
+
+    async def _connect(self, host, port):
+        if port not in MEDIA_SNAPSHOT_PORTS:
+            return None
+        for address in await _public_addresses(host, port):
+            try:
+                return await asyncio.wait_for(asyncio.open_connection(address, port), 10.0)
+            except (OSError, asyncio.TimeoutError):
+                continue
+        return None
+
+    async def _pump(self, reader, writer):
+        try:
+            while self.remaining > 0:
+                chunk = await asyncio.wait_for(reader.read(65536), 20.0)
+                if not chunk:
+                    return
+                self.remaining -= len(chunk)
+                writer.write(chunk)
+                await writer.drain()
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _handle(self, reader, writer):
+        self._writers.add(writer)
+        upstream = None
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10.0)
+            lines = head.decode("latin-1").split("\r\n")
+            method, target, _version = lines[0].split(" ", 2)
+            host, port, path = self._parse_target(method, target)
+            upstream = await self._connect(host, port) if host else None
+            if upstream is None:
+                writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+            up_reader, up_writer = upstream
+            self._writers.add(up_writer)
+            if host.lower() == self.main_host:
+                self.main_host_connected = True
+            if path is None:
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+            else:
+                kept = [l for l in lines[1:] if l and not l.lower().startswith(("proxy-", "connection:"))]
+                request = "\r\n".join([f"{method} {path} HTTP/1.1", *kept, "Connection: close", "", ""])
+                up_writer.write(request.encode("latin-1"))
+                await up_writer.drain()
+            await asyncio.gather(self._pump(reader, up_writer), self._pump(up_reader, writer))
+        except (OSError, ValueError, asyncio.TimeoutError, asyncio.LimitOverrunError,
+                asyncio.IncompleteReadError):
+            pass
+        finally:
+            self._writers.discard(writer)
+            try:
+                writer.close()
+            except Exception:
+                pass
+            if upstream is not None:
+                self._writers.discard(upstream[1])
+                try:
+                    upstream[1].close()
+                except Exception:
+                    pass
+
+
+def _media_snapshot_size(width, height):
+    """Capture size from the face's media settings; 1024 square when unset."""
+    clamp = lambda v: max(256, min(2048, int(v or 1024)))
+    return clamp(width), clamp(height)
+
+
+def _media_snapshot_register(url, width=0, height=0):
+    """Allow this URL to be rendered; returns the path the client fetches, or None."""
+    if not _chromium_path() or not _media_snapshot_url_ok(url):
+        return None
+    w, h = _media_snapshot_size(width, height)
+    key = hashlib.sha256(f"{url}|{w}|{h}".encode()).hexdigest()[:32] + ".jpg"
+    _MEDIA_SNAPSHOT_SOURCES[key] = (url, w, h)
+    _MEDIA_SNAPSHOT_SOURCES.move_to_end(key)
+    while len(_MEDIA_SNAPSHOT_SOURCES) > MEDIA_SNAPSHOT_MAX_SOURCES:
+        old, _ = _MEDIA_SNAPSHOT_SOURCES.popitem(last=False)
+        _MEDIA_SNAPSHOTS.pop(old, None)
+    return f"/media-snapshot/{key}"
+
+
+def _media_snapshot_to_jpeg(png, width, height):
+    """Check the capture and encode it. A one-colour image means nothing rendered."""
+    image = Image.open(io.BytesIO(png))
+    if image.width * image.height > 16_000_000:
+        raise ValueError(f"capture too large: {image.size}")
+    image = image.convert("RGB")
+    if all(low == high for low, high in image.getextrema()):
+        raise ValueError("capture is blank")
+    if image.size != (width, height):
+        image = image.resize((width, height))
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+def _media_snapshot_args(url, width, height, profile, shot, proxy_port):
+    return [
+        "--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio",
+        "--no-first-run", "--no-default-browser-check", "--incognito",
+        "--disable-extensions", "--disable-sync", "--disable-background-networking",
+        "--disable-component-update", "--disable-default-apps", "--disable-dev-shm-usage",
+        "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        f"--proxy-server=http://127.0.0.1:{proxy_port}", "--proxy-bypass-list=<-loopback>",
+        f"--user-data-dir={profile}", f"--window-size={width},{height}",
+        "--virtual-time-budget=10000", f"--screenshot={shot}", url,
+    ]
+
+
+def _media_snapshot_identity(workdir):
+    """Who Chromium runs as. Never root: if the user cannot be found, do not render."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return {}
+    import pwd
+    user = pwd.getpwnam(MEDIA_SNAPSHOT_USER)
+    os.chown(workdir, user.pw_uid, user.pw_gid)
+    return {"user": user.pw_uid, "group": user.pw_gid, "extra_groups": []}
+
+
+def _kill_process_group(proc):
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, 9)
+        else:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        pass
+
+
+async def _render_media_snapshot(url, width, height):
+    chromium = _chromium_path()
+    if not chromium:
+        raise RuntimeError("no headless browser installed")
+    if not _media_snapshot_url_ok(url):
+        raise ValueError("URL not allowed")
+    u = urllib.parse.urlsplit(url)
+    if not await _public_addresses(u.hostname, u.port or 443):
+        raise ValueError("address is not public")
+    loop = asyncio.get_event_loop()
+    workdir = tempfile.mkdtemp(prefix="craftstorm-snapshot-")
+    try:
+        identity = _media_snapshot_identity(workdir)
+        profile = os.path.join(workdir, "profile")
+        shot = os.path.join(workdir, "shot.png")
+        env = {"HOME": workdir, "TMPDIR": workdir, "PATH": os.defpath, "LANG": "en_US.UTF-8"}
+        async with _SnapshotProxy(u.hostname) as proxy:
+            proc = await asyncio.create_subprocess_exec(
+                chromium, *_media_snapshot_args(url, width, height, profile, shot, proxy.port),
+                env=env, cwd=workdir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True, **identity)
+            try:
+                await asyncio.wait_for(proc.wait(), MEDIA_SNAPSHOT_TIMEOUT)
+            except asyncio.TimeoutError:
+                raise RuntimeError("render timed out")
+            finally:
+                _kill_process_group(proc)
+        if not proxy.main_host_connected:
+            raise RuntimeError("could not reach the site")
+        if not os.path.isfile(shot) or os.path.getsize(shot) > 32 * 1024 * 1024:
+            raise RuntimeError(f"no usable capture (exit {proc.returncode})")
+        with open(shot, "rb") as f:
+            png = f.read()
+        return await loop.run_in_executor(None, _media_snapshot_to_jpeg, png, width, height)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def _media_snapshot_refresh(key, source):
+    global _MEDIA_SNAPSHOT_SEM
+    if _MEDIA_SNAPSHOT_SEM is None:
+        _MEDIA_SNAPSHOT_SEM = asyncio.Semaphore(1)
+    url, width, height = source
+    async with _MEDIA_SNAPSHOT_SEM:
+        started = time.time()
+        try:
+            jpeg = await _render_media_snapshot(url, width, height)
+        except Exception as e:
+            _MEDIA_SNAPSHOT_FAILED[key] = time.time()
+            _log(f"media snapshot {url}: {e}")
+            return
+    _MEDIA_SNAPSHOT_FAILED.pop(key, None)
+    _MEDIA_SNAPSHOTS[key] = (jpeg, time.time())
+    _MEDIA_SNAPSHOTS.move_to_end(key)
+    while len(_MEDIA_SNAPSHOTS) > MEDIA_SNAPSHOT_MAX_KEPT:
+        _MEDIA_SNAPSHOTS.popitem(last=False)
+    _log(f"media snapshot {url}: {len(jpeg)} bytes in {time.time() - started:.1f}s")
+
+
+def _media_snapshot_start(key, source):
+    """The render in progress for this key, starting one unless it just failed."""
+    task = _MEDIA_SNAPSHOT_TASKS.get(key)
+    if task is not None:
+        return task
+    failed = _MEDIA_SNAPSHOT_FAILED.get(key)
+    if failed is not None and time.time() - failed < MEDIA_SNAPSHOT_RETRY:
+        return None
+    task = asyncio.ensure_future(_media_snapshot_refresh(key, source))
+    _MEDIA_SNAPSHOT_TASKS[key] = task
+    task.add_done_callback(lambda _t: _MEDIA_SNAPSHOT_TASKS.pop(key, None))
+    return task
+
+
+async def serve_media_snapshot(key, writer):
+    """The picture for a registered key. A stale picture is served straight away
+    while a new one renders behind it; only the first request has to wait."""
+    source = _MEDIA_SNAPSHOT_SOURCES.get(key) if _MEDIA_SNAPSHOT_KEY.fullmatch(key) else None
+    if source is None:
+        writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        return
+    entry = _MEDIA_SNAPSHOTS.get(key)
+    if entry is None or time.time() - entry[1] >= MEDIA_SNAPSHOT_TTL:
+        task = _media_snapshot_start(key, source)
+        if entry is None and task is not None:
+            await asyncio.shield(task)
+            entry = _MEDIA_SNAPSHOTS.get(key)
+    if entry is None:
+        writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        return
+    header = (f"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n"
+              f"Content-Length: {len(entry[0])}\r\nConnection: close\r\n\r\n").encode()
+    writer.write(header + entry[0])
+    await writer.drain()
 
 
 def _llsd_to_jsonable(value, depth=0):
@@ -7224,6 +7589,8 @@ async def handle_conn(reader, writer):
                         await writer.drain()
                     else:
                         await serve_anim(anim_id, writer, _query_param(path, "agent_id"))
+                elif clean_path.startswith("/media-snapshot/"):
+                    await serve_media_snapshot(clean_path[len("/media-snapshot/"):], writer)
                 elif clean_path == "/music":
                     await serve_music(_query_param(path, "url") or "", writer, _query_param(path, "agent_id"))
                 elif clean_path.startswith("/sound/"):

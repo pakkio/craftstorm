@@ -5620,7 +5620,7 @@ const staticBatcher = createStaticBatcher({ THREE, scene, proxyLayer: PROXY_LAYE
 // Web pages on prim faces (bridge `object_media`): live iframes laid over the
 // canvas, nearest few only, hidden when something is in front (ui/media.js).
 const mediaLayer = createMediaLayer({ THREE, camera, renderer, container: wrap, objectMeshes, objectState,
-  pickRoots, pickLocalId, intersect: intersectObjectsAccelerated, proxyLayer: PROXY_LAYER });
+  pickRoots, pickLocalId, intersect: intersectObjectsAccelerated, proxyLayer: PROXY_LAYER, scene });
 window.craftMedia = mediaLayer;   // console: craftMedia.stats
 
 // Anything that moves on its own, or rides on something that does, is drawn
@@ -10185,6 +10185,7 @@ window.addEventListener('mouseup', (e) => {
     teleportToCursor(false, e);
   }
   if (!altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
+    if (e.button === 0) mediaLayer.openPicture(selectedLocalId);
     raycaster.setFromCamera(mouseUV, camera);
     raycaster.far = TOUCH_RANGE;
     const hits = raycaster.intersectObjects(pickRoots, true);

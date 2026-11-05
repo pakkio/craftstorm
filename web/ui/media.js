@@ -13,12 +13,36 @@
 //    camera to the face centre every RESCAN_MS (the overlay is drawn on top of
 //    the canvas, so without this a page would show through walls);
 //  * a site that refuses framing (X-Frame-Options / CSP frame-ancestors, checked
-//    by the bridge) gets a placeholder with its address that opens a new tab.
+//    by the bridge) is shown as a picture the bridge renders with a headless
+//    browser, drawn on the face as a real texture and refreshed every few minutes;
+//    clicking it opens the page in a new tab. If no picture can be had, it gets a
+//    placeholder with its address that opens a new tab.
 
 export const MEDIA_RANGE = 30;
 export const MEDIA_MAX = 6;
 export const RESCAN_MS = 400;
+export const PICTURE_RANGE = 60;
+export const PICTURE_MAX = 8;
+export const PICTURE_REFRESH_MS = 5 * 60 * 1000;
+const PICTURE_OFFSET = 0.01;   // metres off the face, so it never fights the prim for depth
 const ELEMENT_WIDTH = 1024;
+
+// Geometry for a picture on a face: corners tl, tr, br, bl in world space, pushed
+// slightly along the outward normal, front-facing from outside, top of the image
+// at tl-tr.
+export function pictureQuadGeometry(THREE, corners) {
+  const [tl, tr, br, bl] = corners;
+  const right = new THREE.Vector3().subVectors(tr, tl);
+  const down = new THREE.Vector3().subVectors(bl, tl);
+  const n = new THREE.Vector3().crossVectors(down, right).normalize().multiplyScalar(PICTURE_OFFSET);
+  const geo = new THREE.BufferGeometry();
+  const pos = [];
+  for (const c of [tl, tr, br, bl]) pos.push(c.x + n.x, c.y + n.y, c.z + n.z);
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, 1, 1, 1, 0, 0, 0], 2));
+  geo.setIndex([0, 3, 2, 0, 2, 1]);
+  return geo;
+}
 
 // Projective map of the unit square onto a quad: (0,0)->p0, (1,0)->p1,
 // (1,1)->p2, (0,1)->p3 (Heckbert's square-to-quad). Returns {a..h} with
@@ -83,7 +107,8 @@ export function faceCornersLocal(geometry, face) {
 }
 
 export function createMediaLayer({ THREE, camera, renderer, container, objectMeshes, objectState,
-                                    pickRoots, pickLocalId, intersect, proxyLayer = 1 }) {
+                                    pickRoots, pickLocalId, intersect, proxyLayer = 1, scene = null,
+                                    loadTexture = null, openUrl = null, now = () => performance.now() }) {
   const layer = document.createElement('div');
   layer.id = 'media-layer';
   layer.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;';
@@ -91,7 +116,68 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
 
   const faces = new Map();   // localId -> [{face, url, frameable, ...}]
   const active = new Map();  // `${lid}:${face}` -> {lid, face, entry, el, w, h, corners}
+  const pictures = new Map();  // `${lid}:${face}` -> {lid, entry, mesh, texture, loadedAt, loading}
   let lastScan = 0;
+
+  const fetchTexture = loadTexture || ((url, done, failed) => new THREE.TextureLoader().load(url, done, undefined, failed));
+  const open = openUrl || ((url) => window.open(url, '_blank', 'noopener'));
+  const wantsPicture = (entry) => !entry.frameable && !!entry.snapshot && !entry.snapshotFailed && !!scene;
+
+  function dropPicture(key, p) {
+    p.dropped = true;
+    if (p.mesh) {
+      scene.remove(p.mesh);
+      p.mesh.geometry.dispose();
+      p.mesh.material.dispose();
+    }
+    if (p.texture) p.texture.dispose();
+    pictures.delete(key);
+  }
+
+  function requestPicture(p, cacheBust) {
+    p.loading = true;
+    const url = cacheBust ? `${p.entry.snapshot}?t=${Math.round(now())}` : p.entry.snapshot;
+    fetchTexture(url, (texture) => {
+      p.loading = false;
+      if (p.dropped) { texture.dispose(); return; }
+      if (THREE.SRGBColorSpace) texture.colorSpace = THREE.SRGBColorSpace;
+      if (renderer.capabilities) texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      const old = p.texture;
+      p.texture = texture;
+      p.loadedAt = now();
+      p.mesh.material.map = texture;
+      p.mesh.material.needsUpdate = true;
+      p.mesh.visible = true;
+      if (old) old.dispose();
+    }, () => {
+      p.loading = false;
+      p.loadedAt = now();
+      if (p.dropped || p.texture) return;    // keep showing the last good picture
+      p.entry.snapshotFailed = true;         // next rescan falls back to the placeholder
+      lastScan = -Infinity;
+    });
+  }
+
+  function showPicture(key, c) {
+    let p = pictures.get(key);
+    if (p && p.entry !== c.entry) { dropPicture(key, p); p = null; }
+    if (!p) {
+      const material = new THREE.MeshBasicMaterial({ toneMapped: false, fog: false, side: THREE.FrontSide,
+        polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+      const mesh = new THREE.Mesh(pictureQuadGeometry(THREE, c.wc), material);
+      mesh.visible = false;           // nothing to show until the picture arrives
+      mesh.raycast = () => {};        // clicks go to the prim underneath
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.name = 'media-picture';
+      scene.add(mesh);
+      p = { lid: c.lid, entry: c.entry, mesh, texture: null, loadedAt: 0, loading: false };
+      pictures.set(key, p);
+      requestPicture(p, false);
+    } else if (!p.loading && now() - p.loadedAt >= PICTURE_REFRESH_MS) {
+      requestPicture(p, true);
+    }
+  }
   const _v = new THREE.Vector3(), _c = new THREE.Vector3(), _n = new THREE.Vector3();
   const _a = new THREE.Vector3(), _b = new THREE.Vector3();
   const rc = new THREE.Raycaster();
@@ -196,7 +282,7 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
         const wc = worldCorners(mesh, local);
         _c.set(0, 0, 0); for (const p of wc) _c.add(p); _c.multiplyScalar(0.25);
         const dist = _c.distanceTo(cam);
-        if (dist > MEDIA_RANGE) continue;
+        if (dist > (wantsPicture(entry) ? PICTURE_RANGE : MEDIA_RANGE)) continue;
         // Outward normal = down x right for tl, tr, br, bl seen from outside.
         _a.copy(wc[1]).sub(wc[0]);            // right
         _b.copy(wc[3]).sub(wc[0]);            // down
@@ -207,10 +293,16 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     }
     cands.sort((x, y) => x.dist - y.dist);
     const keep = new Set();
+    const keepPictures = new Set();
     for (const c of cands) {
-      if (keep.size >= MEDIA_MAX) break;
-      if (occluded(c.lid, c.center, c.dist)) continue;
       const key = `${c.lid}:${c.entry.face}`;
+      if (wantsPicture(c.entry)) {
+        // A real texture in the scene: the depth buffer handles anything in front.
+        if (keepPictures.size < PICTURE_MAX) { keepPictures.add(key); showPicture(key, c); }
+        continue;
+      }
+      if (keep.size >= MEDIA_MAX) continue;
+      if (occluded(c.lid, c.center, c.dist)) continue;
       keep.add(key);
       let a = active.get(key);
       if (!a || a.entry !== c.entry) {
@@ -227,6 +319,14 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     for (const [key, a] of active) {
       if (!keep.has(key)) { a.el.remove(); active.delete(key); }
     }
+    for (const [key, p] of pictures) {
+      if (!keepPictures.has(key)) dropPicture(key, p);
+    }
+  }
+
+  function dropAll(lid) {
+    for (const [key, a] of active) if (a.lid === lid) { a.el.remove(); active.delete(key); }
+    for (const [key, p] of pictures) if (p.lid === lid) dropPicture(key, p);
   }
 
   function place(a) {
@@ -252,23 +352,31 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     setFaces(lid, list) {
       const clean = (list || []).filter((f) => f && Number.isInteger(f.face) && typeof f.url === 'string' && /^https?:\/\//i.test(f.url));
       if (clean.length) faces.set(lid, clean); else faces.delete(lid);
-      for (const [key, a] of active) if (a.lid === lid) { a.el.remove(); active.delete(key); }
-      lastScan = 0;
+      dropAll(lid);
+      lastScan = -Infinity;
     },
     remove(lid) {
       faces.delete(lid);
-      for (const [key, a] of active) if (a.lid === lid) { a.el.remove(); active.delete(key); }
+      dropAll(lid);
     },
     clear() {
       faces.clear();
       for (const a of active.values()) a.el.remove();
       active.clear();
+      for (const [key, p] of pictures) dropPicture(key, p);
     },
-    update(now = performance.now()) {
-      if (!faces.size && !active.size) return;
-      if (now - lastScan >= RESCAN_MS) { lastScan = now; rescan(); }
+    // A click on a prim showing a picture opens the real page. True if it did.
+    openPicture(lid) {
+      for (const p of pictures.values()) {
+        if (p.lid === lid && p.texture) { open(p.entry.originalUrl || p.entry.url); return true; }
+      }
+      return false;
+    },
+    update(t = now()) {
+      if (!faces.size && !active.size && !pictures.size) return;
+      if (t - lastScan >= RESCAN_MS) { lastScan = t; rescan(); }
       for (const a of active.values()) place(a);
     },
-    get stats() { return { prims: faces.size, shown: active.size }; },
+    get stats() { return { prims: faces.size, shown: active.size, pictures: pictures.size }; },
   };
 }

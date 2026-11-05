@@ -58,3 +58,15 @@ test('llLoadURL only offers http(s) pages and opens nothing until asked', () => 
   buttons(el).find((b) => b.textContent === 'Open page').listeners.click();
   assert.deepEqual(opened, ['https://example.org/p']);
 });
+
+test('a repeated offer of the same page replaces the card instead of stacking', () => {
+  const doc = fakeDoc();
+  const d = createScriptDialogs({ send() {}, doc });
+  const first = d.loadUrl({ name: 'Panel', message: 'Open?', url: 'https://example.org/p' });
+  const second = d.loadUrl({ name: 'Panel', message: 'Open?', url: 'https://example.org/p' });
+  assert.equal(first.removed, true);
+  assert.notEqual(second.removed, true);
+  const other = d.loadUrl({ name: 'Panel', message: 'Open?', url: 'https://example.org/q' });
+  assert.notEqual(second.removed, true, 'a different page keeps its own card');
+  assert.notEqual(other.removed, true);
+});

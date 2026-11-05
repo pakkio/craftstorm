@@ -10287,7 +10287,8 @@ window.addEventListener('mouseup', (e) => {
           if (d[0] <= 0.4 && d[1] >= 0.7 && mat && mat.map) {
             const panelLid = o.userData._localId;
             // Clicking the picture in the full-screen view touches the panel, like clicking it in-world.
-            mediaLayer.viewTexture(mat.map, panelLid != null ? () => touchObject(panelLid) : null);
+            // Opening the view is not itself a touch, or the panel's script runs twice.
+            pictureOpened = mediaLayer.viewTexture(mat.map, panelLid != null ? () => touchObject(panelLid) : null);
           }
         }
       }

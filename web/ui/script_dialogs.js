@@ -29,6 +29,7 @@ export function describePermissions(mask) {
 
 export function createScriptDialogs({ send, notify = () => {}, doc = document, open = (u) => window.open(u, '_blank', 'noopener') }) {
   let host = null;
+  const openUrlCards = new Map();   // url -> card: a repeated offer of the same page replaces the old card
   function container() {
     if (host && host.isConnected) return host;
     host = doc.createElement('div');
@@ -108,7 +109,9 @@ export function createScriptDialogs({ send, notify = () => {}, doc = document, o
     // llLoadURL
     loadUrl(msg) {
       if (!msg.url || !/^https?:\/\//i.test(msg.url)) return null;
+      openUrlCards.get(msg.url)?.remove();
       const { el, close } = card(msg.name || 'Object', [msg.message || 'Open this page?', msg.url], 60000);
+      openUrlCards.set(msg.url, el);
       el.lastChild.style.color = '#9fd0ff';
       el.lastChild.style.fontSize = '12px';
       el.appendChild(button('Open page', () => { open(msg.url); close(); }, true));

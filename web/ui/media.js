@@ -416,10 +416,27 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
       const img = texture && texture.image;
       const w = img && (img.width || img.naturalWidth), h = img && (img.height || img.naturalHeight);
       if (!w || !h || w < 2) return false;
-      const k = Math.min(1, 2048 / Math.max(w, h));
+      // Draw it the way the face shows it: the bitmap is stored flipped (v=0 at its top) and
+      // the face's repeat / offset / rotation (texture.matrix) maps geometry uv to texture uv.
+      if (texture.matrixAutoUpdate) texture.updateMatrix();
+      const m = texture.matrix.elements;   // column-major 3x3
+      const n11 = m[0], n21 = m[1], n12 = m[3], n22 = m[4], n13 = m[6], n23 = m[7];
+      let Wo = w * Math.hypot(n11, n21), Ho = h * Math.hypot(n12, n22);
+      if (!(Wo >= 1) || !(Ho >= 1)) { Wo = w; Ho = h; }
+      const k = Math.min(1, 2048 / Math.max(Wo, Ho));
+      Wo = Math.max(1, Math.round(Wo * k)); Ho = Math.max(1, Math.round(Ho * k));
       const c = document.createElement('canvas');
-      c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
-      try { c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); } catch { return false; }
+      c.width = Wo; c.height = Ho;
+      try {
+        const ctx = c.getContext('2d');
+        // output pixel (x, y) -> uv (x / Wo, 1 - y / Ho) -> texture uv -> bitmap pixel
+        const toImage = new DOMMatrix([w * n11 / Wo, h * n21 / Wo, -w * n12 / Ho, -h * n22 / Ho,
+          w * (n12 + n13), h * (n22 + n23)]);
+        const pat = ctx.createPattern(img, 'repeat');
+        pat.setTransform(toImage.inverse());
+        ctx.fillStyle = pat;
+        ctx.fillRect(0, 0, Wo, Ho);
+      } catch { return false; }
       Object.assign(c.style, { maxWidth: '100vw', maxHeight: '100vh', objectFit: 'contain', background: '#fff' });
       showFull(c, null);
       return true;

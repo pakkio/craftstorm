@@ -2831,7 +2831,7 @@ function liftAvatarTrees() {
     // of an avatar still draws over it instead of hiding it.
     if (o.userData._avatarDrawOrder === undefined) {
       o.userData._avatarDrawOrder = ++avatarDrawOrderCounter;
-      o.renderOrder = o.userData._avatarDrawOrder - 1000000;
+      o.renderOrder = -80 + o.userData._avatarDrawOrder * 0.0001;   // after the sky (-100) and sun (-90)
     }
     for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
       if (m && m.isMeshStandardMaterial) liftAvatarMaterial(m);

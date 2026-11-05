@@ -622,6 +622,7 @@ MSG = {
     "AgentUpdate": (FREQ_HIGH, 4),
     "ChatFromViewer": (FREQ_LOW, 80),
     "ChatFromSimulator": (FREQ_LOW, 139),
+    "LoadURL": (FREQ_LOW, 194),           # llLoadURL from a script (e.g. after a touch)
     "PacketAck": (FREQ_LOW, 0xFFFB),      # "Fixed" 0xFFFFFFFB -> low freq, low 16 bits
     "StartPingCheck": (FREQ_HIGH, 1),
     "CompletePingCheck": (FREQ_HIGH, 2),
@@ -2811,6 +2812,8 @@ class Session:
                 asyncio.ensure_future(self.send("CompletePingCheck", bytes([ping_id])))
             elif name == "ChatFromSimulator":
                 self._handle_chat(data, pos)
+            elif name == "LoadURL":
+                self._handle_load_url(data, pos)
             elif name == "AvatarAnimation":
                 self._handle_avatar_animation(data, pos)
             elif name in ("SoundTrigger", "AttachedSound", "AttachedSoundGainChange", "PreloadSound"):
@@ -2985,6 +2988,25 @@ class Session:
             pos += 2
         val = data[pos:pos + n]
         return val, pos + n
+
+    def _handle_load_url(self, data, pos):
+        """llLoadURL: the script offers a page. The browser asks the user before opening it."""
+        try:
+            obj_name, pos = self._read_variable(data, pos, 1)
+            pos += 16 + 1  # OwnerID, OwnerIsGroup
+            message, pos = self._read_variable(data, pos, 1)
+            url, pos = self._read_variable(data, pos, 1)
+        except Exception as e:
+            _log(f"LoadURL parse failed: {e}")
+            return
+        url = url.rstrip(b"\x00").decode("utf-8", "replace")
+        if not url.lower().startswith(("http://", "https://")):
+            _log(f"LoadURL ignored (not http/https): {url[:80]!r}")
+            return
+        name = obj_name.rstrip(b"\x00").decode("utf-8", "replace")
+        msg = message.rstrip(b"\x00").decode("utf-8", "replace")
+        _log(f"load url from={name} url={url[:120]}")
+        asyncio.ensure_future(self.to_browser({"type": "load_url", "name": name, "message": msg, "url": url}))
 
     def _handle_chat(self, data, pos):
         from_name, pos = self._read_variable(data, pos, 1)

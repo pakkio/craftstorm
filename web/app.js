@@ -8424,6 +8424,30 @@ function handleBridgeMessage(msg) {
       currentParcelName = msg.name || '';
       refreshAudioPanel();
       break;
+    case 'load_url': {
+      // llLoadURL from a script: never opened on its own; the user decides.
+      if (!msg.url || !/^https?:\/\//i.test(msg.url)) break;
+      document.getElementById('load-url-bar')?.remove();
+      const bar = document.createElement('div');
+      bar.id = 'load-url-bar';
+      Object.assign(bar.style, { position: 'fixed', left: '50%', bottom: '90px', transform: 'translateX(-50%)', zIndex: '100001',
+        maxWidth: 'min(90vw, 560px)', padding: '12px 16px', borderRadius: '10px', background: 'rgba(20,24,32,0.94)',
+        color: '#e8eef8', font: '14px system-ui, sans-serif', boxShadow: '0 6px 24px rgba(0,0,0,0.5)' });
+      const t = document.createElement('div');
+      t.textContent = (msg.name ? msg.name + ': ' : '') + (msg.message || 'Open this page?');
+      const u = document.createElement('div');
+      Object.assign(u.style, { margin: '6px 0 10px', color: '#9fd0ff', wordBreak: 'break-all', fontSize: '12px' });
+      u.textContent = msg.url;
+      const open = document.createElement('button'); open.textContent = 'Open page';
+      const no = document.createElement('button'); no.textContent = 'Not now';
+      for (const b of [open, no]) Object.assign(b.style, { marginRight: '8px', padding: '6px 14px', borderRadius: '6px', border: '0', cursor: 'pointer' });
+      open.onclick = () => { window.open(msg.url, '_blank', 'noopener'); bar.remove(); };
+      no.onclick = () => bar.remove();
+      bar.append(t, u, open, no);
+      document.body.appendChild(bar);
+      setTimeout(() => bar.remove(), 60000);
+      break;
+    }
     case 'chat': {
       const dName = (msg.sourceId && displayNames.get(msg.sourceId)) || msg.from;
       addChatLine(dName, msg.message);

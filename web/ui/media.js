@@ -121,6 +121,36 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
   let lastScan = 0;
 
   const fetchTexture = loadTexture || ((url, done, failed) => new THREE.TextureLoader().load(url, done, undefined, failed));
+  // Click on a picture: show it full screen over the viewer (click or Esc to
+  // close, link to open the real page). An injected openUrl (tests) replaces it.
+  let lightbox = null;
+  function closeLightbox() {
+    if (!lightbox) return;
+    window.removeEventListener('keydown', lightbox.onKey, true);
+    lightbox.el.remove();
+    lightbox = null;
+  }
+  function showFull(src, pageUrl) {
+    closeLightbox();
+    const el = document.createElement('div');
+    Object.assign(el.style, { position: 'fixed', inset: '0', zIndex: '100000', background: 'rgba(0,0,0,0.88)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out' });
+    const img = document.createElement('img');
+    img.src = src;
+    Object.assign(img.style, { maxWidth: '100vw', maxHeight: '100vh', objectFit: 'contain', background: '#fff' });
+    const link = document.createElement('a');
+    link.href = pageUrl; link.target = '_blank'; link.rel = 'noopener';
+    link.textContent = 'Open page ↗';
+    Object.assign(link.style, { position: 'absolute', top: '12px', right: '16px', padding: '6px 12px', borderRadius: '6px',
+      background: 'rgba(20,24,32,0.85)', color: '#9fd0ff', font: '14px system-ui, sans-serif', textDecoration: 'none', cursor: 'pointer' });
+    link.addEventListener('click', (e) => e.stopPropagation());
+    el.addEventListener('click', closeLightbox);
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); closeLightbox(); } };
+    window.addEventListener('keydown', onKey, true);
+    el.append(img, link);
+    document.body.appendChild(el);
+    lightbox = { el, onKey };
+  }
   const open = openUrl || ((url) => window.open(url, '_blank', 'noopener'));
   const wantsPicture = (entry) => !entry.frameable && !!entry.snapshot && !entry.snapshotFailed && !!scene;
 
@@ -366,6 +396,7 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
       dropAll(lid);
     },
     clear() {
+      closeLightbox();
       faces.clear();
       for (const a of active.values()) a.el.remove();
       active.clear();
@@ -374,7 +405,10 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     // A click on a prim showing a picture opens the real page. True if it did.
     openPicture(lid) {
       for (const p of pictures.values()) {
-        if (p.lid === lid && p.texture) { open(p.entry.originalUrl || p.entry.url); return true; }
+        if (p.lid !== lid || !p.texture) continue;
+        const pageUrl = p.entry.originalUrl || p.entry.url;
+        if (openUrl) open(pageUrl); else showFull(p.entry.snapshot, pageUrl);
+        return true;
       }
       return false;
     },

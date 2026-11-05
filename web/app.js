@@ -10630,7 +10630,7 @@ window.addEventListener('blur', () => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
   lastFrameStamp = 0;
-  clock.getDelta();
+  clock.reset();
 });
 document.addEventListener('pointerlockchange', () => {
   if (document.pointerLockElement === renderer.domElement) {
@@ -11698,17 +11698,24 @@ function sampleRunSpeed(p) {
     dbg(`[run] sim run speed measured ${v.toFixed(2)} m/s -> predicting ${runSpeed.toFixed(2)} m/s`);
   }
 }
+// Frame clock, driven by the requestAnimationFrame timestamp. Reading performance.now()
+// instead tied time to whenever the main thread got round to it, so poses and movement
+// were sampled at uneven moments while frames reach the screen at even ones: on-screen
+// tremble in proportion to speed, worst at the feet (measured with craftJitter). The old
+// getElapsedTime also restarted the delta mid-frame, so each dt lost part of the frame.
 const clock = {
-  old: 0, elapsed: 0, started: false,
+  frame: 0, old: 0, elapsed: 0, started: false,
+  tick(ts) { this.frame = ts; },
+  reset() { this.started = false; },
   getDelta() {
-    const now = performance.now();
+    const now = this.frame || performance.now();
     if (!this.started) { this.started = true; this.old = now; return 0; }
-    const d = (now - this.old) / 1000;
+    const d = Math.max(0, (now - this.old) / 1000);
     this.old = now;
     this.elapsed += d;
     return d;
   },
-  getElapsedTime() { this.getDelta(); return this.elapsed; },
+  getElapsedTime() { return this.elapsed; },
 };
 let lastHudT = 0;
 let walkPhase = 0;
@@ -12754,8 +12761,11 @@ const touchControls = wantsTouchUI(window) ? createTouchControls({
   },
 }) : null;
 
-function animate() {
+function animate(rafStamp) {
   requestAnimationFrame(animate);
+  // Same clock as performance.now(), but even from frame to frame.
+  const animStamp = typeof rafStamp === 'number' ? rafStamp : performance.now();
+  clock.tick(animStamp);
   if (_clickableSilhouetteMesh && _currentSilhouettedMesh && _clickableSilhouetteMesh.geometry !== _currentSilhouettedMesh.geometry) {
     _clickableSilhouetteMesh.geometry = _currentSilhouettedMesh.geometry;
   }
@@ -12885,7 +12895,7 @@ function animate() {
     // like spin (culled objects skip themselves inside).
     if (animTargets.size) {
       perfStarted = performance.now();
-      stepAnimeshTargets(frameStamp);
+      stepAnimeshTargets(animStamp);
       recordPerf('anim', perfStarted);
     }
     if (animRigMeshes.size) syncIdleAnimRigs();
@@ -13142,7 +13152,7 @@ function animate() {
       // custom walks); without clip data this is a no-op.
       if (animTargets.size) {
         perfStarted = performance.now();
-        applyAvatarAnims(selfAvatarMesh, selfLocalId, frameStamp);
+        applyAvatarAnims(selfAvatarMesh, selfLocalId, animStamp);
         recordPerf('anim', perfStarted);
       }
     }
@@ -13271,7 +13281,7 @@ function animate() {
       ud._posedOnce = true;
       if (animTargets.size) {
         perfStarted = performance.now();
-        applyAvatarAnims(mesh, lid, frameStamp);
+        applyAvatarAnims(mesh, lid, animStamp);
         recordPerf('anim', perfStarted);
       }
     }

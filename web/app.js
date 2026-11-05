@@ -10248,6 +10248,7 @@ window.addEventListener('mouseup', (e) => {
       // 0.5 m: a wall or frame sitting a few cm proud of the screen must not eat the click.
       if (!solid || ph.distance <= solid.distance + 0.5) pictureOpened = mediaLayer.openPicture(ph.lid);
     }
+    if (!ph) { try { console.info('[media] pictures', JSON.stringify(mediaLayer.debugPictures(raycaster)), 'cam', camera.position.toArray().map((n) => +n.toFixed(1)).join(','), 'dir', raycaster.ray.direction.toArray().map((n) => +n.toFixed(2)).join(',')); } catch (err) { console.info('[media] debug failed', err); } }
     console.info('[media] click: picture', ph ? ph.distance.toFixed(2) + 'm' : 'none', 'solid', solidDist == null ? 'none' : solidDist.toFixed(2) + 'm', pictureOpened ? '-> opened' : '');
   }
   if (!pictureOpened && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {

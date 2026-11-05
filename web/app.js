@@ -3618,10 +3618,22 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
   const seenVis = new Map(), seenMat = new Map();
   const v = new THREE.Vector3(), w = new THREE.Vector3();
   const label = (o) => (o.userData && o.userData._localId != null) ? String(o.userData._localId) : (o.type + ':' + o.id);
-  const t0 = performance.now();
+  // The console has the keyboard while the command is typed, so nobody can be
+  // walking when it starts: wait for the walk, then measure only while it lasts.
+  const tWait = performance.now();
+  let t0 = 0, walking = false;
+  console.log('[craftJitter] click the viewer and hold W; measuring starts when you move');
   const step = (t) => {
+    if (!walking) {
+      if (!isMoving) {
+        if (t - tWait > 60000) { console.log('[craftJitter] gave up: no movement in 60 s'); resolve(null); return; }
+        requestAnimationFrame(step);
+        return;
+      }
+      walking = true; t0 = t;
+    }
     const av = selfAvatarMesh, bones = av.userData.bones;
-    if (bones) {
+    if (bones && isMoving) {
       av.updateMatrixWorld(true);
       camera.updateMatrixWorld();
       const rel = v.copy(av.position).sub(camera.position);
@@ -3651,7 +3663,7 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
       });
       frames++;
     }
-    if (t - t0 < secs * 1000) { requestAnimationFrame(step); return; }
+    if (isMoving && t - t0 < secs * 1000) { requestAnimationFrame(step); return; }
     const jitter = (a) => {
       if (a.length < 3) return null;
       let sum = 0, max = 0, rev = 0, prevD = 0;
@@ -3665,7 +3677,7 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
     };
     const sorted = [...dts].sort((x, y) => x - y);
     const top = (m) => [...m.entries()].sort((x, y) => y[1] - x[1]).slice(0, 8);
-    const result = { frames, secs, moving: isMoving, fps: +(dts.length / (dts.reduce((s, d) => s + d, 0) / 1000 || 1)).toFixed(1),
+    const result = { frames, walkedSecs: +((t - t0) / 1000).toFixed(1), mode: selfRunning ? 'run' : 'walk', fps: +(dts.length / (dts.reduce((s, d) => s + d, 0) / 1000 || 1)).toFixed(1),
       frameMs: { p50: +(sorted[sorted.length >> 1] || 0).toFixed(1), p99: +(sorted[Math.floor(sorted.length * 0.99)] || 0).toFixed(1) },
       avatarVsCameraY: jitter(series.relY), avatarVsCameraXZ: jitter(series.relXZ), pelvisVsRootY: jitter(series.pelvisY), headVsRootY: jitter(series.headY),
       yawMilliRad: jitter(series.yaw), visFlips, mapSwaps, reuploads, topVisFlips: top(flips), topTextureChanges: top(maps), anims: animTargets.size };

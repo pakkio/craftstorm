@@ -3613,7 +3613,7 @@ window.craftMovers = (n = 8) => {
 // root, parts switching visibility, textures being swapped or re-uploaded.
 // Jitter = RMS of the second difference, in mm (smooth motion is near 0).
 window.craftJitter = (secs = 5) => new Promise((resolve) => {
-  const series = { relY: [], relXZ: [], pelvisY: [], headY: [], yaw: [] };
+  const series = { relY: [], relXZ: [], pelvisY: [], headY: [], yaw: [], t: [] };
   const dts = [];
   const flips = new Map(), maps = new Map();
   let visFlips = 0, mapSwaps = 0, reuploads = 0, last = null, lastT = 0, frames = 0;
@@ -3640,6 +3640,7 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
       camera.updateMatrixWorld();
       const rel = v.copy(av.position).sub(camera.position);
       if (last) {
+        series.t.push(t);
         series.relY.push(rel.y);
         series.relXZ.push(Math.hypot(rel.x, rel.z));
         series.yaw.push(av.rotation.y);
@@ -3675,7 +3676,18 @@ window.craftJitter = (secs = 5) => new Promise((resolve) => {
         if (i > 2 && d * prevD < 0) rev++;
         prevD = d;
       }
-      return { rmsMm: +(Math.sqrt(sum / (a.length - 2)) * 1000).toFixed(2), maxMm: +(max * 1000).toFixed(2), reversals: +(rev / (a.length - 3)).toFixed(2) };
+      // Distance of each sample from the line through its neighbours, at its real time.
+      // Near 0 means smooth motion seen through uneven frames; large means real shaking.
+      let tsum = 0, tmax = 0, n = 0;
+      for (let i = 1; i < a.length - 1 && i + 1 < series.t.length; i++) {
+        const span = series.t[i + 1] - series.t[i - 1];
+        if (!(span > 0)) continue;
+        const u = (series.t[i] - series.t[i - 1]) / span;
+        const e = a[i] - (a[i - 1] + (a[i + 1] - a[i - 1]) * u);
+        tsum += e * e; tmax = Math.max(tmax, Math.abs(e)); n++;
+      }
+      return { rmsMm: +(Math.sqrt(sum / (a.length - 2)) * 1000).toFixed(2), maxMm: +(max * 1000).toFixed(2), reversals: +(rev / (a.length - 3)).toFixed(2),
+        timedRmsMm: n ? +(Math.sqrt(tsum / n) * 1000).toFixed(2) : null, timedMaxMm: +(tmax * 1000).toFixed(2) };
     };
     const sorted = [...dts].sort((x, y) => x - y);
     const top = (m) => [...m.entries()].sort((x, y) => y[1] - x[1]).slice(0, 8);
@@ -9916,6 +9928,10 @@ let smoothLookInit = false;
 // Render the damped position instead; gameplay (playerPos, collision,
 // camera) is untouched. Teleports snap, grounded steps absorb.
 const selfDisplayPos = new THREE.Vector3(0, 20, 0);
+const AIRBORNE_SPEED = 1.5;      // m/s, vertical: above this the height is not damped
+// Height damping shared by the avatar and the camera anchor. With different rates
+// (they were 12 and 8) every height change moves the avatar against the camera.
+const HEIGHT_DAMP_RATE = 12;
 let selfDisplayInit = false;
 
 // On-screen camera pad. Mouse-look requires pointer lock, which is awkward on a
@@ -13035,13 +13051,16 @@ function animate() {
     if (!selfDisplayInit || playerPos.distanceToSquared(selfDisplayPos) > 25) {
       selfDisplayPos.copy(playerPos);
       selfDisplayInit = true;
-    } else if (flying || verticalVel !== 0) {
+    } else if (flying || Math.abs(verticalVel) > AIRBORNE_SPEED) {
+      // Only really airborne. A one-frame gravity tick on the floor (about 0.2 m/s)
+      // must stay damped: snapping here while the camera stayed damped measured as
+      // single-frame jumps of up to 57 mm between avatar and camera (craftJitter).
       selfDisplayPos.copy(playerPos);
     } else {
       // Horizontal follows input exactly (any smoothing there reads as input
       // lag); only height is damped, which is where the server jitter lives.
       selfDisplayPos.x = playerPos.x; selfDisplayPos.z = playerPos.z;
-      selfDisplayPos.y += (playerPos.y - selfDisplayPos.y) * (1 - Math.exp(-dt * 12));
+      selfDisplayPos.y += (playerPos.y - selfDisplayPos.y) * (1 - Math.exp(-dt * HEIGHT_DAMP_RATE));
     }
     // While seated the sim owns our facing (sit rotation); rendering the
     // stale walk yaw instead is the 90°-off sit. Standing/flying keep yaw.
@@ -13091,7 +13110,7 @@ function animate() {
       // X/Z track the avatar with no lag so the camera never trails a move
       // or stop; Y keeps its damping against sub-cm jitter.
       smoothLook.x = lookTarget.x; smoothLook.z = lookTarget.z;
-      smoothLook.y += (lookTarget.y - smoothLook.y) * (1 - Math.exp(-dt * 8));
+      smoothLook.y += (lookTarget.y - smoothLook.y) * (1 - Math.exp(-dt * HEIGHT_DAMP_RATE));
     }
     if (cameraMode === 'front') {
       // Camera in front of the avatar looking back at their face -- fixed to

@@ -446,23 +446,6 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
       showFull(c, null, onClick);
       return true;
     },
-    // Console diagnosis for a click that finds no picture.
-    debugPictures(raycaster) {
-      return [...pictures.values()].map((pic) => {
-        const m = pic.mesh; const out = [];
-        let dbl = null;
-        if (m) {
-          const side = m.material.side; m.material.side = THREE.DoubleSide;
-          try { m.updateMatrixWorld(); THREE.Mesh.prototype.raycast.call(m, raycaster, out); } catch (e) { dbl = String(e); }
-          m.material.side = side;
-          m.geometry.computeBoundingBox();
-        }
-        const c = m ? m.geometry.boundingBox.getCenter(new THREE.Vector3()) : null;
-        return { lid: pic.lid, visible: m && m.visible, tex: !!pic.texture, inScene: !!(m && m.parent),
-          hitDoubleSided: out.length ? +out[0].distance.toFixed(2) : null, err: dbl,
-          center: c ? c.toArray().map((n) => +n.toFixed(1)) : null };
-      });
-    },
     // Nearest visible picture under a ready raycaster: {distance, lid} or null.
     // The quad sits just off the prim's face and is not in the pick roots, so
     // the selection (which is what openPicture goes by) can land on whatever

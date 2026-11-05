@@ -48,7 +48,6 @@ const APP_BUILD = 'v2.4.3 (2026-10-23) - login screen shows a random landscape p
 // when the format has actually moved. Bump this together with
 // MESH_CACHE_VERSION in bridge.py.
 const MESH_FORMAT = 'v3';
-console.log(`[craftstorm] app.js build: ${APP_BUILD}`);
 // Stamp the on-screen badge and the login-form line from the same constant,
 // so what the page claims to be running is what is actually running.
 for (const [id, prefix] of [['version-badge', ''], ['login-build', 'Build: ']]) {
@@ -94,6 +93,8 @@ const SHADOWS_DEFAULT = !/[?&]shadows=0/.test(location.search);
 // Off by default -- DevTools keeps each logged object alive (no GC) and
 // logging is slow while the console is open.
 const DEBUG_LOG = /[?&]debug\b/.test(location.search);
+// Routine status lines: quiet unless ?debug. Errors and console tools the user runs still print.
+const dbg = (...args) => { if (DEBUG_LOG) console.log(...args); };
 
 // Integrated / mobile GPU, sniffed from a throwaway context because MSAA has
 // to be decided before the real one exists. On these the pixel shader is the
@@ -2119,6 +2120,7 @@ function fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, u
   activeTextureTex.set(ctl, tex);
   const timer = setTimeout(() => { try { ctl.abort(); } catch {} }, TEXTURE_FETCH_TIMEOUT_MS);
   fetch(url, { signal: ctl.signal }).then((resp) => {
+    if (resp.status === 204) throw new Error('404');   // the bridge's quiet "no such texture"
     if (!resp.ok) throw new Error(String(resp.status));
     const contentType = resp.headers.get('content-type');
     markTextureOpacity(tex, contentType);
@@ -4275,7 +4277,7 @@ async function geoDbSweep() {
     req.onsuccess = () => {
       const cur = req.result;
       if (!cur) {
-        if (removed) console.log(`[craftstorm] geo cache: evicted ${removed} entries unused for 7 days`);
+        if (removed) dbg(`[craftstorm] geo cache: evicted ${removed} entries unused for 7 days`);
         return;
       }
       const rec = cur.value;
@@ -6956,7 +6958,7 @@ function applyAvatarTextures(msg) {
   // guests showed up half-undressed. Someone with a real outfit still gets
   // their own bake -- this only skips the default-guest case.
   if (isDefaultGuestAvatar(msg)) {
-    console.log('[craftstorm] skipping bare-skin guest bake, keeping local clothing');
+    dbg('[craftstorm] skipping bare-skin guest bake, keeping local clothing');
     if (msg.isSelf) refreshBomMaterials();
     return;
   }
@@ -7465,8 +7467,8 @@ function connectBridge() {
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const host = location.host || 'localhost:8088';
   const url = `${scheme}//${host}/`;
-  console.log('[craftstorm] connecting to bridge at', url);
-  return bridge.connect(url).then(() => console.log('[craftstorm] websocket connected'));
+  dbg('[craftstorm] connecting to bridge at', url);
+  return bridge.connect(url).then(() => dbg('[craftstorm] websocket connected'));
 }
 
 // llDialog / llTextBox / llRequestPermissions / llLoadURL / alerts (ui/script_dialogs.js)
@@ -8263,11 +8265,11 @@ function handleBridgeMessage(msg) {
       // The region's SimulatorFeatures map (mesh, voice type, ...). Kept for
       // feature checks and the debug report; nothing is hidden by it yet.
       window.simFeatures = msg.features && typeof msg.features === 'object' ? msg.features : null;
-      console.log(`[caps] SimulatorFeatures: ${Object.keys(window.simFeatures || {}).length} keys`, window.simFeatures);
+      dbg(`[caps] SimulatorFeatures: ${Object.keys(window.simFeatures || {}).length} keys`, window.simFeatures);
       break;
     case 'voice_caps':
       voiceCaps = { provision: !!msg.provision, signaling: !!msg.signaling };
-      console.log(`[voice] region caps: provision=${voiceCaps.provision} signaling=${voiceCaps.signaling}`);
+      dbg(`[voice] region caps: provision=${voiceCaps.provision} signaling=${voiceCaps.signaling}`);
       refreshVoiceUI();
       maybeAutoStartVoice();
       break;
@@ -9328,7 +9330,7 @@ const worldAudio = createWorldAudio({
   },
   agentId: () => selfAgentId,
   voiceGain: () => (voiceClient && voiceClient.masterGain) || null,
-  log: (m) => console.log('[audio]', m),
+  log: (m) => dbg('[audio]', m),
 });
 window.worldAudio = worldAudio;   // console: worldAudio.stats()
 const AUDIO_LEVELS_KEY = 'craftstorm_audio_levels';
@@ -10063,7 +10065,7 @@ function teleportToCursor(includeObjects = false, ev = null) {
   try {
     const aim = tpAimFromEvent(ev), rect = renderer.domElement.getBoundingClientRect();
     const back = p.clone().project(camera);
-    console.log(`[tp] aim ndc=(${aim.x.toFixed(3)},${aim.y.toFixed(3)}) hit reprojects to ndc=(${back.x.toFixed(3)},${back.y.toFixed(3)}) ` +
+    dbg(`[tp] aim ndc=(${aim.x.toFixed(3)},${aim.y.toFixed(3)}) hit reprojects to ndc=(${back.x.toFixed(3)},${back.y.toFixed(3)}) ` +
       `canvas rect=${Math.round(rect.left)},${Math.round(rect.top)} ${Math.round(rect.width)}x${Math.round(rect.height)} window=${window.innerWidth}x${window.innerHeight} ` +
       `aspect=${camera.aspect.toFixed(3)} ev=${ev ? ev.clientX + ',' + ev.clientY : 'none'} locked=${document.pointerLockElement === renderer.domElement} ` +
       `hit=(${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)}) self=(${playerPos.x.toFixed(2)},${playerPos.y.toFixed(2)},${playerPos.z.toFixed(2)})`);
@@ -10340,15 +10342,11 @@ window.addEventListener('mouseup', (e) => {
     }
     raycaster.far = 200;
     const ph = mediaLayer.pictureHit(raycaster);
-    let solidDist = null;
     if (ph) {
       const solid = raycaster.intersectObjects(pickRoots, true)[0];
-      solidDist = solid ? solid.distance : null;
       // 0.5 m: a wall or frame sitting a few cm proud of the screen must not eat the click.
       if (!solid || ph.distance <= solid.distance + 0.5) pictureOpened = mediaLayer.openPicture(ph.lid);
     }
-    if (!ph) { try { console.info('[media] pictures', JSON.stringify(mediaLayer.debugPictures(raycaster)), 'cam', camera.position.toArray().map((n) => +n.toFixed(1)).join(','), 'dir', raycaster.ray.direction.toArray().map((n) => +n.toFixed(2)).join(',')); } catch (err) { console.info('[media] debug failed', err); } }
-    console.info('[media] click: picture', ph ? ph.distance.toFixed(2) + 'm' : 'none', 'solid', solidDist == null ? 'none' : solidDist.toFixed(2) + 'm', pictureOpened ? '-> opened' : '');
   }
   // Flat panels (posters, signs, screens): a click also shows the texture full screen.
   if (!pictureOpened && e.button === 0 && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && loggedIn) {
@@ -10373,7 +10371,7 @@ window.addEventListener('mouseup', (e) => {
           }
         }
       }
-    } catch (err) { console.info('[media] panel view failed', err); }
+    } catch (err) { console.warn('[media] panel view failed', err); }
   }
   if (!pictureOpened && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
     if (e.button === 0) mediaLayer.openPicture(selectedLocalId);
@@ -11619,10 +11617,21 @@ function sampleRunSpeed(p) {
   const med = sorted[Math.floor(sorted.length / 2)];
   if (Math.abs(med - runSpeed) > 0.15) {
     runSpeed = med;
-    console.log(`[run] sim run speed measured ${v.toFixed(2)} m/s -> predicting ${runSpeed.toFixed(2)} m/s`);
+    dbg(`[run] sim run speed measured ${v.toFixed(2)} m/s -> predicting ${runSpeed.toFixed(2)} m/s`);
   }
 }
-const clock = new THREE.Clock();
+const clock = {
+  old: 0, elapsed: 0, started: false,
+  getDelta() {
+    const now = performance.now();
+    if (!this.started) { this.started = true; this.old = now; return 0; }
+    const d = (now - this.old) / 1000;
+    this.old = now;
+    this.elapsed += d;
+    return d;
+  },
+  getElapsedTime() { this.getDelta(); return this.elapsed; },
+};
 let lastHudT = 0;
 let walkPhase = 0;
 const RUN_ACCEL = 14;   // m/s^2 ramp of the predicted ground speed
@@ -12610,9 +12619,9 @@ function setMoveKey(name, down) {
       const gap = now - lastWDownAt;
       tapRun = gap < DOUBLE_TAP_RUN_MS;
       lastWDownAt = now;
-      console.log(`[run] W down: gap since previous press ${Math.round(gap)}ms (window ${DOUBLE_TAP_RUN_MS}ms) -> tapRun=${tapRun}, flying=${flying}`);
+      dbg(`[run] W down: gap since previous press ${Math.round(gap)}ms (window ${DOUBLE_TAP_RUN_MS}ms) -> tapRun=${tapRun}, flying=${flying}`);
     } else {
-      if (tapRun) console.log('[run] W up: tapRun cleared');
+      if (tapRun) dbg('[run] W up: tapRun cleared');
       tapRun = false;
     }
   }
@@ -12866,7 +12875,7 @@ function animate() {
       const speed = flying ? target : groundSpeedCur;
       if (running !== lastRunLogged) {
         lastRunLogged = running;
-        console.log(`[run] ${running ? 'RUN' : 'walk'}: tapRun=${tapRun} shift=${keyHeld('shift')} hold=${moveHoldStart ? Math.round(performance.now() - moveHoldStart) : 0}ms sentFAST=${!!(currentMoveKeys() & CTRL_FAST_AT)} flying=${flying}`);
+        dbg(`[run] ${running ? 'RUN' : 'walk'}: tapRun=${tapRun} shift=${keyHeld('shift')} hold=${moveHoldStart ? Math.round(performance.now() - moveHoldStart) : 0}ms sentFAST=${!!(currentMoveKeys() & CTRL_FAST_AT)} flying=${flying}`);
       }
       move.normalize();
       const hlen = Math.hypot(move.x, move.z);

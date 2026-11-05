@@ -1,3 +1,7 @@
+// Status lines only with ?debug in the page URL.
+const VOICE_DEBUG = /[?&]debug\b/.test(globalThis.location?.search || '');
+const vlog = (...args) => { if (VOICE_DEBUG) console.log(...args); };
+
 // WebRTC voice client for the CraftStorm web viewer — the SAME path Firestorm
 // takes to the SAME service (wolfvoice), so browser and native users land in
 // the same room with the same spatialisation.
@@ -273,7 +277,7 @@ export class VoiceClient {
     this.dc = this.pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
     this.dc.onopen = () => this._onDataChannelOpen();
     this.dc.onmessage = (e) => this._onDataChannelMessage(e);
-    this.dc.onclose = () => console.log('[voice] data channel closed');
+    this.dc.onclose = () => vlog('[voice] data channel closed');
     for (const track of this.localStream.getAudioTracks()) this.pc.addTrack(track, this.localStream);
     this.pc.ontrack = (e) => this._attachRemoteAudio(e.streams[0] || new MediaStream([e.track]));
     this.pc.onicecandidate = (e) => this._onLocalCandidate(e.candidate);
@@ -301,13 +305,13 @@ export class VoiceClient {
 
     this.viewerSession = String(reply.viewer_session);
     await this.pc.setRemoteDescription({ type: 'answer', sdp: String(sdp) });
-    console.log(`[voice] session ${this.viewerSession} negotiated`);
+    vlog(`[voice] session ${this.viewerSession} negotiated`);
     this._flushCandidates();
   }
 
   _onConnectionState() {
     const st = this.pc?.connectionState;
-    console.log(`[voice] connection state ${st}`);
+    vlog(`[voice] connection state ${st}`);
     if (st === 'failed') {
       this.failMessage = 'Voice could not connect — the network may be blocking UDP.';
       this.state = 'failed';
@@ -336,7 +340,7 @@ export class VoiceClient {
     // No PannerNode: the server already produced a per-listener stereo mix.
     this.remoteSource = this.audioCtx.createMediaStreamSource(stream);
     this.remoteSource.connect(this.masterGain);
-    console.log('[voice] mixed stream attached');
+    vlog('[voice] mixed stream attached');
   }
 
   _ensureAudioGraph() {
@@ -409,7 +413,7 @@ export class VoiceClient {
   }
 
   _onDataChannelOpen() {
-    console.log('[voice] data channel open');
+    vlog('[voice] data channel open');
     this._ensureAudioGraph();
     this._sendData({ j: { p: true } }); // primary region join
     this._startPositionUpdates();

@@ -7152,6 +7152,13 @@ async def serve_texture(texture_id, writer, edge=MAX_TEXTURE_EDGE, format="auto"
     try:
         png = await _get_texture(texture_id, edge, format, agent_id)
     except AssetHTTPError as err:
+        if err.status == 404:
+            # Missing textures are routine in-world (stale ids on old builds), and a
+            # 404 prints a red line with a stack trace in every visitor's console.
+            # 204 says the same thing quietly; the client treats it as "gone for good".
+            writer.write(b"HTTP/1.1 204 No Content\r\nCache-Control: no-store, no-cache\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
         await _asset_error(writer, err)
         return
     ctype = _texture_content_type(png)

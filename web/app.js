@@ -10258,6 +10258,26 @@ window.addEventListener('mouseup', (e) => {
     if (!ph) { try { console.info('[media] pictures', JSON.stringify(mediaLayer.debugPictures(raycaster)), 'cam', camera.position.toArray().map((n) => +n.toFixed(1)).join(','), 'dir', raycaster.ray.direction.toArray().map((n) => +n.toFixed(2)).join(',')); } catch (err) { console.info('[media] debug failed', err); } }
     console.info('[media] click: picture', ph ? ph.distance.toFixed(2) + 'm' : 'none', 'solid', solidDist == null ? 'none' : solidDist.toFixed(2) + 'm', pictureOpened ? '-> opened' : '');
   }
+  // Flat panels (posters, signs, screens): a click also shows the texture full screen.
+  if (!pictureOpened && e.button === 0 && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && loggedIn) {
+    try {
+      const r = renderer.domElement.getBoundingClientRect();
+      if (r.width && r.height) {
+        raycaster.setFromCamera(mouseDownWasLocked ? mouseUV
+          : { x: ((e.clientX - r.left) / r.width) * 2 - 1, y: -((e.clientY - r.top) / r.height) * 2 + 1 }, camera);
+        raycaster.far = 60;
+        const hit = raycaster.intersectObjects(pickRoots, true)[0];
+        const o = hit && hit.object;
+        const sc = o && o.userData && o.userData._scale;
+        if (hit && sc && sc.length === 3) {
+          const d = [...sc].map(Math.abs).sort((x, y) => x - y);
+          const mats = o.userData._realMaterial || o.material;
+          const mat = Array.isArray(mats) ? mats[hit.face ? hit.face.materialIndex : 0] : mats;
+          if (d[0] <= 0.4 && d[1] >= 0.7 && mat && mat.map) mediaLayer.viewTexture(mat.map);
+        }
+      }
+    } catch (err) { console.info('[media] panel view failed', err); }
+  }
   if (!pictureOpened && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
     if (e.button === 0) mediaLayer.openPicture(selectedLocalId);
     raycaster.setFromCamera(mouseUV, camera);

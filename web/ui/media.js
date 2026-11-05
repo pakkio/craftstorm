@@ -136,24 +136,24 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     const el = document.createElement('div');
     Object.assign(el.style, { position: 'fixed', inset: '0', zIndex: '100000', background: 'rgba(0,0,0,0.88)',
       display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out' });
-    const img = document.createElement('img');
-    img.src = src;
+    const img = typeof src === 'string' ? document.createElement('img') : src;   // a canvas works as-is
+    if (typeof src === 'string') img.src = src;
     Object.assign(img.style, { maxWidth: '100vw', maxHeight: '100vh', objectFit: 'contain', background: '#fff' });
     const link = document.createElement('a');
-    link.href = pageUrl; link.target = '_blank'; link.rel = 'noopener';
+    link.href = pageUrl || '#'; link.target = '_blank'; link.rel = 'noopener';
     link.textContent = 'Click the page to open it ↗';
     Object.assign(link.style, { position: 'absolute', top: '12px', right: '16px', padding: '6px 12px', borderRadius: '6px',
       background: 'rgba(20,24,32,0.85)', color: '#9fd0ff', font: '14px system-ui, sans-serif', textDecoration: 'none', cursor: 'pointer' });
     link.addEventListener('click', (e) => e.stopPropagation());
     // The picture itself opens the real page (a normal, interactive tab: the site
     // refuses to be framed, so it cannot run inside the viewer); the dark margin closes.
-    img.style.cursor = 'pointer';
-    img.addEventListener('click', (e) => { e.stopPropagation(); if (Date.now() >= armedAt) window.open(pageUrl, '_blank', 'noopener'); });
+    img.style.cursor = pageUrl ? 'pointer' : 'zoom-out';
+    img.addEventListener('click', (e) => { e.stopPropagation(); if (pageUrl && Date.now() >= armedAt) window.open(pageUrl, '_blank', 'noopener'); });
     // Ignore clicks for a moment: the click that opened this must not close it again.
     el.addEventListener('click', () => { if (Date.now() >= armedAt) closeLightbox(); });
     const onKey = (e) => { if (e.key === 'Escape' || e.code === 'Escape') { e.stopPropagation(); e.preventDefault(); closeLightbox(); } };
     window.addEventListener('keydown', onKey, true);
-    el.append(img, link);
+    if (pageUrl) el.append(img, link); else el.append(img);
     // With the mouse captured (look mode) the browser eats the first Escape to release
     // it, so Escape would never reach us: release it ourselves.
     try { document.exitPointerLock && document.exitPointerLock(); } catch {}
@@ -410,6 +410,19 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
       for (const a of active.values()) a.el.remove();
       active.clear();
       for (const [key, p] of pictures) dropPicture(key, p);
+    },
+    // Show an already-loaded texture (a panel / poster in the world) full screen.
+    viewTexture(texture) {
+      const img = texture && texture.image;
+      const w = img && (img.width || img.naturalWidth), h = img && (img.height || img.naturalHeight);
+      if (!w || !h || w < 2) return false;
+      const k = Math.min(1, 2048 / Math.max(w, h));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
+      try { c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); } catch { return false; }
+      Object.assign(c.style, { maxWidth: '100vw', maxHeight: '100vh', objectFit: 'contain', background: '#fff' });
+      showFull(c, null);
+      return true;
     },
     // Console diagnosis for a click that finds no picture.
     debugPictures(raycaster) {

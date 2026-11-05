@@ -3605,6 +3605,75 @@ window.craftMovers = (n = 8) => {
 // different groups hidden, so we can see what the frame time is spent on
 // (avatar attachments vs nearby vs distant objects vs the bare world).
 // Restores everything afterwards and copies the table to the clipboard.
+// Console: walk, then `await craftJitter(5)`. Measures what actually moves or
+// changes frame to frame on the self avatar, so "trembling" and "blinking" can be
+// told apart: position against the camera, pelvis and head against the avatar
+// root, parts switching visibility, textures being swapped or re-uploaded.
+// Jitter = RMS of the second difference, in mm (smooth motion is near 0).
+window.craftJitter = (secs = 5) => new Promise((resolve) => {
+  const series = { relY: [], relXZ: [], pelvisY: [], headY: [], yaw: [] };
+  const dts = [];
+  const flips = new Map(), maps = new Map();
+  let visFlips = 0, mapSwaps = 0, reuploads = 0, last = null, lastT = 0, frames = 0;
+  const seenVis = new Map(), seenMat = new Map();
+  const v = new THREE.Vector3(), w = new THREE.Vector3();
+  const label = (o) => (o.userData && o.userData._localId != null) ? String(o.userData._localId) : (o.type + ':' + o.id);
+  const t0 = performance.now();
+  const step = (t) => {
+    const av = selfAvatarMesh, bones = av.userData.bones;
+    if (bones) {
+      av.updateMatrixWorld(true);
+      camera.updateMatrixWorld();
+      const rel = v.copy(av.position).sub(camera.position);
+      if (last) {
+        series.relY.push(rel.y);
+        series.relXZ.push(Math.hypot(rel.x, rel.z));
+        series.yaw.push(av.rotation.y);
+        dts.push(t - lastT);
+      }
+      for (const [key, name] of [['pelvisY', 'mPelvis'], ['headY', 'mHead']]) {
+        const b = bones.get(name);
+        if (b && last) { b.getWorldPosition(w); series[key].push(w.y - av.position.y); }
+      }
+      last = true; lastT = t;
+      av.traverse((o) => {
+        const was = seenVis.get(o);
+        if (was !== undefined && was !== o.visible) { visFlips++; flips.set(label(o), (flips.get(label(o)) || 0) + 1); }
+        seenVis.set(o, o.visible);
+        if (!o.material) return;
+        for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
+          if (!m) continue;
+          const tex = m.map || null, ver = tex ? tex.version : 0, prev = seenMat.get(m);
+          if (prev && prev.tex !== tex) { mapSwaps++; maps.set(label(o), (maps.get(label(o)) || 0) + 1); }
+          else if (prev && prev.ver !== ver) { reuploads++; maps.set(label(o), (maps.get(label(o)) || 0) + 1); }
+          seenMat.set(m, { tex, ver });
+        }
+      });
+      frames++;
+    }
+    if (t - t0 < secs * 1000) { requestAnimationFrame(step); return; }
+    const jitter = (a) => {
+      if (a.length < 3) return null;
+      let sum = 0, max = 0, rev = 0, prevD = 0;
+      for (let i = 2; i < a.length; i++) {
+        const d = a[i] - 2 * a[i - 1] + a[i - 2];
+        sum += d * d; max = Math.max(max, Math.abs(d));
+        if (i > 2 && d * prevD < 0) rev++;
+        prevD = d;
+      }
+      return { rmsMm: +(Math.sqrt(sum / (a.length - 2)) * 1000).toFixed(2), maxMm: +(max * 1000).toFixed(2), reversals: +(rev / (a.length - 3)).toFixed(2) };
+    };
+    const sorted = [...dts].sort((x, y) => x - y);
+    const top = (m) => [...m.entries()].sort((x, y) => y[1] - x[1]).slice(0, 8);
+    const result = { frames, secs, moving: isMoving, fps: +(dts.length / (dts.reduce((s, d) => s + d, 0) / 1000 || 1)).toFixed(1),
+      frameMs: { p50: +(sorted[sorted.length >> 1] || 0).toFixed(1), p99: +(sorted[Math.floor(sorted.length * 0.99)] || 0).toFixed(1) },
+      avatarVsCameraY: jitter(series.relY), avatarVsCameraXZ: jitter(series.relXZ), pelvisVsRootY: jitter(series.pelvisY), headVsRootY: jitter(series.headY),
+      yawMilliRad: jitter(series.yaw), visFlips, mapSwaps, reuploads, topVisFlips: top(flips), topTextureChanges: top(maps), anims: animTargets.size };
+    console.log('[craftJitter]', JSON.stringify(result));
+    resolve(result);
+  };
+  requestAnimationFrame(step);
+});
 window.craftPerf = async (secs = 3) => {
   // Wall-clock bounded: a background tab gets no animation frames at all,
   // and a rAF-only loop would then never finish.

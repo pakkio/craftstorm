@@ -10238,7 +10238,14 @@ window.addEventListener('mouseup', (e) => {
   // provided nothing solid is in front of it.
   let pictureOpened = false;
   if (e.button === 0 && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && loggedIn) {
-    raycaster.setFromCamera(mouseUV, camera);
+    // Aim with the click's own position: mouseUV is only refreshed by mousemove and sits at
+    // screen centre in look mode, which put the ray nowhere near what was clicked.
+    const _r = renderer.domElement.getBoundingClientRect();
+    if (!mouseDownWasLocked && _r.width && _r.height) {
+      raycaster.setFromCamera({ x: ((e.clientX - _r.left) / _r.width) * 2 - 1, y: -((e.clientY - _r.top) / _r.height) * 2 + 1 }, camera);
+    } else {
+      raycaster.setFromCamera(mouseUV, camera);
+    }
     raycaster.far = 200;
     const ph = mediaLayer.pictureHit(raycaster);
     let solidDist = null;

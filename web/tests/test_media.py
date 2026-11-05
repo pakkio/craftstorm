@@ -1,10 +1,14 @@
 """Media on a prim: URL selection, YouTube embed rewrite, framing rules."""
 import asyncio
+import http.server
 import io
 import os
 import socket
 import struct
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 import types
 import unittest
@@ -196,13 +200,16 @@ class SnapshotProxyTests(unittest.TestCase):
 
 class SnapshotServingTests(unittest.TestCase):
     def setUp(self):
-        for store in (bridge._MEDIA_SNAPSHOT_SOURCES, bridge._MEDIA_SNAPSHOTS,
-                      bridge._MEDIA_SNAPSHOT_FAILED, bridge._MEDIA_SNAPSHOT_TASKS):
-            store.clear()
+        bridge._MEDIA_SNAPSHOT_TASKS.clear()
         bridge._MEDIA_SNAPSHOT_SEM = None   # a semaphore belongs to one event loop
-        p = mock.patch.object(bridge, "_chromium_path", lambda: "/usr/bin/chromium")
-        p.start()
-        self.addCleanup(p.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for name, value in (("_chromium_path", lambda: "/usr/bin/chromium"),
+                            ("MEDIA_SNAPSHOT_DIR", os.path.join(self.tmp.name, "media_snapshots")),
+                            ("LOCK_DIR", os.path.join(self.tmp.name, "locks"))):
+            p = mock.patch.object(bridge, name, value)
+            p.start()
+            self.addCleanup(p.stop)
 
     class Writer:
         def __init__(self):
@@ -251,7 +258,10 @@ class SnapshotServingTests(unittest.TestCase):
 
     def test_stale_picture_is_served_while_a_new_one_renders(self):
         key = self.key()
-        bridge._MEDIA_SNAPSHOTS[key] = (b"OLD", time.time() - bridge.MEDIA_SNAPSHOT_TTL - 1)
+        path = bridge._media_snapshot_path(key, ".jpg")
+        bridge._media_snapshot_write(path, b"OLD")
+        old = time.time() - bridge.MEDIA_SNAPSHOT_TTL - 1
+        os.utime(path, (old, old))
         started = []
 
         def start(k, source):
@@ -261,6 +271,113 @@ class SnapshotServingTests(unittest.TestCase):
         with mock.patch.object(bridge, "_media_snapshot_start", start):
             self.assertTrue(self.serve(key).endswith(b"OLD"))
         self.assertEqual(started, [key])
+
+    def test_a_tampered_registration_is_not_rendered(self):
+        key = self.key()
+        bridge._media_snapshot_write(bridge._media_snapshot_path(key, ".json"),
+                                     b'{"url": "http://example.com:9200/", "width": 64, "height": 64}')
+        with mock.patch.object(bridge, "_render_media_snapshot", side_effect=AssertionError("must not render")):
+            self.assertIn(b"404", self.serve(key))
+
+    def test_store_is_bounded_oldest_first(self):
+        with mock.patch.object(bridge, "MEDIA_SNAPSHOT_MAX_SOURCES", 2):
+            first = self.key("https://a.example/")
+            os.utime(bridge._media_snapshot_path(first, ".json"), (1, 1))
+            self.key("https://b.example/")
+            self.key("https://c.example/")
+        self.assertIsNone(bridge._media_snapshot_source(first))
+        self.assertEqual(len(os.listdir(bridge.MEDIA_SNAPSHOT_DIR)), 2)
+
+    def test_second_shard_waiting_on_the_lock_uses_the_first_ones_render(self):
+        key = self.key()
+        source = bridge._media_snapshot_source(key)
+        render = mock.AsyncMock(return_value=b"JPEG")
+
+        async def run():
+            with mock.patch.object(bridge, "_render_media_snapshot", render):
+                await bridge._media_snapshot_refresh(key, source)
+                bridge._MEDIA_SNAPSHOT_SEM = None
+                await bridge._media_snapshot_refresh(key, source)
+        asyncio.run(run())
+        self.assertEqual(render.await_count, 1)
+
+
+class SnapshotAcrossProcessesTests(unittest.TestCase):
+    """Real separate processes sharing a cache directory, as cluster.py shards do."""
+
+    def test_url_registered_by_one_shard_is_served_by_another(self):
+        with tempfile.TemporaryDirectory() as cache:
+            env = dict(os.environ, CRAFTSTORM_CACHE_DIR=cache, CRAFTSTORM_CHROMIUM="/usr/bin/chromium")
+            web = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            code = ("import bridge, sys;"
+                    "p = bridge._media_snapshot_register('https://example.com/', 64, 64);"
+                    "k = p.rsplit('/', 1)[1];"
+                    "bridge._media_snapshot_write(bridge._media_snapshot_path(k, '.jpg'), b'FROM-SHARD-A');"
+                    "sys.stdout.write('KEY=' + k)")
+            out = subprocess.run([sys.executable, "-c", code], cwd=web, env=env, capture_output=True,
+                                 text=True, timeout=120)
+            self.assertEqual(out.returncode, 0, out.stderr[-500:])
+            key = out.stdout.rsplit("KEY=", 1)[1].strip()
+            render = mock.AsyncMock(side_effect=AssertionError("must not render"))
+            with mock.patch.object(bridge, "MEDIA_SNAPSHOT_DIR", os.path.join(cache, "media_snapshots")), \
+                    mock.patch.object(bridge, "_render_media_snapshot", render):
+                w = SnapshotServingTests.Writer()
+                asyncio.run(bridge.serve_media_snapshot(key, w))
+            self.assertTrue(w.data.endswith(b"FROM-SHARD-A"), w.data[:80])
+
+
+class FrameCheckAddressTests(unittest.TestCase):
+    """_frame_check fetches whatever a prim names, so it must not reach this host."""
+
+    def setUp(self):
+        bridge._FRAME_CHECK_CACHE.clear()
+        self.hits = []
+        self.servers = []
+
+    def serve(self, address, status=200, headers=()):
+        hits = self.hits
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append((address, self.path))
+                self.send_response(status)
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.ThreadingHTTPServer((address, 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)   # runs second: cleanups are last-in, first-out
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def test_private_address_is_never_contacted(self):
+        port = self.serve("127.0.0.1")
+        self.assertTrue(bridge._frame_check(f"http://127.0.0.1:{port}/secret", "craft.edu3d.it"))
+        self.assertEqual(self.hits, [])
+
+    def test_public_page_is_still_checked(self):
+        # 127.0.0.2 stands in for a public address; 127.0.0.1 stays private.
+        port = self.serve("127.0.0.2", headers=[("X-Frame-Options", "SAMEORIGIN")])
+        with mock.patch.object(bridge, "_ip_is_public", lambda a: a == "127.0.0.2"):
+            self.assertFalse(bridge._frame_check(f"http://127.0.0.2:{port}/page", "craft.edu3d.it"))
+        self.assertEqual(self.hits, [("127.0.0.2", "/page")])
+
+    def test_redirect_to_a_private_address_is_not_followed(self):
+        secret = self.serve("127.0.0.1")
+        port = self.serve("127.0.0.2", status=302, headers=[("Location", f"http://127.0.0.1:{secret}/secret")])
+        with mock.patch.object(bridge, "_ip_is_public", lambda a: a == "127.0.0.2"):
+            self.assertTrue(bridge._frame_check(f"http://127.0.0.2:{port}/page", "craft.edu3d.it"))
+        self.assertEqual(self.hits, [("127.0.0.2", "/page")])
+
+    def test_redirect_to_a_file_url_goes_nowhere(self):
+        port = self.serve("127.0.0.2", status=302, headers=[("Location", "file:///etc/passwd")])
+        with mock.patch.object(bridge, "_ip_is_public", lambda a: a == "127.0.0.2"):
+            self.assertTrue(bridge._frame_check(f"http://127.0.0.2:{port}/page", "craft.edu3d.it"))
 
 
 class SnapshotImageTests(unittest.TestCase):
@@ -276,6 +393,21 @@ class SnapshotImageTests(unittest.TestCase):
         jpeg = bridge._media_snapshot_to_jpeg(self.png((100, 80), True), 64, 64)
         self.assertEqual(bridge.Image.open(io.BytesIO(jpeg)).size, (64, 64))
         self.assertEqual(jpeg[:2], b"\xff\xd8")
+
+    def test_bottom_of_the_capture_is_cut_off_not_squeezed_in(self):
+        # Black bar along the bottom, as a cookie notice would be.
+        image = bridge.Image.new("RGB", (64, 64 + bridge.MEDIA_SNAPSHOT_BOTTOM_CROP), (255, 255, 255))
+        image.paste((0, 0, 0), (0, 64, 64, image.height))
+        image.putpixel((0, 0), (200, 0, 0))
+        out = io.BytesIO()
+        image.save(out, "PNG")
+        result = bridge.Image.open(io.BytesIO(bridge._media_snapshot_to_jpeg(out.getvalue(), 64, 64)))
+        self.assertEqual(result.size, (64, 64))
+        self.assertGreater(min(result.convert("RGB").getpixel((32, 63))), 200)   # still white, no bar
+
+    def test_capture_window_is_taller_than_the_picture(self):
+        args = bridge._media_snapshot_args("https://e.example/", 1024, 768, "/p", "/s.png", 4321)
+        self.assertIn(f"--window-size=1024,{768 + bridge.MEDIA_SNAPSHOT_BOTTOM_CROP}", args)
 
     def test_blank_capture_is_a_failure_not_a_picture(self):
         with self.assertRaises(ValueError):

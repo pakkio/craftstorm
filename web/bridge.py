@@ -186,7 +186,8 @@ def _cache_sweep():
         return 0, 0
     cutoff = time.time() - CACHE_MAX_AGE_DAYS * 86400
     removed = freed = 0
-    for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR, SOUND_CACHE_DIR):
+    for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR, SOUND_CACHE_DIR,
+                 MEDIA_SNAPSHOT_DIR):
         for dirpath, _dirnames, filenames in os.walk(root):
             for name in filenames:
                 path = os.path.join(dirpath, name)
@@ -1526,7 +1527,7 @@ class Session:
                 item = {"face": face, "url": src, "originalUrl": url, "frameable": frameable,
                         "width": width, "height": height}
                 if not frameable:
-                    snapshot = _media_snapshot_register(src, width, height)
+                    snapshot = await loop.run_in_executor(None, _media_snapshot_register, src, width, height)
                     if snapshot:
                         item["snapshot"] = snapshot
                 faces.append(item)
@@ -4878,13 +4879,65 @@ def _headers_allow_framing(headers, page_host):
     return xfo not in ("DENY", "SAMEORIGIN")
 
 
+def _public_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, **_kw):
+    """socket.create_connection that only reaches public addresses, connecting to
+    the address it checked. At this level it covers redirects and DNS rebinding too."""
+    host, port = address
+    addresses = [info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    if not addresses or not all(_ip_is_public(a) for a in addresses):
+        raise OSError(f"{host} is not a public address")
+    failure = None
+    for ip in addresses:
+        try:
+            return socket.create_connection((ip, port), timeout)
+        except OSError as e:
+            failure = e
+    raise failure
+
+
+class _PublicHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _public_create_connection
+
+
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _public_create_connection
+
+
+class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PublicHTTPConnection, req)
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PublicHTTPSConnection, req, context=ssl.create_default_context())
+
+
+def _public_only_opener():
+    """http(s) to public addresses and nothing else: no proxies from the
+    environment, and no ftp or file handlers for a redirect to land on."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.UnknownHandler(), urllib.request.HTTPDefaultErrorHandler(),
+                    urllib.request.HTTPRedirectHandler(), urllib.request.HTTPErrorProcessor(),
+                    _PublicHTTPHandler(), _PublicHTTPSHandler()):
+        opener.add_handler(handler)
+    return opener
+
+
+_FRAME_CHECK_OPENER = _public_only_opener()
 _FRAME_CHECK_CACHE = {}
 _FRAME_CHECK_TTL = 3600.0
 
 
 def _frame_check(url, page_host, timeout=8.0):
     """GET the page's headers once an hour and decide whether it can be framed.
-    A network failure answers True: let the browser try rather than hide it."""
+    A network failure answers True: let the browser try rather than hide it. That
+    includes a URL or redirect naming a private address, which this host must not
+    fetch for whoever built the prim: the browser is the only one to try it."""
     key = (url, page_host)
     now = time.time()
     hit = _FRAME_CHECK_CACHE.get(key)
@@ -4893,7 +4946,7 @@ def _frame_check(url, page_host, timeout=8.0):
     ok = True
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (CraftStorm media check)"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _FRAME_CHECK_OPENER.open(req, timeout=timeout) as resp:
             ok = _headers_allow_framing(resp.headers, page_host)
     except Exception as e:
         _log(f"media frame check {url}: {e}")
@@ -4915,21 +4968,85 @@ def _frame_check(url, page_host, timeout=8.0):
 #    redirects, subresources and DNS rebinding cannot reach this host's services;
 #  * it runs as an unprivileged user with an empty environment and a profile that
 #    is deleted afterwards, one render at a time, with time and byte limits.
+#
+# Everything lives in the shared cache directory, so cluster.py shards share it: a
+# URL one shard registered can be fetched from any other, and one render serves all.
+MEDIA_SNAPSHOT_DIR = os.path.join(CACHE_DIR, "media_snapshots")
 MEDIA_SNAPSHOT_ENABLED = os.environ.get("CRAFTSTORM_MEDIA_SNAPSHOT", "1") != "0"
 MEDIA_SNAPSHOT_USER = os.environ.get("CRAFTSTORM_MEDIA_SNAPSHOT_USER", "nobody")
 MEDIA_SNAPSHOT_TTL = float(os.environ.get("CRAFTSTORM_MEDIA_SNAPSHOT_TTL", "300"))
 MEDIA_SNAPSHOT_RETRY = 60.0       # after a failure, do not try again for this long
 MEDIA_SNAPSHOT_TIMEOUT = 45.0     # whole render, including Chromium startup
 MEDIA_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024   # per render, through the proxy
-MEDIA_SNAPSHOT_MAX_SOURCES = 256
-MEDIA_SNAPSHOT_MAX_KEPT = 32
+MEDIA_SNAPSHOT_MAX_SOURCES = 4096
+MEDIA_SNAPSHOT_MAX_KEPT = 256
 MEDIA_SNAPSHOT_PORTS = (80, 443)
+# Captured taller than needed, then cut back: cookie notices and similar bars are
+# pinned to the bottom of the window, so they land in the part that is thrown away.
+MEDIA_SNAPSHOT_BOTTOM_CROP = 160
 _MEDIA_SNAPSHOT_KEY = re.compile(r"[0-9a-f]{32}\.jpg")
-_MEDIA_SNAPSHOT_SOURCES = OrderedDict()   # key -> (url, width, height)
-_MEDIA_SNAPSHOTS = OrderedDict()          # key -> (jpeg bytes, time rendered)
-_MEDIA_SNAPSHOT_FAILED = {}               # key -> time of the last failure
-_MEDIA_SNAPSHOT_TASKS = {}                # key -> render in progress
+_MEDIA_SNAPSHOT_TASKS = {}                # key -> render in progress in this process
 _MEDIA_SNAPSHOT_SEM = None
+
+
+def _media_snapshot_path(key, ext):
+    """<hash>.json: what to render; .jpg: the picture, its mtime being when it was
+    rendered; .failed: its mtime being the last failure."""
+    return os.path.join(MEDIA_SNAPSHOT_DIR, key[:-len(".jpg")] + ext)
+
+
+def _media_snapshot_write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = _tmp_path(path)
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _media_snapshot_prune(ext, keep):
+    """Keep the store bounded, oldest first; prims can name any number of URLs."""
+    try:
+        entries = [e for e in os.scandir(MEDIA_SNAPSHOT_DIR) if e.name.endswith(ext)]
+        if len(entries) <= keep:
+            return
+        entries.sort(key=lambda e: e.stat().st_mtime)
+        for entry in entries[:len(entries) - keep]:
+            os.remove(entry.path)
+    except OSError:
+        pass
+
+
+def _media_snapshot_source(key):
+    """(url, width, height) if this key was registered by any shard, else None.
+    The file is ours, but it still names a URL for Chromium, so it is checked again."""
+    if not _MEDIA_SNAPSHOT_KEY.fullmatch(key):
+        return None
+    try:
+        with open(_media_snapshot_path(key, ".json"), encoding="utf-8") as f:
+            source = json.load(f)
+        url, width, height = source["url"], int(source["width"]), int(source["height"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return (url, width, height) if _media_snapshot_url_ok(url) else None
+
+
+def _media_snapshot_load(key):
+    """(jpeg bytes, time rendered), or None."""
+    try:
+        path = _media_snapshot_path(key, ".jpg")
+        rendered = os.path.getmtime(path)
+        with open(path, "rb") as f:
+            return f.read(), rendered
+    except OSError:
+        return None
+
+
+def _media_snapshot_age(key, ext):
+    """Seconds since this file was written; None if it does not exist."""
+    try:
+        return time.time() - os.path.getmtime(_media_snapshot_path(key, ext))
+    except OSError:
+        return None
 
 
 def _chromium_path():
@@ -5102,11 +5219,13 @@ def _media_snapshot_register(url, width=0, height=0):
         return None
     w, h = _media_snapshot_size(width, height)
     key = hashlib.sha256(f"{url}|{w}|{h}".encode()).hexdigest()[:32] + ".jpg"
-    _MEDIA_SNAPSHOT_SOURCES[key] = (url, w, h)
-    _MEDIA_SNAPSHOT_SOURCES.move_to_end(key)
-    while len(_MEDIA_SNAPSHOT_SOURCES) > MEDIA_SNAPSHOT_MAX_SOURCES:
-        old, _ = _MEDIA_SNAPSHOT_SOURCES.popitem(last=False)
-        _MEDIA_SNAPSHOTS.pop(old, None)
+    try:
+        _media_snapshot_write(_media_snapshot_path(key, ".json"),
+                              json.dumps({"url": url, "width": w, "height": h}).encode())
+    except OSError as e:
+        _log(f"media snapshot register {url}: {e}")
+        return None
+    _media_snapshot_prune(".json", MEDIA_SNAPSHOT_MAX_SOURCES)
     return f"/media-snapshot/{key}"
 
 
@@ -5116,6 +5235,8 @@ def _media_snapshot_to_jpeg(png, width, height):
     if image.width * image.height > 16_000_000:
         raise ValueError(f"capture too large: {image.size}")
     image = image.convert("RGB")
+    if image.height > height:
+        image = image.crop((0, 0, image.width, height))   # see MEDIA_SNAPSHOT_BOTTOM_CROP
     if all(low == high for low, high in image.getextrema()):
         raise ValueError("capture is blank")
     if image.size != (width, height):
@@ -5133,7 +5254,7 @@ def _media_snapshot_args(url, width, height, profile, shot, proxy_port):
         "--disable-component-update", "--disable-default-apps", "--disable-dev-shm-usage",
         "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         f"--proxy-server=http://127.0.0.1:{proxy_port}", "--proxy-bypass-list=<-loopback>",
-        f"--user-data-dir={profile}", f"--window-size={width},{height}",
+        f"--user-data-dir={profile}", f"--window-size={width},{height + MEDIA_SNAPSHOT_BOTTOM_CROP}",
         "--virtual-time-budget=10000", f"--screenshot={shot}", url,
     ]
 
@@ -5201,19 +5322,32 @@ async def _media_snapshot_refresh(key, source):
     if _MEDIA_SNAPSHOT_SEM is None:
         _MEDIA_SNAPSHOT_SEM = asyncio.Semaphore(1)
     url, width, height = source
+    # The semaphore queues this shard's renders, the lock queues all shards': one
+    # Chromium at a time on the host, and whoever waited finds the result on disk.
     async with _MEDIA_SNAPSHOT_SEM:
-        started = time.time()
-        try:
-            jpeg = await _render_media_snapshot(url, width, height)
-        except Exception as e:
-            _MEDIA_SNAPSHOT_FAILED[key] = time.time()
-            _log(f"media snapshot {url}: {e}")
-            return
-    _MEDIA_SNAPSHOT_FAILED.pop(key, None)
-    _MEDIA_SNAPSHOTS[key] = (jpeg, time.time())
-    _MEDIA_SNAPSHOTS.move_to_end(key)
-    while len(_MEDIA_SNAPSHOTS) > MEDIA_SNAPSHOT_MAX_KEPT:
-        _MEDIA_SNAPSHOTS.popitem(last=False)
+        async with _FetchLock("media-snapshot"):
+            age = _media_snapshot_age(key, ".jpg")
+            if age is not None and age < MEDIA_SNAPSHOT_TTL:
+                return
+            failed = _media_snapshot_age(key, ".failed")
+            if failed is not None and failed < MEDIA_SNAPSHOT_RETRY:
+                return
+            started = time.time()
+            try:
+                jpeg = await _render_media_snapshot(url, width, height)
+                _media_snapshot_write(_media_snapshot_path(key, ".jpg"), jpeg)
+            except Exception as e:
+                _log(f"media snapshot {url}: {e}")
+                try:
+                    _media_snapshot_write(_media_snapshot_path(key, ".failed"), b"")
+                except OSError:
+                    pass
+                return
+    try:
+        os.remove(_media_snapshot_path(key, ".failed"))
+    except OSError:
+        pass
+    _media_snapshot_prune(".jpg", MEDIA_SNAPSHOT_MAX_KEPT)
     _log(f"media snapshot {url}: {len(jpeg)} bytes in {time.time() - started:.1f}s")
 
 
@@ -5222,8 +5356,8 @@ def _media_snapshot_start(key, source):
     task = _MEDIA_SNAPSHOT_TASKS.get(key)
     if task is not None:
         return task
-    failed = _MEDIA_SNAPSHOT_FAILED.get(key)
-    if failed is not None and time.time() - failed < MEDIA_SNAPSHOT_RETRY:
+    failed = _media_snapshot_age(key, ".failed")
+    if failed is not None and failed < MEDIA_SNAPSHOT_RETRY:
         return None
     task = asyncio.ensure_future(_media_snapshot_refresh(key, source))
     _MEDIA_SNAPSHOT_TASKS[key] = task
@@ -5234,17 +5368,18 @@ def _media_snapshot_start(key, source):
 async def serve_media_snapshot(key, writer):
     """The picture for a registered key. A stale picture is served straight away
     while a new one renders behind it; only the first request has to wait."""
-    source = _MEDIA_SNAPSHOT_SOURCES.get(key) if _MEDIA_SNAPSHOT_KEY.fullmatch(key) else None
+    loop = asyncio.get_event_loop()
+    source = await loop.run_in_executor(None, _media_snapshot_source, key)
     if source is None:
         writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         await writer.drain()
         return
-    entry = _MEDIA_SNAPSHOTS.get(key)
+    entry = await loop.run_in_executor(None, _media_snapshot_load, key)
     if entry is None or time.time() - entry[1] >= MEDIA_SNAPSHOT_TTL:
         task = _media_snapshot_start(key, source)
         if entry is None and task is not None:
             await asyncio.shield(task)
-            entry = _MEDIA_SNAPSHOTS.get(key)
+            entry = await loop.run_in_executor(None, _media_snapshot_load, key)
     if entry is None:
         writer.write(b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         await writer.drain()
@@ -7304,7 +7439,7 @@ async def _mcp_call_tool(name, args):
         try:
             import shutil
             import os
-            for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR):
+            for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR, MEDIA_SNAPSHOT_DIR):
                 if os.path.exists(root):
                     shutil.rmtree(root)
             TEXTURE_PNG_CACHE.clear()

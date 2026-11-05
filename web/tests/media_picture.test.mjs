@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from '../vendor/three.module.js';
-import { pictureQuadGeometry, createMediaLayer, PICTURE_REFRESH_MS } from '../ui/media.js';
+import { pictureQuadGeometry, createMediaLayer, PICTURE_REFRESH_MS, PICTURE_BRIGHTNESS } from '../ui/media.js';
 
 test('picture quad faces outward, with the top of the image along the top edge', () => {
   const V = (x, y, z) => new THREE.Vector3(x, y, z);
@@ -67,7 +67,10 @@ test('a refused page becomes a picture in the scene, not an element over the can
   assert.equal(h.quads()[0].visible, true);
   assert.equal(h.quads()[0].material.map, texture);
   assert.equal(h.quads()[0].material.toneMapped, true, 'tone mapped like the scene');
-  assert.ok(h.quads()[0].material.color.r < 1, 'a little below full white');
+  const color = h.quads()[0].material.color;
+  assert.ok(Math.abs(color.r - PICTURE_BRIGHTNESS) < 1e-6 && color.g === color.r && color.b === color.r,
+    `a grey at ${PICTURE_BRIGHTNESS}, not black or full white (got ${color.getHexString()})`);
+  assert.ok(PICTURE_BRIGHTNESS > 0.5 && PICTURE_BRIGHTNESS < 1);
   assert.equal(h.layer.stats.shown, 0);
   assert.equal(h.layer.openPicture(7), true);
   assert.deepEqual(h.opened, ['https://x.example/orig']);

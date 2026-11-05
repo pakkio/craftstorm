@@ -165,8 +165,10 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     if (!p) {
       // Tone mapped like the rest of the scene: skipping it drew a white page at full
       // pixel brightness next to surfaces that ACES compresses, and it glared.
-      const material = new THREE.MeshBasicMaterial({ color: PICTURE_BRIGHTNESS, fog: false, side: THREE.FrontSide,
+      // A number given as `color` is read as a hex code (0.8 is black), so set it as a scalar.
+      const material = new THREE.MeshBasicMaterial({ fog: false, side: THREE.FrontSide,
         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+      material.color.setScalar(PICTURE_BRIGHTNESS);
       const mesh = new THREE.Mesh(pictureQuadGeometry(THREE, c.wc), material);
       mesh.visible = false;           // nothing to show until the picture arrives
       mesh.raycast = () => {};        // clicks go to the prim underneath

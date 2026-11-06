@@ -8592,6 +8592,7 @@ function handleBridgeMessage(msg) {
     case 'inv_asset':
     case 'obj_contents':
     case 'notecard_saved':
+    case 'upload_document_ready':
       window.dispatchEvent(new CustomEvent('craft-inv', { detail: msg }));
       break;
     case 'avatar_tex':

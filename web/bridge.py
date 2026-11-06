@@ -1191,6 +1191,7 @@ class Session:
         self.viewer_asset_url = None
         self.update_nc_agent_url = None
         self.update_nc_task_url = None
+        self.new_file_inv_url = None
         self.task_contents_waiting = {}   # task fullId -> localId asked for
         self.xfers = {}                   # xfer id -> {"chunks": [...], "localId": .., "taskId": ..}
         self.task_items = {}              # (localId, itemId) -> parsed item, to read/save it later
@@ -1427,6 +1428,8 @@ class Session:
                    "UpdateAvatarAppearance", "UploadBakedTexture",
                    # Saving notecards (inventory and object contents)
                    "UpdateNotecardAgentInventory", "UpdateNotecardTaskInventory",
+                   # Uploading a document (PDF, Office, OpenDocument) into inventory.
+                   "NewFileAgentInventory",
                    # Long-poll event queue: OpenSim delivers ParcelProperties
                    # (parcel name, music stream URL) only through it.
                    "EventQueueGet",
@@ -1575,6 +1578,7 @@ class Session:
                 self.viewer_asset_url = found.get("ViewerAsset")
                 self.update_nc_agent_url = found.get("UpdateNotecardAgentInventory")
                 self.update_nc_task_url = found.get("UpdateNotecardTaskInventory")
+                self.new_file_inv_url = found.get("NewFileAgentInventory")
                 self.update_appearance_url = found.get("UpdateAvatarAppearance")
                 self.upload_baked_url = found.get("UploadBakedTexture")
                 self.event_queue_url = found.get("EventQueueGet")
@@ -2002,6 +2006,48 @@ class Session:
         payload = resp.read()
         conn.close()
         return resp.status, payload
+
+    # ---------------- uploading a document ----------------
+    @staticmethod
+    def _cap_error_message(reply, fallback):
+        """The text of a capability error reply: {"error": {"message": ...}} or a bare message."""
+        if isinstance(reply, dict):
+            err = reply.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"])
+            if isinstance(err, str) and err:
+                return err
+            if reply.get("message"):
+                return str(reply["message"])
+        return fallback
+
+    async def upload_document(self, name, data, folder_id=None):
+        """Store a PDF / Word / Excel / PowerPoint / OpenDocument / text file in inventory as a notecard-typed
+        item holding the file byte for byte (a text file is wrapped into a real notecard); the sim checks
+        the content and adds the extension.
+        Two steps, as for any upload: ask NewFileAgentInventory for an uploader URL, then POST the bytes.
+        Returns {"itemId", "assetId"}; raises RuntimeError with the sim's reason on failure."""
+        cap = self.new_file_inv_url
+        if not cap:
+            raise RuntimeError("this grid offers no file-upload capability")
+        folder = uuidlib.UUID(folder_id) if folder_id else uuidlib.UUID(ZERO_UUID_STR)
+        req = {
+            "folder_id": folder, "asset_type": "notecard", "inventory_type": "notecard",
+            "name": name, "description": "", "next_owner_mask": 0x7FFFFFFF, "group_mask": 0,
+            "everyone_mask": 0, "expected_upload_cost": 0,
+        }
+        loop = asyncio.get_event_loop()
+        status, payload = await loop.run_in_executor(None, self._cap_post_blocking, cap, llsd.format_xml(req))
+        first = llsd.parse_xml(payload) if status == 200 else {}
+        uploader = first.get("uploader") if isinstance(first, dict) else None
+        if not uploader:
+            raise RuntimeError(self._cap_error_message(first, f"HTTP {status}"))
+        status2, payload2 = await loop.run_in_executor(None, self._cap_post_raw_blocking, uploader, data)
+        done = llsd.parse_xml(payload2) if status2 == 200 else {}
+        if not isinstance(done, dict) or done.get("state") != "complete":
+            raise RuntimeError(self._cap_error_message(done, f"upload HTTP {status2}"))
+        _log(f"document upload {name[:40]!r} ok ({len(data)} bytes) -> {done.get('new_asset')}")
+        return {"itemId": str(done.get("new_inventory_item") or ""), "assetId": str(done.get("new_asset") or "")}
 
     # ---------------- object editor (ui/editor.js) ----------------
     async def obj_select(self, local_id, select=True):
@@ -7811,6 +7857,78 @@ async def serve_mcp(reader, headers, writer):
                                "error": {"code": -32601, "message": f"Method not found: {method}"}})
 
 
+# ---------------- document upload (inventory window: "Upload document") ----------------
+# A document can be 10 MB: too big for the websocket (its frames are unmasked in pure Python and it
+# has no size cap). So the browser asks over the websocket for a one-time token, then POSTs the file
+# to /upload_document?token=... on the same origin (the cluster front keeps it on the same shard).
+MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
+DOCUMENT_TOKEN_TTL = 120.0
+_UPLOAD_TOKENS = {}   # token -> (session, name, folder_id, expires)
+
+
+def _issue_upload_token(session, name, folder_id):
+    now = time.monotonic()
+    for stale in [t for t, v in _UPLOAD_TOKENS.items() if v[3] < now]:
+        del _UPLOAD_TOKENS[stale]
+    token = os.urandom(16).hex()
+    _UPLOAD_TOKENS[token] = (session, name, folder_id, now + DOCUMENT_TOKEN_TTL)
+    return token
+
+
+def _take_upload_token(token):
+    """One use only: the token is gone after the first look, valid or not."""
+    entry = _UPLOAD_TOKENS.pop(token, None)
+    if entry is None or entry[3] < time.monotonic():
+        return None
+    return entry
+
+
+def _looks_like_document(data):
+    """A first sanity check; the sim checks the content properly. A PDF header, a zip archive (Office,
+    OpenDocument), UTF-16 text, or anything without NUL bytes (text files have none)."""
+    if not data:
+        return False
+    if b"%PDF-" in data[:1024] or data[:4] == b"PK\x03\x04" or data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return True
+    return b"\x00" not in data[:8192]
+
+
+async def serve_upload_document(reader, headers, writer, path):
+    async def _send(status, obj):
+        body = json.dumps(obj).encode()
+        writer.write((f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+                      f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
+        await writer.drain()
+
+    entry = _take_upload_token(_query_param(path, "token") or "")
+    if entry is None:
+        await _send("403 Forbidden", {"ok": False, "message": "the upload link expired; try again"})
+        return
+    session, name, folder_id, _expires = entry
+    try:
+        length = int(headers.get("content-length", "0"))
+    except ValueError:
+        length = 0
+    if length <= 0 or length > MAX_DOCUMENT_BYTES:
+        await _send("400 Bad Request", {"ok": False, "message": "the file must be between 1 byte and 10 MB"})
+        return
+    try:
+        data = await reader.readexactly(length)
+    except (asyncio.IncompleteReadError, ConnectionResetError):
+        return
+    if not _looks_like_document(data):
+        await _send("400 Bad Request", {"ok": False,
+                    "message": "not a PDF, Word, Excel, PowerPoint, OpenDocument or text file"})
+        return
+    try:
+        result = await session.upload_document(name, data, folder_id)
+    except Exception as e:
+        _log(f"document upload {name[:40]!r} failed: {e}")
+        await _send("502 Bad Gateway", {"ok": False, "message": str(e)})
+        return
+    await _send("200 OK", {"ok": True, "message": "Uploaded", **result})
+
+
 async def handle_conn(reader, writer):
     try:
         req = await read_http_request(reader)
@@ -7826,6 +7944,8 @@ async def handle_conn(reader, writer):
                 clean_path = path.split("?", 1)[0]
                 if method == "POST" and clean_path.rstrip("/") == "/mcp":
                     await serve_mcp(reader, headers, writer)
+                elif method == "POST" and clean_path.rstrip("/") == "/upload_document":
+                    await serve_upload_document(reader, headers, writer, path)
                 elif clean_path.startswith("/texture/"):
                     texture_id = clean_path[len("/texture/"):]
                     try:
@@ -8050,6 +8170,20 @@ async def dispatch(session: Session, cmd: dict):
     elif t == "save_notecard":
         if cmd.get("itemId") and isinstance(cmd.get("text"), str):
             await session.save_notecard(cmd["itemId"], cmd["text"], cmd.get("localId"))
+    elif t == "upload_document_begin":
+        name, size, folder = cmd.get("name"), cmd.get("size"), cmd.get("folderId")
+        try:
+            folder = str(uuidlib.UUID(folder)) if isinstance(folder, str) and folder else None
+        except ValueError:
+            folder = None
+        if (isinstance(name, str) and name.strip() and isinstance(size, int)
+                and not isinstance(size, bool) and 0 < size <= MAX_DOCUMENT_BYTES):
+            token = _issue_upload_token(session, name.strip()[:200], folder)
+            await session.to_browser({"type": "upload_document_ready", "ok": True, "token": token,
+                                      "agentId": str(session.agent_id), "name": name.strip()[:200]})
+        else:
+            await session.to_browser({"type": "upload_document_ready", "ok": False,
+                                      "message": "pick a file between 1 byte and 10 MB"})
     elif t == "obj_flags":
         if cmd.get("localId") is not None:
             await session.obj_flags(cmd["localId"], bool(cmd.get("physical")), bool(cmd.get("temporary")),

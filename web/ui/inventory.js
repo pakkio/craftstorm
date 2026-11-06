@@ -35,7 +35,37 @@ function el(tag, cls, text) {
   return e;
 }
 
-let root, tree, filterBox, status, btnRez, btnWear, btnView;
+let root, tree, filterBox, status, btnRez, btnWear, btnView, fileInput;
+
+// Documents the grid stores as inventory items and scripts read with osOcr(name, ...). The sim checks
+// the content, so the extension list only narrows the file picker.
+const DOCUMENT_ACCEPT = '.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.txt,.md,.csv,.log,text/plain';
+const MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
+let pendingUpload = null;
+
+function beginUpload(file) {
+  if (!window.craftSend) { setStatus('Not connected'); return; }
+  if (!file.size || file.size > MAX_DOCUMENT_BYTES) { setStatus('Pick a file between 1 byte and 10 MB'); return; }
+  pendingUpload = file;
+  setStatus(`Uploading ${file.name}…`);
+  // The bridge answers with a one-time token; the file itself goes over plain HTTP (see bridge.py).
+  window.craftSend({ type: 'upload_document_begin', name: file.name, size: file.size, folderId: null });
+}
+
+async function onUploadReady(msg) {
+  const file = pendingUpload;
+  pendingUpload = null;
+  if (!msg.ok || !file) { setStatus(msg.message || 'Upload did not start'); return; }
+  try {
+    const url = `/upload_document?token=${encodeURIComponent(msg.token)}&agent_id=${encodeURIComponent(msg.agentId || '')}`;
+    const resp = await fetch(url, { method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' } });
+    const out = await resp.json().catch(() => ({}));
+    if (resp.ok && out.ok) { setStatus(`Uploaded ${file.name}`); reset(true); }
+    else setStatus(`Not uploaded: ${out.message || 'HTTP ' + resp.status}`);
+  } catch (e) {
+    setStatus(`Not uploaded: ${e.message}`);
+  }
+}
 
 function build() {
   root = document.getElementById('inventory');
@@ -54,11 +84,23 @@ function build() {
   btnView.title = 'Open the selected item: textures and snapshots in a viewer, anything else as properties (double-click does the same)';
   const btnReload = el('button', 'tbtn', '⟳');
   btnReload.title = 'Reload the inventory from the grid';
+  const btnUpload = el('button', 'tbtn', '📎');
+  btnUpload.title = 'Upload a document (PDF, Word, Excel, PowerPoint, OpenDocument or a text file, up to 10 MB). It is kept in your Notecards folder as a notecard-type item; a script reads its text with osOcr.';
+  fileInput = el('input');
+  fileInput.type = 'file';
+  fileInput.accept = DOCUMENT_ACCEPT;
+  fileInput.hidden = true;
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files && fileInput.files[0];
+    fileInput.value = '';
+    if (file) beginUpload(file);
+  });
+  btnUpload.addEventListener('click', () => fileInput.click());
   btnRez.addEventListener('click', () => act('rez'));
   btnWear.addEventListener('click', () => act('wear'));
   btnView.addEventListener('click', () => act('view'));
   btnReload.addEventListener('click', () => reset(true));
-  bar.append(filterBox, btnRez, btnWear, btnView, btnReload);
+  bar.append(filterBox, btnRez, btnWear, btnView, btnUpload, btnReload, fileInput);
   tree = el('div', 'inv-tree');
   tree.setAttribute('role', 'tree');
   status = el('div', 'inv-status', 'Not loaded yet');
@@ -312,6 +354,8 @@ window.addEventListener('craft-inv', (e) => {
       st.textContent = msg.ok ? 'Saved' : `Not saved: ${msg.message}`;
       st.classList.toggle('bad', !msg.ok);
     }
+  } else if (msg.type === 'upload_document_ready') {
+    onUploadReady(msg);
   } else if (msg.type === 'inv_result') {
     setStatus(msg.message);
   } else if (msg.type === 'inv_asset') {

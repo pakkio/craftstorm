@@ -27,6 +27,7 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llviewermenufile.h"
+#include "fsdocumentopen.h"   // CraftStorm: Upload > Document...
 
 // project includes
 #include "llagent.h"
@@ -946,6 +947,29 @@ class LLFileUploadImage : public view_listener_t
     }
 };
 
+// CraftStorm: Upload > Document... puts a PDF, Word, Excel, PowerPoint or OpenDocument file in inventory as a
+// notecard-typed item (see fsdocumentopen.h); a script reads it with osOcr.
+class LLFileUploadDocument : public view_listener_t
+{
+    bool handleEvent(const LLSD& userdata)
+    {
+        if (gAgentCamera.cameraMouselook())
+        {
+            gAgentCamera.changeCameraToDefault();
+        }
+        LLFilePickerReplyThread::startPicker(
+            [](const std::vector<std::string>& filenames, LLFilePicker::ELoadFilter, LLFilePicker::ESaveFilter)
+            {
+                if (!filenames.empty())
+                {
+                    FSDocumentOpen::upload(filenames[0]);
+                }
+            },
+            LLFilePicker::FFLOAD_ALL, false);
+        return true;
+    }
+};
+
 class LLFileUploadModel : public view_listener_t
 {
     bool handleEvent(const LLSD& userdata)
@@ -1658,6 +1682,7 @@ void init_menu_file()
     view_listener_t::addCommit(new LLFileUploadImage(), "File.UploadImage");
     view_listener_t::addCommit(new LLFileUploadSound(), "File.UploadSound");
     view_listener_t::addCommit(new LLFileUploadAnim(), "File.UploadAnim");
+    view_listener_t::addCommit(new LLFileUploadDocument(), "File.UploadDocument");
     view_listener_t::addCommit(new LLFileUploadModel(), "File.UploadModel");
     view_listener_t::addCommit(new LLFileUploadMaterial(), "File.UploadMaterial");
     view_listener_t::addCommit(new LLFileUploadBulk(), "File.UploadBulk");

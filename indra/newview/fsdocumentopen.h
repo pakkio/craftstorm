@@ -26,6 +26,11 @@ namespace FSDocumentOpen
 
     // Open an item of the agent's own inventory (object_id null) or one inside an object's contents.
     void open(const LLInventoryItem* item, const LLUUID& object_id = LLUUID::null);
+
+    // Upload a PDF, Word, Excel, PowerPoint or OpenDocument file from disk into the agent's inventory as a
+    // notecard-typed item named like the file. The file is checked first: its extension must be one of
+    // those and its content must really be that kind, and it must be at most 10 MB.
+    void upload(const std::string& filename);
 }
 
 #endif // FS_DOCUMENTOPEN_H

@@ -2493,6 +2493,16 @@
                  parameter="Upload Animation,animation" />
             </menu_item_call>
             <menu_item_call
+             label="Document (PDF, Office, OpenDocument)..."
+             layout="topleft"
+             name="Upload Document">
+                <menu_item_call.on_click
+                 function="File.UploadDocument"
+                 parameter="" />
+                <menu_item_call.on_enable
+                 function="File.EnableUpload" />
+            </menu_item_call>
+            <menu_item_call
              label="Mesh Model..."
              layout="topleft"
              name="Upload Model">

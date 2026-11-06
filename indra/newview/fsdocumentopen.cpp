@@ -15,6 +15,11 @@
 #include "llinventory.h"
 #include "llnotificationsutil.h"
 #include "llviewerassetstorage.h"
+#include "llviewerassetupload.h"
+#include "llviewermenufile.h"
+#include "llfloaterperms.h"
+#include "llfoldertype.h"
+#include "llinventorytype.h"
 #include "llviewerinventory.h"
 #include "llviewerobject.h"
 #include "llviewerobjectlist.h"
@@ -205,6 +210,77 @@ void open(const LLInventoryItem* item, const LLUUID& object_id)
                                    &onLoaded,
                                    static_cast<void*>(job),
                                    true);
+}
+
+void upload(const std::string& filename)
+{
+    if (filename.empty())
+    {
+        return;
+    }
+    const std::string name = gDirUtilp->getBaseFileName(filename, false);
+
+    FSDocumentType::Kind byName = FSDocumentType::kindFromName(name);
+    if (byName == FSDocumentType::Kind::None)
+    {
+        tip("Pick a PDF, Word, Excel, PowerPoint or OpenDocument file (pdf, docx, xlsx, pptx, odt, ods, odp).");
+        return;
+    }
+
+    const size_t max_bytes = 10 * 1024 * 1024;   // the grid's limit for a document
+    std::string bytes;
+    {
+        llifstream in(filename.c_str(), std::ios::binary | std::ios::ate);
+        if (!in)
+        {
+            tip("Could not read " + name + ".");
+            return;
+        }
+        std::streamoff size = in.tellg();
+        if (size <= 0 || static_cast<size_t>(size) > max_bytes)
+        {
+            tip(name + " is empty or larger than 10 MB, the limit for a document.");
+            return;
+        }
+        bytes.resize(static_cast<size_t>(size));
+        in.seekg(0);
+        if (!in.read(&bytes[0], size))
+        {
+            tip("Could not read " + name + ".");
+            return;
+        }
+    }
+
+    FSDocumentType::Kind byContent = FSDocumentType::kindFromContent(bytes);
+    if (byContent == FSDocumentType::Kind::None || byContent != byName)
+    {
+        tip(name + " is not a genuine " + FSDocumentType::label(byName) +
+            " (its content does not match its name), so it was not uploaded.");
+        return;
+    }
+
+    // The grid stores it byte for byte as a Notecard-typed asset: asset_type and inventory_type "notecard"
+    // on NewFileAgentInventory. It is free.
+    LLResourceUploadInfo::ptr_t info = std::make_shared<LLNewBufferedResourceUploadInfo>(
+        bytes,
+        LLAssetID::null,
+        name,
+        std::string(),
+        0,
+        LLFolderType::FT_NOTECARD,
+        LLInventoryType::IT_NOTECARD,
+        LLAssetType::AT_NOTECARD,
+        LLFloaterPerms::getNextOwnerPerms("Uploads"),
+        LLFloaterPerms::getGroupPerms("Uploads"),
+        LLFloaterPerms::getEveryonePerms("Uploads"),
+        0,
+        LLUUID::null,
+        true,
+        [name](LLUUID, LLSD) { tip("Uploaded " + name + "."); },
+        [](LLUUID, LLSD, std::string) { return false; });   // not handled here: the viewer shows the grid's reason
+
+    tip("Uploading " + name + "...");
+    upload_new_resource(info);
 }
 
 } // namespace FSDocumentOpen

@@ -53,6 +53,7 @@ import urllib.request
 import uuid as uuidlib
 import xml.etree.ElementTree as ET
 import xml.sax.saxutils as saxutils
+import zipfile
 import zlib
 from collections import OrderedDict
 
@@ -1849,6 +1850,36 @@ class Session:
                                    "message": f"the grid refused ({'not allowed' if status in (401, 403) else 'HTTP ' + str(status)})"}); return
         text = self._notecard_text(data) if kind == "notecard" else data.decode("utf-8", "replace")
         await self.to_browser({**reply, "ok": True, "kind": kind, "text": text})
+
+    async def inv_document(self, item_id):
+        """Open a document kept in inventory (PDF, Office, OpenDocument): fetch the notecard-typed asset,
+        strip the notecard header the grid adds, and answer with a short-lived link to the file."""
+        it = self.inv_items.get(item_id)
+        reply = {"type": "inv_document_ready", "itemId": item_id}
+        if not it:
+            await self.to_browser({**reply, "ok": False, "message": "item not loaded"}); return
+        asset_id = str(it.get("asset_id") or "")
+        if not asset_id or asset_id == ZERO_UUID_STR:
+            await self.to_browser({**reply, "ok": False, "message": "the grid does not reveal this item's content to you"}); return
+        if not self.viewer_asset_url:
+            await self.to_browser({**reply, "ok": False, "message": "this grid offers no ViewerAsset capability"}); return
+        loop = asyncio.get_event_loop()
+        try:
+            status, data = await loop.run_in_executor(None, self._viewer_asset_get_blocking, "notecard_id", asset_id)
+        except Exception as e:
+            await self.to_browser({**reply, "ok": False, "message": str(e)}); return
+        if status != 200:
+            await self.to_browser({**reply, "ok": False,
+                                   "message": f"the grid refused ({'not allowed' if status in (401, 403) else 'HTTP ' + str(status)})"}); return
+        data = _unwrap_notecard(data)
+        found = _sniff_document(data)
+        if found is None:
+            await self.to_browser({**reply, "ok": False, "message": "this item is not a PDF, Office, OpenDocument or text file"}); return
+        label, mime = found
+        name = str(it.get("name") or "document")
+        token = _issue_download_token(self, name, mime, data)
+        await self.to_browser({**reply, "ok": True, "token": token, "agentId": str(self.agent_id), "name": name,
+                               "label": label, "mime": mime, "size": len(data)})
 
     # ---------------- object contents (task inventory) ----------------
     async def obj_contents(self, local_id):
@@ -7857,6 +7888,118 @@ async def serve_mcp(reader, headers, writer):
                                "error": {"code": -32601, "message": f"Method not found: {method}"}})
 
 
+# ---------------- opening a document from inventory ----------------
+# A document is a Notecard-typed asset holding the file's bytes. The grid's asset handler wraps any
+# notecard that does not start with "Linden text version 2" in a notecard header, so what comes over the
+# ViewerAsset capability is  header + file + "}"  and the header names the length in bytes. Strip it, find
+# out what the file is, and hand the browser a short-lived link to it.
+DOCUMENT_DOWNLOAD_TTL = 300.0
+DOCUMENT_DOWNLOAD_MAX = 24            # files held at once across all sessions; the oldest go first
+_DOWNLOADS = OrderedDict()            # token -> (session, name, mime, data, expires)
+
+_OOXML_MIMES = {
+    "word/document.xml": ("Word document", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    "xl/workbook.xml": ("Excel workbook", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "ppt/presentation.xml": ("PowerPoint presentation", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+}
+_ODF_MIMES = {
+    "application/vnd.oasis.opendocument.text": "OpenDocument text",
+    "application/vnd.oasis.opendocument.spreadsheet": "OpenDocument spreadsheet",
+    "application/vnd.oasis.opendocument.presentation": "OpenDocument presentation",
+}
+
+
+def _unwrap_notecard(data):
+    """The bytes inside the notecard header the grid adds. Data that is not wrapped is returned as it is."""
+    if not data.startswith(b"Linden text version"):
+        return data
+    at = data.find(b"Text length ")
+    if at < 0:
+        return data
+    p = at + len(b"Text length ")
+    q = p
+    while q < len(data) and 0x30 <= data[q] <= 0x39:
+        q += 1
+    try:
+        length = int(data[p:q])
+    except ValueError:
+        return data
+    start = data.find(b"\n", q)
+    if start < 0:
+        return data
+    start += 1
+    if length <= 0 or start + length > len(data):
+        return data
+    return data[start:start + length]
+
+
+def _sniff_document(data):
+    """(label, mime) of a PDF, Office, OpenDocument or text file, or None. Never text/html: a file served
+    from the bridge's own origin must not be able to run script there."""
+    if not data:
+        return None
+    if b"%PDF-" in data[:1024]:
+        return "PDF", "application/pdf"
+    if data[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                names = set(z.namelist())
+                if "[Content_Types].xml" in names:
+                    for part, found in _OOXML_MIMES.items():
+                        if part in names:
+                            return found
+                if "mimetype" in names:
+                    mt = z.read("mimetype")[:128].decode("ascii", "replace").strip()
+                    for prefix, label in _ODF_MIMES.items():
+                        if mt.startswith(prefix):
+                            return label, prefix
+        except (zipfile.BadZipFile, OSError, KeyError, RuntimeError):
+            pass
+        return None
+    if b"\x00" not in data[:8192] and not data.startswith(b"Linden text version"):
+        return "Text file", "text/plain; charset=utf-8"
+    return None
+
+
+def _issue_download_token(session, name, mime, data):
+    now = time.monotonic()
+    for stale in [t for t, v in _DOWNLOADS.items() if v[4] < now]:
+        del _DOWNLOADS[stale]
+    while len(_DOWNLOADS) >= DOCUMENT_DOWNLOAD_MAX:
+        _DOWNLOADS.popitem(last=False)
+    token = os.urandom(16).hex()
+    _DOWNLOADS[token] = (session, name, mime, data, now + DOCUMENT_DOWNLOAD_TTL)
+    return token
+
+
+def _content_disposition(name, inline):
+    safe = "".join(c if c.isprintable() and c not in '"\\/\r\n' else "_" for c in name)[:150] or "document"
+    quoted = urllib.parse.quote(safe, safe="")
+    return f'{"inline" if inline else "attachment"}; filename="{safe.encode("ascii", "replace").decode()}"; filename*=UTF-8\'\'{quoted}'
+
+
+async def serve_inv_document(writer, path):
+    token = _query_param(path, "token") or ""
+    entry = _DOWNLOADS.get(token)
+    if entry is None or entry[4] < time.monotonic():
+        body = b"This link has expired."
+        writer.write((f"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n"
+                      f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
+        await writer.drain()
+        return
+    _session, name, mime, data, _expires = entry
+    is_pdf = mime == "application/pdf"
+    inline = is_pdf and _query_param(path, "download") != "1"
+    # A PDF is drawn by the browser's own viewer, which is sandboxed already -- and Chrome refuses to start
+    # it for a response that carries `Content-Security-Policy: sandbox`. Everything else is a download.
+    sandbox = "" if is_pdf else "Content-Security-Policy: sandbox\r\n"
+    writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len(data)}\r\n"
+                  f"Content-Disposition: {_content_disposition(name, inline)}\r\n"
+                  f"Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                  f"{sandbox}Connection: close\r\n\r\n").encode() + data)
+    await writer.drain()
+
+
 # ---------------- document upload (inventory window: "Upload document") ----------------
 # A document can be 10 MB: too big for the websocket (its frames are unmasked in pure Python and it
 # has no size cap). So the browser asks over the websocket for a one-time token, then POSTs the file
@@ -7946,6 +8089,8 @@ async def handle_conn(reader, writer):
                     await serve_mcp(reader, headers, writer)
                 elif method == "POST" and clean_path.rstrip("/") == "/upload_document":
                     await serve_upload_document(reader, headers, writer, path)
+                elif method == "GET" and clean_path.rstrip("/") == "/inv_document":
+                    await serve_inv_document(writer, path)
                 elif clean_path.startswith("/texture/"):
                     texture_id = clean_path[len("/texture/"):]
                     try:
@@ -8170,6 +8315,9 @@ async def dispatch(session: Session, cmd: dict):
     elif t == "save_notecard":
         if cmd.get("itemId") and isinstance(cmd.get("text"), str):
             await session.save_notecard(cmd["itemId"], cmd["text"], cmd.get("localId"))
+    elif t == "inv_document":
+        if cmd.get("itemId"):
+            await session.inv_document(cmd["itemId"])
     elif t == "upload_document_begin":
         name, size, folder = cmd.get("name"), cmd.get("size"), cmd.get("folderId")
         try:

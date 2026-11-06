@@ -28,6 +28,19 @@ const INV_TYPES = {
 };
 const LINK_TYPES = new Set([24, 25]);   // asset types: link, folder link
 
+// Documents are notecard-typed items whose name ends in the file's extension (the grid adds it). Text
+// files are real notecards and keep the notecard icon and viewer.
+const DOCUMENT_KINDS = {
+  pdf: ['📕', 'PDF'], docx: ['📘', 'Word document'], odt: ['📘', 'OpenDocument text'],
+  xlsx: ['📗', 'Excel workbook'], ods: ['📗', 'OpenDocument spreadsheet'],
+  pptx: ['📙', 'PowerPoint presentation'], odp: ['📙', 'OpenDocument presentation'],
+};
+function documentKind(it) {
+  if (!it || it.invType !== 7) return null;
+  const m = /\.([A-Za-z0-9]{3,4})$/.exec(it.name || '');
+  return m ? (DOCUMENT_KINDS[m[1].toLowerCase()] || null) : null;
+}
+
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -65,6 +78,93 @@ async function onUploadReady(msg) {
   } catch (e) {
     setStatus(`Not uploaded: ${e.message}`);
   }
+}
+
+// Open or download a document kept in inventory. The bridge fetches it and answers with a link; a tab
+// is opened first, inside the click, so the browser does not take it for a pop-up.
+const pendingDocuments = new Map();   // itemId -> { mode, win, statusLine }
+
+function requestDocument(it, mode, statusLine) {
+  if (!window.craftSend) { statusLine.textContent = 'Not connected'; return; }
+  const win = mode === 'open' ? window.open('', '_blank') : null;
+  pendingDocuments.set(it.id, { mode, win, statusLine });
+  statusLine.textContent = 'Fetching…';
+  statusLine.classList.remove('bad');
+  window.craftSend({ type: 'inv_document', itemId: it.id });
+}
+
+// The viewer inside the item window: a PDF in the browser's own viewer, Word / Excel / PowerPoint /
+// OpenDocument read and drawn by ui/doc_preview.js. Open (PDF only) and Download stay available.
+function viewDocument(it, label, card) {
+  const actions = el('div', 'inv-doc-actions');
+  const statusLine = el('div', 'inv-doc-status');
+  const content = el('div', 'dp-content');
+  if (label === 'PDF') {
+    const open = el('button', 'tbtn', 'Open in a tab');
+    open.addEventListener('click', () => requestDocument(it, 'open', statusLine));
+    actions.append(open);
+  }
+  const dl = el('button', 'tbtn', 'Download');
+  dl.addEventListener('click', () => requestDocument(it, 'download', statusLine));
+  actions.append(dl);
+  card.append(actions, statusLine, content);
+  if (!window.craftSend) { statusLine.textContent = 'Not connected'; return; }
+  pendingDocuments.set(it.id, { mode: 'view', statusLine, content });
+  statusLine.textContent = 'Loading…';
+  window.craftSend({ type: 'inv_document', itemId: it.id });
+}
+
+async function showDocument(base, msg, statusLine, content) {
+  if (msg.mime === 'application/pdf') {
+    statusLine.textContent = '';
+    const frame = el('iframe', 'dp-frame');
+    frame.title = msg.name || 'PDF';
+    frame.src = base;
+    content.append(frame);
+    return;
+  }
+  statusLine.textContent = `Reading ${msg.name}…`;
+  try {
+    const resp = await fetch(base);
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const preview = await import('./doc_preview.js');
+    const parsed = await preview.parseOffice(await resp.arrayBuffer());
+    preview.renderModel(parsed.model, content);
+    statusLine.textContent = `${parsed.label} — text, tables, sheets and slides; pictures and page layout are not shown.`;
+  } catch (e) {
+    statusLine.textContent = `Cannot show this file here (${e.message}). Use Download.`;
+    statusLine.classList.add('bad');
+  }
+}
+
+function onDocumentReady(msg) {
+  const pending = pendingDocuments.get(msg.itemId);
+  pendingDocuments.delete(msg.itemId);
+  if (!pending) return;
+  const { mode, win, statusLine, content } = pending;
+  if (!msg.ok) {
+    if (win) win.close();
+    statusLine.textContent = `Cannot open: ${msg.message}`;
+    statusLine.classList.add('bad');
+    return;
+  }
+  const base = `/inv_document?token=${encodeURIComponent(msg.token)}&agent_id=${encodeURIComponent(msg.agentId || '')}`;
+  if (mode === 'view') { showDocument(base, msg, statusLine, content); return; }
+  if (mode === 'open') {
+    if (win) { win.location.href = base; statusLine.textContent = ''; return; }
+    statusLine.textContent = '';
+    const a = el('a', null, 'Click to open the file');
+    a.href = base; a.target = '_blank'; a.rel = 'noopener';
+    statusLine.append(a);
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = `${base}&download=1`;
+  a.download = msg.name || 'document';
+  document.body.append(a);
+  a.click();
+  a.remove();
+  statusLine.textContent = `Downloading ${msg.name} (${(msg.size / 1024).toFixed(0)} KB)`;
 }
 
 function build() {
@@ -168,6 +268,8 @@ function pumpBackground() {
 
 function itemIcon(it) {
   if (LINK_TYPES.has(it.type)) return '🔗';
+  const doc = documentKind(it);
+  if (doc) return doc[0];
   return (INV_TYPES[it.invType] || ['•'])[0];
 }
 
@@ -177,7 +279,8 @@ function rowFor(it, depth, path) {
   row.setAttribute('role', 'treeitem');
   row.append(el('span', 'inv-ico', itemIcon(it)), el('span', 'inv-name', it.name));
   if (path) row.append(el('span', 'inv-path', path));
-  row.title = `${(INV_TYPES[it.invType] || ['', 'Item'])[1]}${it.desc ? ' — ' + it.desc : ''}`;
+  const docKind = documentKind(it);
+  row.title = `${docKind ? docKind[1] : (INV_TYPES[it.invType] || ['', 'Item'])[1]}${it.desc ? ' — ' + it.desc : ''}`;
   row.addEventListener('click', () => { INV.selected = it.id; render(); });
   row.addEventListener('dblclick', () => { INV.selected = it.id; render(); act('view'); });
   return row;
@@ -269,7 +372,13 @@ function view(it, target, ctx = {}) {
   overlay.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') done(); });
   overlay.tabIndex = -1;
   card.append(close, el('h3', 'inv-title', t.name));
-  if (t.invType === 7 || t.invType === 10) {
+  const docKind = ctx.localId == null ? documentKind(t) : null;
+  if (docKind) {
+    // The grid keeps the file as is inside a notecard-typed item; a notecard viewer would show noise.
+    // The bridge fetches it; a PDF goes to the browser's own viewer, the other formats are read here.
+    card.classList.add('inv-card-wide');
+    viewDocument(t, docKind[1], card);
+  } else if (t.invType === 7 || t.invType === 10) {
     // Notecard / script text, fetched through the bridge. Script code needs
     // modify permission, as in the viewer; the grid applies its own rules too.
     const pre = el('pre', 'inv-text', 'Loading…');
@@ -356,6 +465,8 @@ window.addEventListener('craft-inv', (e) => {
     }
   } else if (msg.type === 'upload_document_ready') {
     onUploadReady(msg);
+  } else if (msg.type === 'inv_document_ready') {
+    onDocumentReady(msg);
   } else if (msg.type === 'inv_result') {
     setStatus(msg.message);
   } else if (msg.type === 'inv_asset') {

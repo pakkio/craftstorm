@@ -1,11 +1,29 @@
 # Web stability and performance handover
 
+**Status 2026-11-06:** items 1-11, 13 and 14 below are implemented (the fix is present in the code, named in the table; each item's text is kept as the original problem statement). Item 12 was superseded: `assets/bvh.js` was rewritten and its queries go through `acceleratedRaycast` in world space, which handles scale. Item 15 is still open (`npm start` runs `bridge.js`). Both test suites pass at last run: 163 Node tests in 17 files (`npm test`) and 199 Python tests (`python -m pytest tests`).
+
+| # | Where the fix lives |
+|---|---|
+| 1 | `runtime/bridge_client.js`: every socket callback starts with `if (this.socket !== socket) return;` |
+| 2 | `voice/voice_client.js`: `_generation` is bumped on teardown and stale async work is dropped |
+| 3 | `bridge.py`: `Session._background_tasks`, cancelled in `logout()` |
+| 4 | `bridge.py`: `_schedule_browser_flush()` is called again when a flush finishes |
+| 5 | `bridge.py`: `_handle_kill_object()` discards the ID from `_sent_to_browser` |
+| 6 | `app.js`: cached prim materials are replaced, not mutated (`primMaterialCache`) |
+| 7 | `app.js`: `tex.userData.reqState` (`deferred`, `failed-retryable`, ...); not extracted to `assets/texture_request_queue.js` |
+| 8 | `app.js`: `pendingTextureUploadByTexture` |
+| 9 | `app.js`: `mat.userData._texAnimOwn` for animated-material clones |
+| 10 | `app.js`: `pendingSculptGeometryByKey` |
+| 11 | `app.js`: instance groups track `liveCount` |
+| 13 | `app.js`: `failMeshWorkerJobs()` settles pending jobs when the mesh worker fails |
+| 14 | `app.js` and `assets/bvh.js`: `queueGeometryBVH` builds BVHs in idle slices |
+
 This handover covers the issues found in the 2026-09-08 review. It is an implementation order, not a request to rewrite the renderer at once. The existing working tree is already dirty; preserve unrelated changes in `app.js`, `bridge.py`, and `assets/mesh_worker.js`.
 
 The review found twelve reproduced defects plus one confirmed browser resource-lifetime problem. Existing suites passed before this handover was written:
 
 - `npm test`
-- `python3 -m unittest discover -s tests -v` (73 tests when this was written; 141 as of 2026-10-18)
+- `python3 -m unittest discover -s tests -v` (73 tests when this was written; 141 as of 2026-10-18; 199 as of 2026-11-06)
 
 Temporary reproductions remain at `/tmp/craftstorm-review-repro.mjs` and `/tmp/craftstorm-review-server-repro.py`. Turn their cases into committed regression tests before deleting them.
 
@@ -246,6 +264,8 @@ Open:
 
 ## Security and reliability follow-ups
 
+Status 2026-11-06: the first and second bullets look fixed (`HTTPSConnection` is used in `bridge.py`; `LAST_LOGGED_IN_SESSION` remains only as a backwards-compatible alias, with a comment, for the per-session state). Not re-verified: the third to fifth bullets.
+
 - Select `HTTPSConnection` for `https` capability URLs in `bridge.py`; it currently chooses port 443 but uses `HTTPConnection` in texture and voice paths.
 - Preserve existing query parameters when adding `texture_id` or mesh IDs to capability URLs.
 - Replace global `LAST_LOGGED_IN_SESSION` asset selection with a per-client/session route. The global can use one user's capability URL to serve another user.
@@ -271,3 +291,23 @@ Do not use a lower frame time alone as proof of correctness. Confirm that textur
 - `index.html` now has a viewport meta (phones rendered at ~980px before), `manifest.webmanifest`, theme-color and apple-touch-icon / web-app meta tags. The bridge serves `.webmanifest` as `application/manifest+json`. There is no service worker, so it is installable but not offline. The icons are placeholders.
 - `bridge.py` requests the `SimulatorFeatures` capability, fetches the region's map and forwards it to the browser as a `sim_features` message (LLSD converted to capped plain JSON). A failure is logged and never affects the session. `app.js` keeps the map in `window.simFeatures`.
 - Open: replace the placeholder icons; decide whether a service worker is wanted; nothing consumes `window.simFeatures` yet.
+
+## Viewer interactions, media and avatar smoothing (status 2026-11-06)
+
+**Files:** `ui/media.js`, `ui/script_dialogs.js`, `app.js`, `assets/anim_clip.js`, `bridge.py`, `tests/media_picture.test.mjs`, `tests/script_dialogs.test.mjs`, `tests/anim_loop_seam.test.mjs`
+
+- **Media on prims (MOAP) and panels:** clicking a media surface opens it full screen in a lightbox (`showFull` in `ui/media.js`). Esc closes it, a click on the margin closes it, and the lightbox ignores clicks for 400 ms after opening. A click on the image either touches the object (`onClick`) or opens the page in a new tab. Pictures use `PICTURE_BRIGHTNESS = 0.45`. A flat panel with a texture opens in the same lightbox (`viewTexture`), drawn through the texture's own UV transform (flip, repeat, offset, rotation). Opening that view is not a touch, so it no longer produces a second `llLoadURL` card. The click ray is built from the click position, not the last hover position.
+- **Script dialogs (`ui/script_dialogs.js`, bridge handlers in `bridge.py`):** `llDialog` (ScriptDialog / ScriptDialogReply), `llTextBox`, permission requests (ScriptQuestion / ScriptAnswerYes), `llLoadURL` (LoadURL; a repeated offer of the same URL replaces the old card, only http and https are opened) and alert messages. Wired in `app.js` as the message types `script_dialog`, `script_question`, `load_url` and `alert`. `llLoadURL` was confirmed live; the others are not yet tested against a simulator.
+- **Avatar lighting:** `AVATAR_FILL = 2.2` adds an emissive fill to avatar materials (`liftAvatarTrees()`, re-run every 30 frames), and each avatar mesh gets a fixed `renderOrder` so transparent worn layers stop swapping draw order while walking. Not tuned further since it was introduced.
+- **Walking smoothness:** the frame clock takes the `requestAnimationFrame` timestamp. The displayed height follows the physics height with `HEIGHT_DAMP_RATE = 12`, switching to `AIRBORNE_DAMP_RATE = 30` above `AIRBORNE_SPEED = 1.5` m/s of vertical speed. Looping animations interpolate across the gap between their last and first key (`loopSeamU` in `assets/anim_clip.js`); the stock walk has no key at t=0, which caused a twitch every loop.
+- **Running:** only Shift or a double-tap of W runs. Holding W walks, as on the desktop viewer.
+- **Diagnostics:** `?debug` turns on `dbg()` and voice logging; without it the console stays quiet. In the console, `await craftJitter(5)` measures shake while moving (shape swaps, local moves, a frame-time histogram, avatar-versus-camera error), `craftBodies()` lists every skinned surface on your avatar, and `craftBodyToggle()` hides the baked system body to test whether it is a second body.
+- **Textures:** a 204 from the bridge for a missing texture is treated as 404 and no longer logs a console error.
+
+Open:
+
+- Straps on the head and arms still flash while walking, and some see "the body painted twice". Measured: the camera and avatar heights agree exactly, there are no visibility flips, texture changes or scale changes, and `craftBodies()` shows only the system body. Untested explanations: a 144 Hz display showing held frames (the median frame is about 20.8 ms), and draw distance or detail level.
+- Instant messages from friends and groups, and sending or receiving inventory items, are not handled: `_handle_im` needs the session from `AgentData.SessionID`, group chat needs `ChatterBoxInvitation` from the event queue, and the offer dialogs (inventory, lure, friendship) need accept and decline replies.
+- Console warnings for the start-position number fields (password-manager prompts) are not fully suppressed.
+
+Bridge changes need a restart that signs everyone out; client files are served `no-store`, so Ctrl+F5 is enough for those. Restart in tmux session `bridge`: end every process holding the bridge's output pipe (the main process, its multiprocessing workers and the resource tracker), not only the main one, then start `web/.venv/bin/python web/bridge.py` again. Killing only the main process leaves orphans that keep the pipe open and the site answers 503.

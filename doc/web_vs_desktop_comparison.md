@@ -2,6 +2,8 @@
 
 Based on two screenshots of a similar scene (desktop viewer vs web viewer). Code has not been checked.
 
+> Historical note (2026-11-06): written on 2026-11-04 as a first impression, and the theory below was never tested. Since then the web viewer got a brightness cap for media surfaces (`PICTURE_BRIGHTNESS`), a lighting fill for avatars (`AVATAR_FILL`) and other rendering changes, so the washed-out and avatar findings may no longer apply. See `web/HANDOVER_TODO.md`.
+
 ## Problems seen in the web version
 
 1. **The floor has lost its texture.** The desktop viewer shows tan tiles and a rope-net rug with depth. The web floor is flat cream-white, and only the blue "WELCOME" rug shows through, with no rope detail. The floor texture probably never loaded, or fell back to a default white.

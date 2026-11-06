@@ -8,6 +8,7 @@ This repository contains the official source code for the Firestorm viewer.
 
 - **Admin console** (viewer floater and web bridge) for a [craftsim](../craftsim) grid: see [doc/admin_console.md](doc/admin_console.md).
 - **Web client** (`web/`): browser client with a Python bridge, touch controls, a PWA manifest and `SimulatorFeatures` forwarding, full-screen media and texture viewing, and script dialogs (`llDialog`, `llTextBox`, permissions, `llLoadURL`). Start with `npm start` (the Node bridge, `bridge.js`) or run `web/bridge.py` (the Python bridge the handover describes; which one is the supported runtime is still undecided, see item 15). Tests: `npm test` and `python -m pytest tests` in `web/`. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md) for status and open work, and [doc/web_vs_desktop_comparison.md](doc/web_vs_desktop_comparison.md) for a first visual comparison.
+- **Documents in inventory** (PDF, Word, Excel, PowerPoint, OpenDocument, text), kept on a craftsim grid as notecard-type items and read by scripts with `osOcr`: a document icon in both viewers, upload from the web viewer's inventory window, and double-click to read: a built-in viewer in the web client, the system's own program in the native viewer. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md#documents-in-inventory-pdf-office-opendocument-text-status-2026-11-06).
 - **Branches:** this fork's default branch is `main`. The line below about `master` is Firestorm's own convention, kept for reference.
 
 ## Open Source

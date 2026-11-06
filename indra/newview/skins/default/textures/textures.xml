@@ -370,6 +370,10 @@ with the same filename but different name
   <texture name="Inv_Material" file_name="icons/Inv_Material.png" preload="false" />
   <texture name="Inv_Mesh" file_name="icons/Inv_Mesh.png" preload="false" />  
   <texture name="Inv_Notecard" file_name="icons/Inv_Notecard.png" preload="false" />
+  <texture name="Inv_Document_Pdf" file_name="icons/Inv_Document_Pdf.png" preload="false" />
+  <texture name="Inv_Document_Word" file_name="icons/Inv_Document_Word.png" preload="false" />
+  <texture name="Inv_Document_Excel" file_name="icons/Inv_Document_Excel.png" preload="false" />
+  <texture name="Inv_Document_Slides" file_name="icons/Inv_Document_Slides.png" preload="false" />
   <texture name="Inv_Object" file_name="icons/Inv_Object.png" preload="false" />
   <texture name="Inv_Object_Multi" file_name="icons/Inv_Object_Multi.png" preload="false" />
   <texture name="Inv_Pants" file_name="icons/Inv_Pants.png" preload="false" />

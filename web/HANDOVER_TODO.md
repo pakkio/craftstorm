@@ -311,3 +311,22 @@ Open:
 - Console warnings for the start-position number fields (password-manager prompts) are not fully suppressed.
 
 Bridge changes need a restart that signs everyone out; client files are served `no-store`, so Ctrl+F5 is enough for those. Restart in tmux session `bridge`: end every process holding the bridge's output pipe (the main process, its multiprocessing workers and the resource tracker), not only the main one, then start `web/.venv/bin/python web/bridge.py` again. Killing only the main process leaves orphans that keep the pipe open and the site answers 503.
+
+
+## Documents in inventory: PDF, Office, OpenDocument, text (status 2026-11-06)
+
+**Files:** `ui/inventory.js`, `ui/doc_preview.js`, `bridge.py` (`upload_document`, `inv_document`, `/upload_document`, `/inv_document`), `index.html` (styles), `tests/doc_preview.test.mjs`, `tests/test_document_upload.py`, `tests/test_document_open.py`; native viewer: `indra/newview/fsdocumentopen.*`, `fsdocumenttype.*`, `tests/fsdocumenttype_test.cpp`, `llinventorybridge.cpp`, `llpanelobjectinventory.cpp`, four icons under `skins/default/textures/icons/`.
+
+A craftsim grid keeps a PDF, docx, xlsx, pptx, odt, ods, odp or text file as a *Notecard*-typed inventory item. A document keeps the file's bytes and is named with its extension; a text file is a real notecard. Scripts read any of them with `osOcr`.
+
+- **Upload (web viewer):** paperclip button in the inventory window. The browser asks the bridge over the websocket for a one-time token (`upload_document_begin`), then POSTs the file to `/upload_document?token=...` (a 10 MB websocket frame would be unmasked in pure Python with no size cap). The bridge asks the grid's `NewFileAgentInventory` capability for an uploader with `asset_type` and `inventory_type` set to `notecard`, then posts the bytes. The sim checks the content and adds the extension.
+- **Icon:** an item whose name ends in `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods` or `.odp` gets a document icon in both viewers (the grid cannot tell the viewer more than the name). A text file keeps the notecard icon and the notecard viewer.
+- **Open, web viewer (double-click or View):** a large window. A PDF is shown by the browser's own viewer in an iframe. Word, Excel, PowerPoint and OpenDocument files are read and drawn in the page by `ui/doc_preview.js`: headings, paragraphs and tables; sheets with tabs; slides with Previous and Next. Pictures, charts and page layout are not shown, and spreadsheet values are as stored (a date is its serial number). **Open in a tab** (PDF) and **Download** stay available. The bridge fetches the asset over `ViewerAsset` (`notecard_id`), strips the notecard header the grid adds (`Text length` counts bytes), identifies the format from the content and serves the file on a link that lasts five minutes and can be fetched again (a PDF viewer asks more than once). A PDF is served inline and without `Content-Security-Policy: sandbox`, because Chrome will not start its PDF viewer under that header; every other format is an attachment under `sandbox`, with `nosniff`, and never as `text/html`.
+- **Open, native viewer (double-click):** `FSDocumentOpen` requests the asset like the notecard floater does, strips the header, **checks that the content matches the name** (a legacy binary `.doc` renamed `.docx` would open in Word with macros), saves it under the cache's `documents` folder (earlier copies are deleted first), marks it as downloaded from the internet on Windows (Zone.Identifier, so Office opens it in Protected View) and opens it with the program the system uses for that type. The native viewer shows no preview of its own. The Linux and macOS launch paths (`xdg-open`, `open` through `LLProcess`) are written but have not been compiled or tried.
+- **Untrusted files:** the web reader only unzips and tokenises XML (no DOMParser, no `innerHTML`; DTDs and entities beyond the five predefined ones refused; 20,000 parts, 64 MB per part, 256 MB unpacked, 5,000 rows, 200 columns, 500 slides).
+
+Open:
+
+- No preview of Word, Excel, PowerPoint or OpenDocument files in the native viewer (a system program opens them). A real renderer would need an embedded library.
+- A document inside an object's contents opens in the native viewer by double-click; the web viewer's object-contents window still shows it as notecard text.
+- The old binary formats `doc`, `xls`, `ppt` are neither previewed nor opened.

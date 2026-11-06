@@ -74,6 +74,7 @@
 // [/RLVa:KB]
 #include "llfloaterproperties.h" // <FS:Ansariel> Keep legacy properties floater
 #include "fsnewitemctrl.h" // <FS:mjr> [FIRE-36685] - Toolbox Window - Add new notecard button to Content tab
+#include "fsdocumentopen.h"   // CraftStorm: documents kept in object contents
 
 const LLColor4U DEFAULT_WHITE(255, 255, 255);
 #include "tea.h" // <FS:AW opensim currency support>
@@ -1162,6 +1163,14 @@ void LLTaskNotecardBridge::openItem()
     // Note: even if we are not allowed to modify copyable notecard, we should be able to view it
     LLInventoryItem *item = dynamic_cast<LLInventoryItem*>(object->getInventoryObject(mUUID));
     bool item_copy = item && gAgent.allowOperation(PERM_COPY, item->getPermissions(), GP_OBJECT_MANIPULATE);
+    if (FSDocumentOpen::isDocumentItem(item))
+    {
+        // CraftStorm: a PDF / Office / OpenDocument file kept as a notecard-typed item opens in the system's
+        // own program; the notecard editor would show it as noise.
+        FSDocumentOpen::open(item, mPanel->getTaskUUID());
+        return;
+    }
+
     if( item_copy
         || object->permModify()
         || gAgent.isGodlike())

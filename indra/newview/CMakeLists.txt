@@ -122,6 +122,8 @@ set(viewer_SOURCE_FILES
     fsfloateravatarrendersettings.cpp
     fsfloaterbigpreview.cpp
     fsfloaterblocklist.cpp
+    fsdocumentopen.cpp
+    fsdocumenttype.cpp
     fsfloaterconsole.cpp
     fsfloatercontacts.cpp
     fsfloatercontactsetconfiguration.cpp
@@ -990,6 +992,8 @@ set(viewer_HEADER_FILES
     fsfloateravatarrendersettings.h
     fsfloaterbigpreview.h
     fsfloaterblocklist.h
+    fsdocumentopen.h
+    fsdocumenttype.h
     fsfloaterconsole.h
     fsfloatercontacts.h
     fsfloatercontactsetconfiguration.h

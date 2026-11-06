@@ -101,6 +101,8 @@
 // </FS:Zi>
 #include "fsfloaterplacedetails.h"
 #include "fsfloaterwearablefavorites.h"
+#include "fsdocumentopen.h"   // CraftStorm: documents kept in inventory
+#include "fsdocumenttype.h"
 #include "llviewerattachmenu.h"
 #include "llresmgr.h"
 
@@ -2290,6 +2292,15 @@ LLUIImagePtr LLItemBridge::getIcon() const
 {
     if (LLInventoryObject* obj = getInventoryObject())
     {
+        // CraftStorm: a document kept as a notecard-typed item has an icon of its own.
+        if (obj->getType() == LLAssetType::AT_NOTECARD && !mIsLink)
+        {
+            FSDocumentType::Kind kind = FSDocumentType::kindFromName(obj->getName());
+            if (kind != FSDocumentType::Kind::None)
+            {
+                return LLUI::getUIImage(FSDocumentType::iconName(kind));
+            }
+        }
         return LLInventoryIcon::getIcon(obj->getType(), LLInventoryType::IT_NONE, mIsLink);
     }
 
@@ -9259,7 +9270,16 @@ public:
         LLViewerInventoryItem* item = getItem();
         if (item)
         {
-            LLFloaterReg::showInstance("preview_notecard", LLSD(item->getUUID()), TAKE_FOCUS_YES);
+            if (FSDocumentOpen::isDocumentItem(item))
+            {
+                // CraftStorm: a PDF / Office / OpenDocument file kept as a notecard-typed item opens in the
+                // system's own program; the notecard editor would show it as noise.
+                FSDocumentOpen::open(item);
+            }
+            else
+            {
+                LLFloaterReg::showInstance("preview_notecard", LLSD(item->getUUID()), TAKE_FOCUS_YES);
+            }
         }
         LLInvFVBridgeAction::doIt();
     }

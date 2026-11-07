@@ -26,6 +26,13 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llfloaterreg.h"
+#include "llfloaterworldmap.h"   // <FS/> Craftstorm object menu
+#include "llmenugl.h"
+#include "llnotificationsutil.h"
+#include "llselectmgr.h"
+#include "lluictrlfactory.h"
+#include "llviewermenu.h"
+#include "llviewerobjectlist.h"
 #include "llinspectremoteobject.h"
 #include "llinspect.h"
 #include "llmutelist.h"
@@ -206,3 +213,68 @@ void LLInspectRemoteObjectUtil::registerFloater()
     LLFloaterReg::add("inspect_remote_object", "inspect_remote_object.xml",
                       &LLFloaterReg::build<LLInspectRemoteObject>);
 }
+
+// <FS> Craftstorm
+void LLInspectRemoteObjectUtil::showObjectMenu(const LLSD& payload)
+{
+    static LLHandle<LLView> sMenu;
+    if (LLView* old = sMenu.get())
+    {
+        old->die();
+    }
+
+    const std::string slurl = LLURI::unescape(payload["slurl"].asString());
+    const LLUUID object_id = payload["object_id"].asUUID();
+
+    auto tip = [](const std::string& message)
+    {
+        LLSD args;
+        args["MESSAGE"] = message;
+        LLNotificationsUtil::add("SystemMessageTip", args);
+    };
+
+    LLUICtrl::CommitCallbackRegistry::ScopedRegistrar registrar;
+    registrar.add("ObjectName.Action", [payload, slurl, object_id, tip](LLUICtrl*, const LLSD& param)
+    {
+        const std::string what = param.asString();
+        if (what == "teleport")
+        {
+            if (slurl.empty()) { tip("This object's location is not known."); return; }
+            LLUrlAction::executeSLURL("secondlife:///app/teleport/" + slurl);
+        }
+        else if (what == "map")
+        {
+            if (slurl.empty() || !LLFloaterWorldMap::showSlurlPath(slurl)) { tip("This object's location is not known."); }
+        }
+        else if (what == "inspect")
+        {
+            LLFloaterReg::showInstance("inspect_remote_object", payload);
+        }
+        else if (what == "reset")
+        {
+            LLViewerObject* object = gObjectList.findObject(object_id);
+            if (!object)
+            {
+                tip("The object is not in view of this viewer, so its scripts cannot be reset from here.");
+                return;
+            }
+            LLSelectMgr::getInstance()->selectObjectAndFamily(object);
+            handle_selected_script_action("reset");
+        }
+    });
+
+    LLMenuGL* menu = LLUICtrlFactory::getInstance()->createFromFile<LLMenuGL>(
+        "menu_object_name.xml", gMenuHolder, LLViewerMenuHolderGL::child_registry_t::instance());
+    if (!menu)
+    {
+        LL_WARNS() << "Failed to create menu_object_name.xml" << LL_ENDL;
+        LLFloaterReg::showInstance("inspect_remote_object", payload);
+        return;
+    }
+    sMenu = menu->getHandle();
+    menu->updateParent(LLMenuGL::sMenuContainer);
+    S32 x = 0, y = 0;
+    LLUI::getInstance()->getMousePositionLocal(gMenuHolder, &x, &y);
+    LLMenuGL::showPopup(gMenuHolder, menu, x, y);
+}
+// </FS>

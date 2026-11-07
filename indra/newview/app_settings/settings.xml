@@ -7402,6 +7402,17 @@
       <key>Value</key>
       <string>last</string>
     </map>
+    <key>CraftstormEventsUrl</key>
+    <map>
+      <key>Comment</key>
+      <string>Page shown on the login screen: the Craft-World calendar of next events. Empty shows the bundled splash page instead.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>String</string>
+      <key>Value</key>
+      <string>https://www.craft-world.org/pages/en/events.php</string>
+    </map>
     <key>CraftstormLocalSplash</key>
     <map>
       <key>Comment</key>

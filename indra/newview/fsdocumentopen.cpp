@@ -136,15 +136,22 @@ namespace
         std::string dir = documentsDir();
         gDirUtilp->deleteFilesInDir(dir, "*");
 
-        std::string path = dir + gDirUtilp->getDirDelimiter() + job->mItemId.asString().substr(0, 8) + "_" +
-                           FSDocumentType::safeFileName(job->mName);
+        // The usual name, then numbered ones: a copy still open in the PDF reader (or Office) is locked and can
+        // neither be deleted nor overwritten, and opening the same document twice must still work.
+        const std::string stem = dir + gDirUtilp->getDirDelimiter() + job->mItemId.asString().substr(0, 8);
+        const std::string safe = FSDocumentType::safeFileName(job->mName);
+        std::string path;
+        bool saved = false;
+        for (int attempt = 0; attempt < 20 && !saved; ++attempt)
         {
+            path = stem + (attempt ? "_" + std::to_string(attempt) : std::string()) + "_" + safe;
             llofstream out(path.c_str(), std::ios::binary | std::ios::trunc);
-            if (!out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())))
-            {
-                tip("Could not save " + job->mName + " to open it.");
-                return;
-            }
+            saved = out.good() && out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        if (!saved)
+        {
+            tip("Could not save " + job->mName + " to open it.");
+            return;
         }
         markFromInternet(path);
 

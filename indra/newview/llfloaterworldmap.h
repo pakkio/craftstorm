@@ -114,6 +114,9 @@ public:
     void            trackEvent(const LLItemInfo &event_info);
     void            trackGenericItem(const LLItemInfo &item);
     void            trackURL(const std::string& region_name, S32 x_coord, S32 y_coord, S32 z_coord);
+    // <FS> Craftstorm: open the map on "Region/x/y/z" (the part of a SLURL after the scheme), without going through
+    // URL matching. False when the text is not of that shape.
+    static bool     showSlurlPath(const std::string& slurl_path);
 
     static const LLUUID& getHomeID() { return sHomeID; }
 

@@ -2898,6 +2898,18 @@ void process_chat_from_simulator(LLMessageSystem *msg, void **user_data)
 
     bool is_audible = (CHAT_AUDIBLE_FULLY == chat.mAudible);
     chatter = gObjectList.findObject(from_id);
+    if (!chatter)
+    {
+        // The speaker is not loaded in this viewer (out of range, or far across a large region). The
+        // packet still carries its region-local position: use it, or the name's map link says region/0/0/0.
+        LLVector3 pos_region;
+        msg->getVector3Fast(_PREHASH_ChatData, _PREHASH_Position, pos_region);
+        LLViewerRegion* from_region = LLWorld::getInstance()->getRegion(msg->getSender());
+        if (from_region && !pos_region.isExactlyZero())
+        {
+            chat.mPosAgent = from_region->getPosAgentFromRegion(pos_region);
+        }
+    }
     if (chatter)
     {
         chat.mPosAgent = chatter->getPositionAgent();

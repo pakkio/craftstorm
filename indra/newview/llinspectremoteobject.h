@@ -26,9 +26,15 @@
 #ifndef LLINSPECTREMOTEOBJECT_H
 #define LLINSPECTREMOTEOBJECT_H
 
+#include "llsd.h"
+
 namespace LLInspectRemoteObjectUtil
 {
     void registerFloater();
+
+    // <FS> Craftstorm: the small menu shown at the pointer when an object's name is clicked in chat.
+    // payload: object_id, owner_id, name, slurl ("Region/x/y/z"), group_owned.
+    void showObjectMenu(const LLSD& payload);
 }
 
 #endif

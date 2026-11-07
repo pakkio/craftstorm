@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<menu
+ height="80"
+ layout="topleft"
+ left="100"
+ mouse_opaque="false"
+ name="Object Name Menu"
+ top="724"
+ visible="false"
+ width="150">
+    <menu_item_call
+     label="Teleport to object"
+     layout="topleft"
+     name="teleport_to_object">
+        <menu_item_call.on_click
+         function="ObjectName.Action"
+         parameter="teleport" />
+    </menu_item_call>
+    <menu_item_call
+     label="Show on map"
+     layout="topleft"
+     name="show_on_map">
+        <menu_item_call.on_click
+         function="ObjectName.Action"
+         parameter="map" />
+    </menu_item_call>
+    <menu_item_call
+     label="Object details"
+     layout="topleft"
+     name="object_details">
+        <menu_item_call.on_click
+         function="ObjectName.Action"
+         parameter="inspect" />
+    </menu_item_call>
+    <menu_item_separator
+     layout="topleft" />
+    <menu_item_call
+     label="Reset scripts"
+     layout="topleft"
+     name="reset_scripts">
+        <menu_item_call.on_click
+         function="ObjectName.Action"
+         parameter="reset" />
+    </menu_item_call>
+</menu>

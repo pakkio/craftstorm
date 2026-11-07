@@ -57,6 +57,8 @@
 #include "llworld.h"
 #include "llstring.h"
 #include "llurlaction.h"
+#include "llfloaterworldmap.h"
+#include "llinspectremoteobject.h"
 #include "llviewercontrol.h"
 #include "llviewermenu.h"
 
@@ -109,6 +111,10 @@ public:
         payload["name"] = query_map["name"];
         payload["slurl"] = LLWeb::escapeURL(query_map["slurl"]);
         payload["group_owned"] = query_map["groupowned"];
+        // <FS> Craftstorm: a click on the speaker's name opens a small menu (teleport, map, details, reset scripts).
+        LLInspectRemoteObjectUtil::showObjectMenu(payload);
+        return true;
+        // </FS>
         LLFloaterReg::showInstance("inspect_remote_object", payload);
         return true;
     }

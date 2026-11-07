@@ -894,6 +894,14 @@ void LLFloaterWorldMap::trackLocation(const LLVector3d& pos_global)
 {
     mProcessingSearchUpdate = false;
     LLSimInfo* sim_info = LLWorldMap::getInstance()->simInfoFromPosGlobal(pos_global);
+    {   // <FS> Craftstorm: what the map knows about the spot (large-region map link diagnosis)
+        U32 ox = 0, oy = 0;
+        if (sim_info) from_region_handle(sim_info->getHandle(), &ox, &oy);
+        LL_INFOS("WorldMap") << "trackLocation global=" << pos_global << " region="
+            << (sim_info ? sim_info->getName() : std::string("(none)"))
+            << " origin=" << ox << "," << oy
+            << " size=" << (sim_info ? (S32)sim_info->getSizeX() : 0) << "x" << (sim_info ? (S32)sim_info->getSizeY() : 0) << LL_ENDL;
+    }
     if (!sim_info)
     {
         // We haven't found a region for that point yet, leave the tracking to the world map
@@ -1152,9 +1160,40 @@ void LLFloaterWorldMap::updateLocation()
     }
 }
 
+// <FS> Craftstorm
+bool LLFloaterWorldMap::showSlurlPath(const std::string& slurl_path)
+{
+    // "Region name/x/y/z" (the region may be percent-escaped; the coordinates are optional)
+    std::vector<std::string> parts;
+    size_t from = 0;
+    while (true)
+    {
+        size_t slash = slurl_path.find('/', from);
+        parts.push_back(slurl_path.substr(from, slash == std::string::npos ? std::string::npos : slash - from));
+        if (slash == std::string::npos) break;
+        from = slash + 1;
+    }
+    if (parts.empty() || parts[0].empty())
+    {
+        LL_WARNS("WorldMap") << "showSlurlPath: no region in '" << slurl_path << "'" << LL_ENDL;
+        return false;
+    }
+    const std::string region = LLURI::unescape(parts[0]);
+    const S32 x = parts.size() > 1 ? atoi(parts[1].c_str()) : 128;
+    const S32 y = parts.size() > 2 ? atoi(parts[2].c_str()) : 128;
+    const S32 z = parts.size() > 3 ? atoi(parts[3].c_str()) : 0;
+    LL_INFOS("WorldMap") << "showSlurlPath " << region << " " << x << "," << y << "," << z << LL_ENDL;
+    getInstance()->trackURL(region, x, y, z);
+    LLFloaterReg::showInstance("world_map", "center");
+    return true;
+}
+// </FS>
+
 void LLFloaterWorldMap::trackURL(const std::string& region_name, S32 x_coord, S32 y_coord, S32 z_coord)
 {
     LLSimInfo* sim_info = LLWorldMap::getInstance()->simInfoFromName(region_name);
+    LL_INFOS("WorldMap") << "trackURL " << region_name << " " << x_coord << "," << y_coord << "," << z_coord
+        << " known=" << (sim_info ? "yes" : "no") << LL_ENDL;   // <FS> Craftstorm diagnosis
     // <FS> [FIRE-35333] OpenSim allows Z coordinates to be negative based on MinSimHeight
     if (!LLGridManager::getInstance()->isInSecondLife())
     {

@@ -1291,7 +1291,12 @@ class Session:
 <member><name>options</name><value><array><data><value><string>inventory-root</string></value></data></array></value></member>
 </struct></value></param></params>
 </methodCall>"""
+        login_uri = (login_uri or "").strip()
+        if "://" not in login_uri:
+            login_uri = "http://" + login_uri   # "host:9203" alone would parse "host" as the scheme
         parsed_login = urllib.parse.urlsplit(login_uri)
+        if not parsed_login.hostname:
+            raise ValueError("login URI has no host name")
         login_path = _cap_path(parsed_login) if parsed_login.path or parsed_login.query else "/"
         if (parsed_login.scheme or "").lower() == "https":
             conn = http.client.HTTPSConnection(parsed_login.hostname, parsed_login.port or 443, timeout=15)

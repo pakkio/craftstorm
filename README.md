@@ -9,6 +9,28 @@ This repository contains the official source code for the Firestorm viewer.
 - **Admin console** (viewer floater and web bridge) for a [craftsim](../craftsim) grid: see [doc/admin_console.md](doc/admin_console.md).
 - **Web client** (`web/`): browser client with a Python bridge, touch controls, a PWA manifest and `SimulatorFeatures` forwarding, full-screen media and texture viewing, and script dialogs (`llDialog`, `llTextBox`, permissions, `llLoadURL`). Start with `npm start` (the Node bridge, `bridge.js`) or run `web/bridge.py` (the Python bridge the handover describes; which one is the supported runtime is still undecided, see item 15). Tests: `npm test` and `python -m pytest tests` in `web/`. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md) for status and open work, and [doc/web_vs_desktop_comparison.md](doc/web_vs_desktop_comparison.md) for a first visual comparison.
 - **Documents in inventory** (PDF, Word, Excel, PowerPoint, OpenDocument, text), kept on a craftsim grid as notecard-type items and read by scripts with `osOcr`: a document icon in both viewers, upload from the web viewer's inventory window, and double-click to read: a built-in viewer in the web client, the system's own program in the native viewer. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md#documents-in-inventory-pdf-office-opendocument-text-status-2026-11-06).
+  Opening the same document twice works even while the first copy is still open in another program (Windows locks it): the
+  viewer saves later copies under numbered names. `osOcr` on the grid reads images with PaddleOCR by default; see the craftsim README.
+- **Login screen** (native viewer): the panel shows the bundled splash (a photo and the CRAFTSTORM mark) at once, and after
+  at least 6 seconds replaces it with a local page of the Craft-World calendar of next events. The viewer fetches the page
+  named by the `CraftstormEventsUrl` setting itself (`https://www.craft-world.org/pages/en/events.php` by default; the site
+  cannot be framed or read by a local page), keeps the event cards and writes `craftstorm_events.html` in its cache folder.
+  An empty setting keeps the splash; a failed fetch leaves the splash too. Code: `FSPanelLogin::loadLoginPage` and
+  `fetchEventsPage` in `fspanellogin.cpp`. The fetch finishes on a coroutine, so the page switch is queued with
+  `doOnIdleOneTime`/`doAfterInterval` (driving the media control from that coroutine asserts `LLCoros::on_main_coro()`).
+- **Clicking an object's name in chat** (native viewer): opens a small menu at the pointer: *Teleport to object*, *Show on
+  map*, *Object details* (the old popup) and *Reset scripts* (the object must be loaded in the viewer and you must be allowed
+  to modify it). The location comes from the chat itself: when the speaker is not loaded in the viewer, the position in the
+  chat packet is used (before, the link said `Region/0/0/0`), and the server now sends the object's own position for
+  owner-say and region-say chat instead of the region centre. *Show on map* calls `LLFloaterWorldMap::showSlurlPath`
+  directly: going through `LLUrlAction::showLocationOnMap` silently did nothing for these links. `LLFloaterWorldMap` also
+  logs `trackURL` / `trackLocation` lines (region, origin, size) to help with map problems on large regions. Code:
+  `llinspectremoteobject.cpp` (`showObjectMenu`), `menu_object_name.xml`, the `objectim` handlers in `fschathistory.cpp` and
+  `llchathistory.cpp`.
+- **Web client login URL and shortcuts:** the login form is pre-filled from `?grid=<login URI>&first=&last=&region=&x=&y=&z=`,
+  and `start=last|home|custom` picks the start location (`start=last` ignores region and coordinates); the password is never
+  read from the URL. The login URI may be written without `http://` (the bridge adds it). **`M` opens and closes the map**
+  (find a region, teleport; it is ignored while typing in a text box); `Ctrl+M` no longer does anything.
 - **Branches:** this fork's default branch is `main`. The line below about `master` is Firestorm's own convention, kept for reference.
 
 ## Open Source

@@ -1,4 +1,4 @@
-// World map window (Ctrl+M): find a region by name and teleport to it.
+// World map window (M): find a region by name and teleport to it.
 //
 // "Grid" is the Hypergrid address the search and the jump go to; it defaults to
 // the grid below. Find sends the viewer's MapNameRequest as "host:port:name",
@@ -87,7 +87,7 @@ function build() {
   root.style.cssText = 'display:none;position:fixed;top:60px;left:50%;transform:translateX(-50%);width:min(460px,92vw);' +
     'max-height:70vh;flex-direction:column;gap:6px;padding:10px;z-index:60;background:#0e1418ee;color:#ddd;' +
     'border:1px solid #354;border-radius:8px;font:13px sans-serif;';
-  const head = el('div', null, 'Map — find a region and teleport (Ctrl+M closes)');
+  const head = el('div', null, 'Map — find a region and teleport (M or Esc closes)');
   head.style.cssText = 'font-weight:bold;display:flex;justify-content:space-between;';
   const x = el('button', 'tbtn', '✕'); x.addEventListener('click', close); head.appendChild(x);
 
@@ -110,7 +110,6 @@ function build() {
       e.stopPropagation();   // typing must not trigger the game's hotkeys
       if (e.key === 'Enter') find();
       else if (e.key === 'Escape') close();
-      else if (e.ctrlKey && e.code === 'KeyM') { e.preventDefault(); close(); }
     });
   }
   root.append(head, el('label', null, 'Grid'), gridBox, el('label', null, 'Find'), findBox, coordBox, btns, status, list);

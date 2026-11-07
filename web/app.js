@@ -8806,6 +8806,7 @@ const startTypeSelect = document.getElementById('start-type');
 
 // Pre-fill the login form from the page URL, e.g.
 //   /?grid=http://host:8002/&first=Jane&last=Doe&region=Medieval%20Castle&x=128&y=128&z=40
+// and start=last|home|custom picks the start location (last ignores region and coordinates).
 // The password is deliberately never read from the URL.
 {
   const q = new URLSearchParams(location.search);
@@ -8814,6 +8815,9 @@ const startTypeSelect = document.getElementById('start-type');
   fill('region', 'region-name');
   fill('x', 'start-x'); fill('y', 'start-y'); fill('z', 'start-z');
   if (q.has('region')) startTypeSelect.value = 'custom';
+  // start=last | home | custom: where to log in. "last" ignores region/x/y/z and uses the grid's last location.
+  const start = q.get('start');
+  if (start === 'last' || start === 'home' || start === 'custom') startTypeSelect.value = start;
 }
 const startCoordsRow = document.getElementById('start-coords-row');
 if (startTypeSelect && startCoordsRow) {
@@ -10654,11 +10658,6 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyM') {
-    window.craftMap?.toggle();   // ui/map.js: find a region (Hypergrid too) and teleport
-    e.preventDefault();
-    return;
-  }
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyI') {
     window.craftWindows?.toggle('inventory');   // see ui/windows.js, ui/inventory.js
     e.preventDefault();
@@ -10669,6 +10668,12 @@ window.addEventListener('keydown', (e) => {
       document.activeElement.blur();
       e.preventDefault();
     }
+    return;
+  }
+  // Plain M (not while typing) opens and closes the map: find a region (Hypergrid too) and teleport.
+  if (e.code === 'KeyM' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && !e.repeat) {
+    window.craftMap?.toggle();   // ui/map.js
+    e.preventDefault();
     return;
   }
   // Ctrl/Cmd+C/X/V/A belong to the browser (copy chat text, etc.): the plain

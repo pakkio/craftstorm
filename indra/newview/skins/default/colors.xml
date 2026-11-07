@@ -100,6 +100,9 @@
     <color
 	 name="DkGrayLogin"
 	 value="0.129 0.133 0.137 1" />
+    <color
+	 name="CraftstormLoginNavy"
+	 value="0.173 0.243 0.314 1" />
 	<color
 	 name="MouseGray"
 	 value="0.191 0.191 0.191 1" />

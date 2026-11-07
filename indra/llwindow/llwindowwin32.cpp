@@ -70,6 +70,19 @@
 #include <dxgi1_4.h>
 #include <timeapi.h>
 
+// <FS> Craftstorm: GDI+ draws the startup splash (photo and wordmark). gdiplus.h uses min and max, which NOMINMAX removes.
+#include <algorithm>
+namespace Gdiplus { using std::min; using std::max; }
+#include <gdiplus.h>
+#pragma comment(lib, "gdiplus.lib")
+#include <atomic>
+#include <mutex>
+// The main window shows the startup splash instead of white until its first frame (defined with LLSplashScreenWin32).
+static bool paintStartupBackdrop(HWND hwnd, HDC hdc);
+static void endStartupBackdrop();
+static bool startupBackdropHolding();   // true while the picture is up and buffer swaps are held back
+// </FS>
+
 // Require DirectInput version 8
 #define DIRECTINPUT_VERSION 0x0800
 
@@ -3960,6 +3973,15 @@ bool LLWindowWin32::resetDisplayResolution()
 
 void LLWindowWin32::swapBuffers()
 {
+    // <FS> Craftstorm: until the login screen is up (ll_end_startup_backdrop) the window keeps the startup picture;
+    // the viewer's first frames are empty and would overwrite it with black. The frames are still rendered, only
+    // not shown, so the viewer starts exactly as before.
+    if (startupBackdropHolding())
+    {
+        Sleep(10);
+        return;
+    }
+
     {
         LL_PROFILE_ZONE_SCOPED_CATEGORY_WIN32;
         SwapBuffers(mhDC);
@@ -3984,16 +4006,205 @@ LLSplashScreenWin32::~LLSplashScreenWin32()
 {
 }
 
+// <FS> Craftstorm: the startup splash is a photo with the CRAFTSTORM mark and the status line, not the plain
+// white "Loading Firestorm ..." dialog (which stayed up for the whole of startup, until the login screen). The
+// photo is one of the login splash's backgrounds, <exe dir>\skins\default\html\en-us\splash\bg\<name>.jpg; without
+// it the navy backdrop is drawn alone.
+namespace
+{
+    const int SPLASH_WIDTH = 760;
+    const int SPLASH_HEIGHT = 428;
+    const wchar_t* const SPLASH_CLASS = L"CraftstormStartupSplash";
+
+    std::wstring sSplashMessage = L"Loading ...";
+    ULONG_PTR sGdiplusToken = 0;
+    Gdiplus::Image* sSplashPhoto = nullptr;
+    bool sSplashClassRegistered = false;
+    ULONGLONG sSplashStartTick = 0;             // when the splash window went up; 0 when it never did
+    std::atomic<bool> sStartupDone{ false };    // set when the login screen is up (or after a minute, or without a splash)
+    std::mutex sSplashMutex;                    // the splash is drawn from the main thread and the window thread
+
+    std::wstring splashPhotoPath()
+    {
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        std::wstring dir(exe);
+        size_t slash = dir.find_last_of(L"\\/");
+        if (slash == std::wstring::npos)
+        {
+            return std::wstring();
+        }
+        dir.erase(slash + 1);
+        static const wchar_t* const names[] = { L"skye", L"fjord", L"canyon", L"waterfall", L"himalaya", L"coast", L"valley", L"storm", L"space" };
+        const size_t count = sizeof(names) / sizeof(names[0]);
+        // A random one, or the next that exists (an install may carry only some of them).
+        const size_t first = GetTickCount() % count;
+        for (size_t i = 0; i < count; ++i)
+        {
+            std::wstring path = dir + L"skins\\default\\html\\en-us\\splash\\bg\\" + names[(first + i) % count] + L".jpg";
+            if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            {
+                return path;
+            }
+        }
+        return std::wstring();
+    }
+
+    void drawCentered(Gdiplus::Graphics& g, int width, const wchar_t* text, float size, Gdiplus::FontStyle style,
+                      const Gdiplus::Color& color, float center_y)
+    {
+        Gdiplus::FontFamily family(L"Segoe UI");
+        Gdiplus::Font font(&family, size, style, Gdiplus::UnitPixel);
+        Gdiplus::SolidBrush brush(color);
+        Gdiplus::StringFormat format;
+        format.SetAlignment(Gdiplus::StringAlignmentCenter);
+        format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::RectF box(0.f, center_y - size, (float)width, size * 2.f);
+        g.DrawString(text, -1, &font, box, &format, &brush);
+    }
+
+    // The splash at any size: the photo, the mark and the status line. Used by the splash window and, until the
+    // first frame is drawn, by the main window, so there is no white screen in between.
+    void drawSplash(HDC hdc, int width, int height)
+    {
+        if (width <= 0 || height <= 0)
+        {
+            return;
+        }
+        if (sGdiplusToken)
+        {
+            Gdiplus::Graphics g(hdc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+
+            Gdiplus::SolidBrush navy(Gdiplus::Color(255, 44, 62, 80));    // #2c3e50, the login splash's backdrop
+            g.FillRectangle(&navy, 0, 0, width, height);
+
+            if (sSplashPhoto && sSplashPhoto->GetWidth() > 0 && sSplashPhoto->GetHeight() > 0)
+            {
+                // "cover": scale to fill, crop the overflow evenly.
+                const float pw = (float)sSplashPhoto->GetWidth(), ph = (float)sSplashPhoto->GetHeight();
+                const float scale = std::max((float)width / pw, (float)height / ph);
+                const float sw = width / scale, sh = height / scale;
+                g.DrawImage(sSplashPhoto, Gdiplus::RectF(0.f, 0.f, (float)width, (float)height),
+                            (pw - sw) * 0.5f, (ph - sh) * 0.5f, sw, sh, Gdiplus::UnitPixel);
+            }
+
+            // A scrim keeps the lettering readable on any photo.
+            Gdiplus::LinearGradientBrush scrim(Gdiplus::Point(0, 0), Gdiplus::Point(0, height),
+                                               Gdiplus::Color(90, 10, 18, 28), Gdiplus::Color(153, 10, 18, 28));
+            g.FillRectangle(&scrim, 0, 0, width, height);
+
+            // Sizes are designed for the 760 x 428 window; a large window gets larger lettering, but never so large
+            // that the mark leaves the window.
+            const float k = std::min(1.8f, std::min((float)width / (float)SPLASH_WIDTH, (float)height / (float)SPLASH_HEIGHT));
+            drawCentered(g, width, L"CRAFTSTORM", 84.f * k, Gdiplus::FontStyleBold, Gdiplus::Color(255, 236, 240, 241), height * 0.40f);
+            drawCentered(g, width, L"Craft-World Viewer", 22.f * k, Gdiplus::FontStyleRegular, Gdiplus::Color(255, 93, 173, 226), height * 0.40f + 78.f * k);
+            drawCentered(g, width, sSplashMessage.c_str(), 15.f * k, Gdiplus::FontStyleRegular, Gdiplus::Color(230, 236, 240, 241), height - 30.f * k);
+        }
+        else
+        {
+            HBRUSH navy = CreateSolidBrush(RGB(44, 62, 80));
+            RECT rc = { 0, 0, width, height };
+            FillRect(hdc, &rc, navy);
+            DeleteObject(navy);
+        }
+    }
+
+    void paintSplash(HWND hwnd)
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        {
+            std::lock_guard<std::mutex> lock(sSplashMutex);
+            drawSplash(hdc, rc.right, rc.bottom);
+        }
+        EndPaint(hwnd, &ps);
+    }
+
+}
+
+// The main window shows the splash (not white) until it has drawn its first frame. Called from its WM_ERASEBKGND.
+static bool paintStartupBackdrop(HWND hwnd, HDC hdc)
+{
+    std::lock_guard<std::mutex> lock(sSplashMutex);
+    if (sStartupDone)
+    {
+        return false;
+    }
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    drawSplash(hdc, rc.right, rc.bottom);
+    return true;
+}
+
+// True while swaps are held back. Never for more than a minute, and not at all when no splash was shown (so a run
+// that skips the login screen, or any failure before it, cannot leave the window frozen on the picture).
+static bool startupBackdropHolding()
+{
+    if (sStartupDone)
+    {
+        return false;
+    }
+    if (sSplashStartTick == 0 || GetTickCount64() - sSplashStartTick > 60000)
+    {
+        endStartupBackdrop();
+        return false;
+    }
+    return true;
+}
+
+// Called when the login screen is up (and by the one-minute limit): the viewer's own frames take over, and the
+// splash's resources can go.
+void ll_end_startup_backdrop()
+{
+    endStartupBackdrop();
+}
+
+static void endStartupBackdrop()
+{
+    if (sStartupDone)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(sSplashMutex);
+    sStartupDone = true;
+    delete sSplashPhoto;
+    sSplashPhoto = nullptr;
+    if (sGdiplusToken)
+    {
+        Gdiplus::GdiplusShutdown(sGdiplusToken);
+        sGdiplusToken = 0;
+    }
+}
+
 void LLSplashScreenWin32::showImpl()
 {
     // This appears to work.  ???
     HINSTANCE hinst = GetModuleHandle(NULL);
 
-    mWindow = CreateDialog(hinst,
-        TEXT("SPLASHSCREEN"),
-        NULL,   // no parent
-        (DLGPROC) LLSplashScreenWin32::windowProc);
-    ShowWindow(mWindow, SW_SHOW);
+    sSplashStartTick = GetTickCount64();
+    Gdiplus::GdiplusStartupInput startup_input;
+    if (Gdiplus::GdiplusStartup(&sGdiplusToken, &startup_input, NULL) != Gdiplus::Ok)
+    {
+        sGdiplusToken = 0;
+    }
+    if (sGdiplusToken)
+    {
+        std::wstring photo = splashPhotoPath();
+        if (!photo.empty() && GetFileAttributesW(photo.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            sSplashPhoto = Gdiplus::Image::FromFile(photo.c_str());
+            if (sSplashPhoto && sSplashPhoto->GetLastStatus() != Gdiplus::Ok)
+            {
+                delete sSplashPhoto;
+                sSplashPhoto = nullptr;
+            }
+        }
+    }
 
     // Should set taskbar text without creating a header for the window (caption)
     //SetWindowText(mWindow, TEXT("Second Life"));

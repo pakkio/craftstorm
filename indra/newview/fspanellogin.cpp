@@ -884,6 +884,10 @@ void FSPanelLogin::setAlwaysRefresh(bool refresh)
 
 
 
+#if LL_WINDOWS
+void ll_end_startup_backdrop();   // llwindow/llwindowwin32.cpp: lets the startup picture go
+#endif
+
 // <FS> Craftstorm: the Craft-World calendar of next events on the login screen. The site cannot be framed or
 // read from a local page (X-Frame-Options, no CORS), so the viewer fetches the page itself, keeps the event
 // cards, and writes a local HTML file that replaces the splash once it is ready. Failure keeps the splash.
@@ -976,6 +980,10 @@ static void fetchEventsPage()
 void FSPanelLogin::loadLoginPage()
 {
     if (!sInstance) return;
+
+#if LL_WINDOWS
+    ll_end_startup_backdrop();   // <FS> Craftstorm: the login screen is up, so the viewer's own frames replace the startup picture
+#endif
 
     // <FS> Craftstorm: show the bundled local splash page instead of the grid's
     // login page. Kept behind a setting so it can be turned off to get the

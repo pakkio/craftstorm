@@ -15,9 +15,12 @@ This repository contains the official source code for the Firestorm viewer.
   photos (`skins/default/html/en-us/splash/bg/`, a random one that exists), the CRAFTSTORM mark and the live status line
   ("Initializing texture cache..."), drawn with GDI+ in `LLSplashScreenWin32` (`llwindow/llwindowwin32.cpp`); it replaces the
   plain white "Loading Firestorm ..." dialog. When the main window opens it shows the same picture full size instead of
-  white until its first frame is drawn (`paintStartupBackdrop` / `endStartupBackdrop`, from `WM_ERASEBKGND` and
-  `swapBuffers`). What remains: about 2 seconds of black, from the first frame until the login screen's web panel paints its
-  first page; the photo cannot be shown there because the viewer's first frames overwrite the window.
+  white (`paintStartupBackdrop`, from `WM_ERASEBKGND`). The viewer's own first frames are empty and would overwrite that
+  picture with black, so `LLWindowWin32::swapBuffers` does not swap buffers while it is up (the frames are still
+  rendered, only not shown); `FSPanelLogin::loadLoginPage` calls `ll_end_startup_backdrop()` when the login screen is up,
+  and the swaps resume (a minute at the latest, and at once when no splash was shown, so nothing can freeze on the
+  picture). The login screen's web panel waits in the splash's navy (`CraftstormLoginNavy` in `colors.xml`, used by
+  `login_html` in `panel_login.xml`) until its first page paints.
 - **Login screen** (native viewer): the panel shows the bundled splash (a photo and the CRAFTSTORM mark) at once, and after
   at least 6 seconds replaces it with a local page of the Craft-World calendar of next events. The viewer fetches the page
   named by the `CraftstormEventsUrl` setting itself (`https://www.craft-world.org/pages/en/events.php` by default; the site

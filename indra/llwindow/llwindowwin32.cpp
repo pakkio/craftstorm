@@ -80,6 +80,7 @@ namespace Gdiplus { using std::min; using std::max; }
 // The main window shows the startup splash instead of white until its first frame (defined with LLSplashScreenWin32).
 static bool paintStartupBackdrop(HWND hwnd, HDC hdc);
 static void endStartupBackdrop();
+static bool startupBackdropHolding();   // true while the picture is up and buffer swaps are held back
 // </FS>
 
 // Require DirectInput version 8
@@ -3982,10 +3983,18 @@ bool LLWindowWin32::resetDisplayResolution()
 
 void LLWindowWin32::swapBuffers()
 {
+    // <FS> Craftstorm: until the login screen is up (ll_end_startup_backdrop) the window keeps the startup picture;
+    // the viewer's first frames are empty and would overwrite it with black. The frames are still rendered, only
+    // not shown, so the viewer starts exactly as before.
+    if (startupBackdropHolding())
+    {
+        Sleep(10);
+        return;
+    }
+
     {
         LL_PROFILE_ZONE_SCOPED_CATEGORY_WIN32;
         SwapBuffers(mhDC);
-        endStartupBackdrop();   // <FS> Craftstorm: the first frame replaces the startup splash
     }
 
     {
@@ -4021,7 +4030,8 @@ namespace
     ULONG_PTR sGdiplusToken = 0;
     Gdiplus::Image* sSplashPhoto = nullptr;
     bool sSplashClassRegistered = false;
-    std::atomic<bool> sStartupDone{ false };    // set at the first frame of the main window
+    ULONGLONG sSplashStartTick = 0;             // when the splash window went up; 0 when it never did
+    std::atomic<bool> sStartupDone{ false };    // set when the login screen is up (or after a minute, or without a splash)
     std::mutex sSplashMutex;                    // the splash is drawn from the main thread and the window thread
 
     std::wstring splashPhotoPath()
@@ -4141,7 +4151,29 @@ static bool paintStartupBackdrop(HWND hwnd, HDC hdc)
     return true;
 }
 
-// Called at the first buffer swap: the main window has its own picture now, so the splash's resources can go.
+// True while swaps are held back. Never for more than a minute, and not at all when no splash was shown (so a run
+// that skips the login screen, or any failure before it, cannot leave the window frozen on the picture).
+static bool startupBackdropHolding()
+{
+    if (sStartupDone)
+    {
+        return false;
+    }
+    if (sSplashStartTick == 0 || GetTickCount64() - sSplashStartTick > 60000)
+    {
+        endStartupBackdrop();
+        return false;
+    }
+    return true;
+}
+
+// Called when the login screen is up (and by the one-minute limit): the viewer's own frames take over, and the
+// splash's resources can go.
+void ll_end_startup_backdrop()
+{
+    endStartupBackdrop();
+}
+
 static void endStartupBackdrop()
 {
     if (sStartupDone)
@@ -4163,6 +4195,7 @@ void LLSplashScreenWin32::showImpl()
 {
     HINSTANCE hinst = GetModuleHandle(NULL);
 
+    sSplashStartTick = GetTickCount64();
     Gdiplus::GdiplusStartupInput startup_input;
     if (Gdiplus::GdiplusStartup(&sGdiplusToken, &startup_input, NULL) != Gdiplus::Ok)
     {

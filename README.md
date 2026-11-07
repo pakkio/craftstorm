@@ -11,6 +11,13 @@ This repository contains the official source code for the Firestorm viewer.
 - **Documents in inventory** (PDF, Word, Excel, PowerPoint, OpenDocument, text), kept on a craftsim grid as notecard-type items and read by scripts with `osOcr`: a document icon in both viewers, upload from the web viewer's inventory window, and double-click to read: a built-in viewer in the web client, the system's own program in the native viewer. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md#documents-in-inventory-pdf-office-opendocument-text-status-2026-11-06).
   Opening the same document twice works even while the first copy is still open in another program (Windows locks it): the
   viewer saves later copies under numbered names. `osOcr` on the grid reads images with PaddleOCR by default; see the craftsim README.
+- **Startup splash** (native viewer, Windows): the first thing on screen is a 760 x 428 window with one of the splash
+  photos (`skins/default/html/en-us/splash/bg/`, a random one that exists), the CRAFTSTORM mark and the live status line
+  ("Initializing texture cache..."), drawn with GDI+ in `LLSplashScreenWin32` (`llwindow/llwindowwin32.cpp`); it replaces the
+  plain white "Loading Firestorm ..." dialog. When the main window opens it shows the same picture full size instead of
+  white until its first frame is drawn (`paintStartupBackdrop` / `endStartupBackdrop`, from `WM_ERASEBKGND` and
+  `swapBuffers`). What remains: about 2 seconds of black, from the first frame until the login screen's web panel paints its
+  first page; the photo cannot be shown there because the viewer's first frames overwrite the window.
 - **Login screen** (native viewer): the panel shows the bundled splash (a photo and the CRAFTSTORM mark) at once, and after
   at least 6 seconds replaces it with a local page of the Craft-World calendar of next events. The viewer fetches the page
   named by the `CraftstormEventsUrl` setting itself (`https://www.craft-world.org/pages/en/events.php` by default; the site

@@ -76,13 +76,15 @@ favorites) take the per-item fallback, which re-parses that item's bytes with th
 parser, so they are identical by construction. A structural problem anywhere makes the
 decoder return -1 and the caller would use the old path for the whole file.
 
-Viewer-side changes so far (all on this branch, none reachable from the app yet):
+Viewer-side changes (all on this branch):
 - llinventoryflat.h: the flat record shared with Goose.
 - LLInventoryItem::fromFlat (llinventory.cpp/.h): fromLLSD's sequence of assignments and
   fix-ups, reading from a record.
 - LLPermissions::importFields (llpermissions.cpp/.h): importLLSD's effect without an LLSD.
-LLInventoryModel::loadFromFile still uses the old path. Categories are not decoded by Goose
-(the decoder reports their byte range; there are few of them).
+- LLInventoryModel::loadFromFile: a Goose block in front of the original code, compiled only with
+  -DUSE_GOOSE=ON -DGOOSE_EXECUTABLE=... (off by default). It declines to the unchanged LLSD path on
+  any problem. Not yet built inside the full viewer (system GL/audio dev packages missing here).
+Categories are not decoded by Goose (the decoder reports their byte range; there are few of them).
 
 Test harness note: it links llcommon plus the inventory sources with unresolved network
 symbols ignored, so it cannot exercise LLMessageSystem. A missing llmessage source (the XOR

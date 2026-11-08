@@ -9,6 +9,7 @@
 #include "llinventorygoose.h"
 
 #include <atomic>
+#include <mutex>
 #include <thread>
 
 extern "C" {
@@ -22,8 +23,9 @@ namespace
 {
     // The Goose runtime keeps per-thread state and may be started once, so every call
     // has to come from the thread that started it: the first caller.
+    std::mutex sInitMutex;
     std::thread::id sOwner;
-    bool sStarted = false;
+    bool sStarted = false;                              // guarded by sInitMutex
     std::atomic<bool> sReady{false};
 }
 
@@ -35,7 +37,8 @@ namespace LLInventoryGoose
         if (size == 0 || size > 0x7fffffffu) return false;
         if (!sReady.load())
         {
-            if (sStarted) return false;                 // another thread is initialising
+            std::lock_guard<std::mutex> lock(sInitMutex);
+            if (sStarted) return false;                 // another thread started (or is starting) Goose
             sStarted = true;
             sOwner = std::this_thread::get_id();
             goose_init(0, nullptr);

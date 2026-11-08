@@ -79,8 +79,7 @@ if (USE_GOOSE)
         COMMENT "Goose: inv_decode.goose -> C")
     list(APPEND llinventory_SOURCE_FILES ${GOOSE_GEN_DIR}/goose_inv.c)
     set_source_files_properties(${GOOSE_GEN_DIR}/goose_inv.c PROPERTIES LANGUAGE C GENERATED TRUE)
-    set_source_files_properties(llinventorygoose.cpp PROPERTIES COMPILE_DEFINITIONS "LL_GOOSE=1"
-                                OBJECT_DEPENDS ${GOOSE_GEN_DIR}/goose_inv.h)
+    set_source_files_properties(llinventorygoose.cpp PROPERTIES OBJECT_DEPENDS ${GOOSE_GEN_DIR}/goose_inv.h)
 endif ()
 
 add_library (llinventory ${llinventory_SOURCE_FILES})

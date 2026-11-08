@@ -30,6 +30,11 @@
 #include <random>
 
 #include "llinventorymodel.h"
+#include "llinventorygoose.h"
+#if LL_GOOSE
+#include <boost/iostreams/device/array.hpp>
+#include <boost/iostreams/stream.hpp>
+#endif
 
 #include "llaisapi.h"
 #include "llagent.h"
@@ -3725,6 +3730,97 @@ bool LLInventoryModel::loadFromFile(const std::string& filename,
             LL_WARNS(LOG_INV) << "Inventory cache is out of date" << LL_ENDL;
         }
     }
+
+#if LL_GOOSE
+    // Optional Goose fast path: decode the whole cache into flat records instead of building
+    // one big LLSD. It declines (and the code below runs unchanged) if anything about the file
+    // is unexpected, if called off the Goose thread, or if the categories fail to parse.
+    if (!is_cache_obsolete)
+    {
+        LL_PROFILE_ZONE_NAMED("inventory load from file - goose");
+        const std::streampos body_start = file.tellg();
+        file.seekg(0, std::ios::end);
+        const std::streamoff body_size = (std::streamoff)file.tellg() - (std::streamoff)body_start;
+        file.seekg(body_start);
+        std::vector<U8> body;
+        std::vector<LLInventoryFlatItem> recs;
+        S64 cat_begin = -1, cat_end = -1;
+        bool decoded = false;
+        if (body_size > 0 && body_size < 0x7fffffff)
+        {
+            body.resize((size_t)body_size);
+            file.read((char*)body.data(), body_size);
+            decoded = !file.fail() && LLInventoryGoose::decode(body.data(), body.size(), recs, cat_begin, cat_end);
+        }
+
+        LLSD llsd_cats;
+        if (decoded && cat_begin >= 0)
+        {
+            boost::iostreams::stream<boost::iostreams::array_source> cat_stream((const char*)body.data() + cat_begin, (size_t)(cat_end - cat_begin));
+            LLPointer<LLSDParser> cat_parser = new LLSDBinaryParser();
+            if (cat_parser->parse(cat_stream, llsd_cats, LLSDSerialize::SIZE_UNLIMITED) == LLSDParser::PARSE_FAILURE)
+            {
+                decoded = false;
+            }
+        }
+
+        if (decoded)
+        {
+            if (llsd_cats.isArray())
+            {
+                for (LLSD::array_const_iterator iter = llsd_cats.beginArray(); iter != llsd_cats.endArray(); ++iter)
+                {
+                    LLPointer<LLViewerInventoryCategory> inv_cat = new LLViewerInventoryCategory(LLUUID::null);
+                    if (inv_cat->importLLSDMap(*iter))
+                    {
+                        categories.push_back(inv_cat);
+                    }
+                }
+            }
+
+            for (const LLInventoryFlatItem& rec : recs)
+            {
+                LLPointer<LLViewerInventoryItem> inv_item = new LLViewerInventoryItem;
+                bool ok;
+                if (rec.status == 0)
+                {
+                    ok = inv_item->fromFlat(rec, body.data());
+                }
+                else
+                {
+                    // Something the fast path does not model: parse just this item the old way.
+                    boost::iostreams::stream<boost::iostreams::array_source> item_stream((const char*)body.data() + rec.begin, rec.end - rec.begin);
+                    LLSD item_sd;
+                    LLPointer<LLSDParser> item_parser = new LLSDBinaryParser();
+                    ok = item_parser->parse(item_stream, item_sd, LLSDSerialize::SIZE_UNLIMITED) != LLSDParser::PARSE_FAILURE
+                         && inv_item->fromLLSD(item_sd);
+                }
+                if (ok)
+                {
+                    // Same handling as the LLSD loop below.
+                    if (inv_item->getUUID().isNull())
+                    {
+                        LL_DEBUGS(LOG_INV) << "Ignoring inventory with null item id: " << inv_item->getName() << LL_ENDL;
+                    }
+                    else if (inv_item->getType() == LLAssetType::AT_UNKNOWN)
+                    {
+                        cats_to_update.insert(inv_item->getParentUUID());
+                    }
+                    else
+                    {
+                        items.push_back(inv_item);
+                    }
+                }
+            }
+            LL_INFOS(LOG_INV) << "inventory cache decoded by Goose: " << recs.size() << " items" << LL_ENDL;
+            file.close();
+            return true;
+        }
+        // Declined: go back to the start of the body and let the normal path run.
+        file.clear();
+        file.seekg(body_start);
+    }
+#endif
 
     LLSD inventory;
     if (!is_cache_obsolete)

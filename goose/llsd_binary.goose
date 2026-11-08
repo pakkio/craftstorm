@@ -9,7 +9,8 @@
 // Record meaning by tag (the tag is the format's own ASCII code):
 //   '!' '0' '1'  undefined / false / true
 //   'i'          v = sign-extended 32 bit integer
-//   'r' 'd'      v = raw IEEE-754 bits of the double (real / date)
+//   'r' 'd'      v = IEEE-754 bits of the double (real: big-endian on the
+//                wire; date: raw host order, as LLSDBinaryParser reads it)
 //   'u'          a = offset of the 16 uuid bytes
 //   's' 'l' 'b'  a = offset, b = length (string / uri / binary)
 //   'k'          a = offset, b = length (a map key; always precedes its value)
@@ -26,8 +27,6 @@ struct Ctx {
     pos: i64,
     n: i64,
 }
-
-let MAX_DEPTH = 64;
 
 fn emit(c: Ctx&, tag: u32, a: i64, b: i64, v: u64) -> i64 {
     if c.n >= c.out.len { return -1; }
@@ -61,8 +60,17 @@ recursive fn parse(c: Ctx&, depth: i64) -> bool {
             c.pos += 4;
             return emit(c, 'i', 0, 0, v as! u64) >= 0;
         },
-        'r', 'd' => {
+        'r' => {
             let v, ok = binary::read_u64be(c.data, c.pos);
+            if !ok { return false; }
+            c.pos += 8;
+            return emit(c, t, 0, 0, v) >= 0;
+        },
+        'd' => {
+            // LLSDBinaryParser reads a date's double raw, with no byte swap
+            // (unlike 'r', which goes through ll_ntohd). Keep that: the
+            // viewer's hosts are little-endian, so read the 8 bytes as such.
+            let v, ok = binary::read_u64le(c.data, c.pos);
             if !ok { return false; }
             c.pos += 8;
             return emit(c, t, 0, 0, v) >= 0;
@@ -118,9 +126,11 @@ recursive fn parse(c: Ctx&, depth: i64) -> bool {
 // Parses one value from `data`. Returns the number of LNode records written to
 // `out`, or -1 when the input is not handled (the caller then falls back).
 // `consumed` receives the number of input bytes used.
-export "goose_llsd_binary_index" fn index(data: const u8[:], out: LNode[:], consumed: i64[:]) -> i64 {
+// `max_depth` mirrors LLSDParser's: values nested deeper than it fail (<= 0 means
+// the default of 512, deeper than any sane document).
+export "goose_llsd_binary_index" fn index(data: const u8[:], out: LNode[:], consumed: i64[:], max_depth: i64) -> i64 {
     var c = Ctx { data: data, out: out, pos: 0, n: 0 };
-    if !parse(c, MAX_DEPTH) { return -1; }
+    if !parse(c, if max_depth > 0 { max_depth } else { 512 }) { return -1; }
     if consumed.len > 0 { consumed[0] = c.pos; }
     return c.n;
 }

@@ -29,7 +29,7 @@ static void gen(std::string& s, int depth) {
     case 1: s += '0'; break;
     case 2: s += '1'; break;
     case 3: s += 'i'; put32(s, (uint32_t)rng()); break;
-    case 4: s += 'r'; put64(s, rng()); break;
+    case 4: if (rng() & 1) { s += 'r'; put64(s, rng()); } else { s += 'd'; uint64_t b = rng(); for (int i = 0; i < 8; i++) s += char(b >> (8 * i)); } break;   // 'd' is raw little-endian
     case 5: s += 'u'; for (int i = 0; i < 16; i++) s += char(rng()); break;
     case 6: case 7: {
         s += "slb"[rng() % 3]; uint32_t n = rng() % 24; put32(s, n);
@@ -53,7 +53,8 @@ static size_t reser(const std::string& in, const LNode* n, size_t i, std::string
     out += char(x.tag);
     switch (x.tag) {
     case 'i': put32(out, (uint32_t)x.v); return i + 1;
-    case 'r': case 'd': put64(out, x.v); return i + 1;
+    case 'r': put64(out, x.v); return i + 1;
+    case 'd': for (int k = 0; k < 8; k++) out += char(x.v >> (8 * k)); return i + 1;
     case 'u': out.append(in, x.a, 16); return i + 1;
     case 's': case 'l': case 'b': put32(out, x.b); out.append(in, x.a, x.b); return i + 1;
     case '[': { put32(out, x.a); size_t j = i + 1;
@@ -104,7 +105,7 @@ int main(int argc, char** argv) {
         std::vector<LNode> nodes(s.size() + 1);
         i64 consumed = 0;
         sl_u8 in{(uint8_t*)s.data(), (i64)s.size()};
-        i64 n = goose_llsd_binary_index(in, sl_LNode_g{(LNode_g*)nodes.data(), (i64)nodes.size()}, sl_i64{&consumed, 1});
+        i64 n = goose_llsd_binary_index(in, sl_LNode_g{(LNode_g*)nodes.data(), (i64)nodes.size()}, sl_i64{&consumed, 1}, 0);
         std::string back;
         if (n > 0) reser(s, nodes.data(), 0, back);
         if (n <= 0 || back != s || consumed != (i64)s.size()) { if (bad++ < 3) printf("MISMATCH case %d n=%lld\n", t, (long long)n); }
@@ -116,7 +117,7 @@ int main(int argc, char** argv) {
         if (s.size() > 4) s.resize(rng() % s.size());        // truncate
         else s += '?';
         std::vector<LNode> nodes(s.size() + 1); i64 consumed = 0;
-        i64 n = goose_llsd_binary_index(sl_u8{(uint8_t*)s.data(), (i64)s.size()}, sl_LNode_g{(LNode_g*)nodes.data(), (i64)nodes.size()}, sl_i64{&consumed, 1});
+        i64 n = goose_llsd_binary_index(sl_u8{(uint8_t*)s.data(), (i64)s.size()}, sl_LNode_g{(LNode_g*)nodes.data(), (i64)nodes.size()}, sl_i64{&consumed, 1}, 0);
         if (n < 0) rejected++;
     }
     printf("roundtrip: %d/%d ok;  truncated/garbage inputs rejected: %d/2000 (rest were valid prefixes)\n", total - bad, total, rejected);
@@ -135,7 +136,7 @@ int main(int argc, char** argv) {
         for (auto& d : docs) {
             if (buf.size() < d.size() + 1) buf.resize(d.size() + 1);
             i64 c = 0;
-            i64 n = goose_llsd_binary_index(sl_u8{(uint8_t*)d.data(), (i64)d.size()}, sl_LNode_g{(LNode_g*)buf.data(), (i64)buf.size()}, sl_i64{&c, 1});
+            i64 n = goose_llsd_binary_index(sl_u8{(uint8_t*)d.data(), (i64)d.size()}, sl_LNode_g{(LNode_g*)buf.data(), (i64)buf.size()}, sl_i64{&c, 1}, 0);
             sink += n;
         }
         double t2 = now();

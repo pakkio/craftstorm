@@ -212,6 +212,10 @@ public:
     LLSD asLLSD() const;
     void asLLSD( LLSD& sd ) const;
     bool fromLLSD(const LLSD& sd, bool is_new = true);
+    // Same result as fromLLSD() on the map the record was decoded from, but built from a flat
+    // record (see llinventoryflat.h) whose offsets point into `buf`. Records with status != 0
+    // must go through fromLLSD() instead.
+    bool fromFlat(const struct LLInventoryFlatItem& r, const U8* buf);
 
     //--------------------------------------------------------------------
     // Member Variables

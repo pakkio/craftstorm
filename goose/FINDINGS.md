@@ -57,4 +57,33 @@ Why this one fits Goose where the per-call parsers did not: it is one call on on
 thread at login (no handoff cost), the input is a single large byte buffer, the
 cost is allocation-heavy (millions of small LLSD nodes and map lookups), and the
 result is a flat list of records that the C++ side can turn into objects directly,
-skipping LLSD altogether. Not yet implemented; the projected gain is an estimate.
+skipping LLSD altogether.
+
+### Implemented and measured: goose/inventory/inv_decode.goose + LLInventoryItem::fromFlat
+200,000 items, 114.7 MB, best of 3, both loaders produce the full item list:
+
+| | time |
+|---|---|
+| original: LLSDBinaryParser + fromLLSD per item (incl. freeing the LLSD tree, which loadFromFile also pays) | ~1090-1110 ms |
+| original, not counting the LLSD teardown | ~585-590 ms |
+| Goose decode + fromFlat | ~118-124 ms |
+| speedup | **9.0-9.2x** (4.7-5.0x if the LLSD teardown is excluded) |
+
+Correctness (inv_bench.cpp): 20,000 varied items (restricted permissions with shadow
+ids, sale info, int-typed types, binary flags, unknown keys, thumbnails, favorites) are
+loaded both ways and compared field by field: 0 mismatches. 400 of them (thumbnails and
+favorites) take the per-item fallback, which re-parses that item's bytes with the original
+parser, so they are identical by construction. A structural problem anywhere makes the
+decoder return -1 and the caller would use the old path for the whole file.
+
+Viewer-side changes so far (all on this branch, none reachable from the app yet):
+- llinventoryflat.h: the flat record shared with Goose.
+- LLInventoryItem::fromFlat (llinventory.cpp/.h): fromLLSD's sequence of assignments and
+  fix-ups, reading from a record.
+- LLPermissions::importFields (llpermissions.cpp/.h): importLLSD's effect without an LLSD.
+LLInventoryModel::loadFromFile still uses the old path. Categories are not decoded by Goose
+(the decoder reports their byte range; there are few of them).
+
+Test harness note: it links llcommon plus the inventory sources with unresolved network
+symbols ignored, so it cannot exercise LLMessageSystem. A missing llmessage source (the XOR
+cipher) first showed up as a crash that way.

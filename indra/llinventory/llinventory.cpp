@@ -26,6 +26,7 @@
 
 #include "linden_common.h"
 #include "llinventory.h"
+#include "llinventoryflat.h"
 
 #include "lldbstrings.h"
 #include "llfasttimer.h"
@@ -1188,6 +1189,116 @@ bool LLInventoryItem::fromLLSD(const LLSD& sd, bool is_new)
 
     mPermissions.initMasks(mInventoryType);
 
+    return true;
+}
+
+
+bool LLInventoryItem::fromFlat(const LLInventoryFlatItem& r, const U8* buf)
+{
+    // Mirrors fromLLSD(sd, is_new = true). That loop visits keys in sorted order; the only
+    // order that matters is permissions before sale_info, which is how it is done here.
+    mInventoryType = LLInventoryType::IT_NONE;
+    mAssetUUID.setNull();
+    mThumbnailUUID.setNull();
+    mFavorite = false;
+    if (!LLPermissions::getIsInOpenSim())
+    {
+        mPermissions.init(LLUUID::null, LLUUID::null, LLUUID::null, LLUUID::null);
+    }
+
+    auto uuid_at = [&](U32 off, LLUUID& out) { memcpy(out.mData, buf + off, UUID_BYTES); };
+    auto str_at = [&](U32 off, U32 len) { return std::string((const char*)buf + off, len); };
+
+    if (r.present & LLInventoryFlatItem::P_CREATED) mCreationDate = r.created;
+    if (r.present & LLInventoryFlatItem::P_DESC)
+    {
+        mDescription = str_at(r.desc_off, r.desc_len);
+        LLStringUtil::replaceNonstandardASCII(mDescription, ' ');
+    }
+    if (r.present & LLInventoryFlatItem::P_FLAGS) mFlags = r.flags;
+    if (r.inv_off)
+    {
+        mInventoryType = LLInventoryType::lookup(str_at(r.inv_off, r.inv_len).c_str());
+    }
+    else if (r.present & LLInventoryFlatItem::P_INV_INT)
+    {
+        mInventoryType = static_cast<LLInventoryType::EType>((S8)(U8)r.inv_int);
+    }
+    if (r.item_id) uuid_at(r.item_id, mUUID);
+    if (r.asset_kind)
+    {
+        uuid_at(r.asset_off, mAssetUUID);
+        if (r.asset_kind == 3)
+        {
+            LLXORCipher cipher(MAGIC_ID.mData, UUID_BYTES);
+            cipher.decrypt(mAssetUUID.mData, UUID_BYTES);
+        }
+    }
+    if (r.present & LLInventoryFlatItem::P_NAME)
+    {
+        mName = str_at(r.name_off, r.name_len);
+        LLStringUtil::replaceNonstandardASCII(mName, ' ');
+        LLStringUtil::replaceChar(mName, '|', ' ');
+    }
+    if (r.parent_id) uuid_at(r.parent_id, mParentUUID);
+    if (r.present & LLInventoryFlatItem::P_PERMS)
+    {
+        LLUUID creator, owner, last_owner, group;
+        if (r.creator) uuid_at(r.creator, creator);
+        if (r.owner) uuid_at(r.owner, owner);
+        if (r.last_owner) uuid_at(r.last_owner, last_owner);
+        if (r.group) uuid_at(r.group, group);
+        const PermissionMask base = r.base_mask, own = r.owner_mask, every = r.everyone_mask,
+                             grp = r.group_mask, next = r.next_mask;
+        mPermissions.importFields(r.creator ? &creator : nullptr, r.owner ? &owner : nullptr,
+            r.last_owner ? &last_owner : nullptr, r.group ? &group : nullptr,
+            (r.present & LLInventoryFlatItem::P_BASE) ? &base : nullptr,
+            (r.present & LLInventoryFlatItem::P_OWNER) ? &own : nullptr,
+            (r.present & LLInventoryFlatItem::P_EVERYONE) ? &every : nullptr,
+            (r.present & LLInventoryFlatItem::P_GROUP) ? &grp : nullptr,
+            (r.present & LLInventoryFlatItem::P_NEXT) ? &next : nullptr);
+    }
+    if (r.present & LLInventoryFlatItem::P_SALE)
+    {
+        // LLSaleInfo::fromLLSD
+        if (r.sale_type_off)
+        {
+            mSaleInfo.setSaleType(LLSaleInfo::lookup(str_at(r.sale_type_off, r.sale_type_len).c_str()));
+        }
+        else if (r.present & LLInventoryFlatItem::P_SALE_TYPE_INT)
+        {
+            mSaleInfo.setSaleType(static_cast<LLSaleInfo::EForSale>((S8)(U8)r.sale_type_int));
+        }
+        mSaleInfo.setSalePrice(llclamp(r.sale_price, 0, S32_MAX));
+        if (r.present & LLInventoryFlatItem::P_SALE_PERM)
+        {
+            U32 perm_mask = r.sale_perm_mask;
+            if (perm_mask == PERM_NONE)
+            {
+                perm_mask = mPermissions.getMaskOwner();
+            }
+            if (!(perm_mask & PERM_COPY))
+            {
+                perm_mask |= PERM_TRANSFER;
+            }
+            mPermissions.setMaskNext(perm_mask);
+        }
+    }
+    if (r.type_off)
+    {
+        mType = LLAssetType::lookup(str_at(r.type_off, r.type_len).c_str());
+    }
+    else if (r.present & LLInventoryFlatItem::P_TYPE_INT)
+    {
+        mType = static_cast<LLAssetType::EType>((S8)(U8)r.type_int);
+    }
+
+    if ((LLInventoryType::IT_NONE == mInventoryType)
+        || !inventory_and_asset_types_match(mInventoryType, mType))
+    {
+        mInventoryType = LLInventoryType::defaultForAssetType(mType);
+    }
+    mPermissions.initMasks(mInventoryType);
     return true;
 }
 

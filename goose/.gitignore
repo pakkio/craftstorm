@@ -1,4 +1,6 @@
 goose_llsd.c
 goose_llsd.h
+goose_inv.c
+goose_inv.h
 *.o
 test/llsd_bench

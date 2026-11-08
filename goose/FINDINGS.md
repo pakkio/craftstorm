@@ -42,3 +42,19 @@ LL_GOOSE=1 and is otherwise a stub. Nothing calls it.
   string pointers. The work is below the cost of one cross-thread call.
 - LLVolume::unpackVolumeFacesInternal: flat u16->float SSE kernel; Goose has no
   advantage on those.
+
+## Bulk-step candidate: inventory cache load (LLInventoryModel::loadFromFile)
+Profile (goose/inventory/inv_profile.cpp): 200,000 synthetic items written with the
+viewer's own asLLSD + LLSDBinaryFormatter (114 MB), loaded the way loadFromFile does:
+
+| stage | time |
+|---|---|
+| 1. LLSDBinaryParser, file -> one LLSD | 424 ms (73%) |
+| 2. fromLLSD + new item per entry (LLInventoryItem; the viewer's subclass adds a little) | 157 ms (27%) |
+| total | 581 ms |
+
+Why this one fits Goose where the per-call parsers did not: it is one call on one
+thread at login (no handoff cost), the input is a single large byte buffer, the
+cost is allocation-heavy (millions of small LLSD nodes and map lookups), and the
+result is a flat list of records that the C++ side can turn into objects directly,
+skipping LLSD altogether. Not yet implemented; the projected gain is an estimate.

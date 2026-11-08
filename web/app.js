@@ -10953,7 +10953,11 @@ function clearClickableSilhouette() {
   _currentSilhouettedMesh = null;
 }
 
+// Off: the cyan rim on clickable objects is not wanted; the frame around the view stays.
+const CLICKABLE_SILHOUETTE_ENABLED = false;
+
 function updateClickableSilhouette(localId) {
+  if (!CLICKABLE_SILHOUETTE_ENABLED) { clearClickableSilhouette(); return; }
   const st = localId != null ? objectState.get(localId) : null;
   const isClickable = isClickableObject(st, localId);
   const targetMesh = (isClickable && localId != null) ? objectMeshes.get(localId) : null;

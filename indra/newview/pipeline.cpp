@@ -3640,7 +3640,13 @@ void renderHighlightClickable(LLDrawable *drawablep)
     LLViewerObject *vobj = drawablep->getVObj();
     if (vobj && !vobj->isAvatar() && !vobj->getParent() && vobj->flagScripted() && vobj->flagHandleTouch())
     {
-        sClickableRoots.push_back(vobj);
+        // Craftstorm: outlining every clickable object in view (mesh ones as a full wireframe, every frame)
+        // cost ~40 ms per frame once the meshes had loaded (59 -> 16 FPS). Only outline the ones within 30 m.
+        const F32 max_dist = 30.f;
+        if ((vobj->getPositionAgent() - LLViewerCamera::getInstance()->getOrigin()).magVecSquared() <= max_dist * max_dist)
+        {
+            sClickableRoots.push_back(vobj);
+        }
     }
 }
 

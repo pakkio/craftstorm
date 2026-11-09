@@ -32,6 +32,7 @@
 #include "lltexlayer.h"
 
 class LLVOAvatarSelf;
+class LLImageJ2C;
 class LLViewerTexLayerSetBuffer;
 
 //~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -136,6 +137,7 @@ public:
 protected:
     bool                    isReadyToUpload() const;
     void                    doUpload(LLRenderTarget* bound_target);                     // Does a read back and upload.
+    void                    fsFinishUpload(const LLPointer<LLImageJ2C>& compressed, bool highest_lod); // <FS> Craftstorm: second half of doUpload, after the off-thread encode
     void                    conditionalRestartUploadTimer();
 private:
     bool                    mNeedsUpload;                   // Whether we need to send our baked textures to the server
@@ -145,6 +147,11 @@ private:
     LLFrameTimer            mNeedsUploadTimer;              // Tracks time since upload was requested and performed.
     S32                     mUploadFailCount;               // Number of consecutive upload failures
     LLFrameTimer            mUploadRetryTimer;              // Tracks time since last upload failure.
+    // <FS> Craftstorm: the J2C encode of a bake runs on the General worker pool, not the main thread.
+    bool                    mFSEncodeInFlight = false;      // an encode is running; no second upload starts meanwhile
+    U32                     mFSUploadSerial = 0;            // bumped when a newer bake or a cancel makes a running encode stale
+    std::shared_ptr<bool>   mFSAlive = std::make_shared<bool>(true); // the callback checks this buffer still exists
+    // </FS>
 // </FS:Ansariel> [Legacy Bake]
 
     //--------------------------------------------------------------------

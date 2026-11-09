@@ -1790,6 +1790,19 @@ bool LLVOVolume::calcLOD()
         cur_detail = computeLODDetail(ll_round(distance, 0.01f), ll_round(radius, 0.01f), lod_factor);
     }
 
+    // <FS> Craftstorm: our own attachments are always close to the camera, but their LOD was
+    // seen swinging between the lowest and highest level several times a second, and at the
+    // lowest levels prim limbs shrink or vanish. Keep them at a high level of detail.
+    if (!isHUDAttachment() && isAttachment())
+    {
+        LLVOAvatar* fs_avatar = getAvatar();
+        if (fs_avatar && fs_avatar->isSelf())
+        {
+            cur_detail = llmax(cur_detail, 2);
+        }
+    }
+    // </FS>
+
     if (gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_TRIANGLE_COUNT) && mDrawable->getFace(0))
     {
         if (isRootEdit())
@@ -2840,6 +2853,7 @@ void LLVOVolume::updateObjectMediaData(const LLSD &media_data_array, const std::
     // media_version is the version string in the response.
     U32 fetched_version = LLTextureEntry::getVersionFromMediaVersionString(media_version);
 
+    LL_INFOS("MediaOnAPrim") << "MOAPUPDATE " << getID() << " fetched_version=" << fetched_version << " last=" << mLastFetchedMediaVersion << " string=" << media_version << LL_ENDL; // Craftstorm diag
     // Only update it if it is newer!
     if ( (S32)fetched_version > mLastFetchedMediaVersion)
     {

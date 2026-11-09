@@ -131,6 +131,11 @@ constexpr S32 MAX_OBJECTS_PER_PACKET = 254;
 bool LLSelectMgr::sRectSelectInclusive = true;
 bool LLSelectMgr::sRenderHiddenSelections = true;
 bool LLSelectMgr::sRenderLightRadius = false;
+// <FS> Craftstorm: scale for the silhouette thickness; the clickable-object contour is drawn
+// much thinner than a selection silhouette.
+static F32 sSilhouetteThicknessScale = 1.f;
+extern F32 gFSWireframeLineWidth;   // llface.cpp
+
 F32 LLSelectMgr::sHighlightThickness = 0.f;
 F32 LLSelectMgr::sHighlightUScale = 0.f;
 F32 LLSelectMgr::sHighlightVScale = 0.f;
@@ -7095,11 +7100,15 @@ void LLSelectMgr::renderSilhouettes(bool for_hud)
                 && objectp->mDrawable->getVOVolume()
                 && objectp->mDrawable->getVOVolume()->isMesh())
             {
+                gFSWireframeLineWidth = 1.5f;   // thin contour
                 renderMeshSelection_f(node, objectp, clickable_color);
+                gFSWireframeLineWidth = 5.f;
             }
             else
             {
+                sSilhouetteThicknessScale = 0.15f;   // thin contour
                 node->renderOneSilhouette(clickable_color);
+                sSilhouetteThicknessScale = 1.f;
             }
         }
     }
@@ -7629,6 +7638,7 @@ void LLSelectNode::renderOneSilhouette(const LLColor4 &color)
             LLVector3 view_vector = camera.getOrigin() - objectp->getRenderPosition();
             silhouette_thickness = view_vector.magVec() * LLSelectMgr::sHighlightThickness * (camera.getView() / camera.getDefaultFOV());
         }
+        silhouette_thickness *= sSilhouetteThicknessScale;
         F32 animationTime = (F32)LLFrameTimer::getElapsedSeconds();
 
         F32 u_coord = fmod(animationTime * LLSelectMgr::sHighlightUAnim, 1.f);

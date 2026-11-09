@@ -3188,7 +3188,7 @@ void LLViewerWindow::draw()
         {
             const S32 w = getWindowWidthScaled();
             const S32 h = getWindowHeightScaled();
-            const S32 t = 8;
+            const S32 t = 2;
             const LLColor4 blue(0.f, 0.3f, 1.f, 1.f);
             gl_rect_2d(0, h, w, h - t, blue, true);
             gl_rect_2d(0, t, w, 0, blue, true);

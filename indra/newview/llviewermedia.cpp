@@ -322,7 +322,9 @@ viewer_media_t LLViewerMedia::updateMediaImpl(LLMediaEntry* media_entry, const s
         media_impl->mMediaWidth = media_entry->getWidthPixels();
         media_impl->mMediaHeight = media_entry->getHeightPixels();
         media_impl->mMediaAutoPlay = media_entry->getAutoPlay();
-        media_impl->mMediaEntryURL = media_entry->getCurrentURL();
+        // <FS> Craftstorm: OpenSim leaves the current URL empty until someone navigates, which stopped
+        // autoplay media from ever loading. Fall back to the home URL, as SL's sim does itself.
+        media_impl->mMediaEntryURL = media_entry->getCurrentURL().empty() ? media_entry->getHomeURL() : media_entry->getCurrentURL();
         if (media_impl->mMediaSource)
         {
             media_impl->mMediaSource->setAutoScale(media_impl->mMediaAutoScale);
@@ -368,7 +370,9 @@ viewer_media_t LLViewerMedia::updateMediaImpl(LLMediaEntry* media_entry, const s
 
         media_impl->setHomeURL(media_entry->getHomeURL());
         media_impl->mMediaAutoPlay = media_entry->getAutoPlay();
-        media_impl->mMediaEntryURL = media_entry->getCurrentURL();
+        // <FS> Craftstorm: OpenSim leaves the current URL empty until someone navigates, which stopped
+        // autoplay media from ever loading. Fall back to the home URL, as SL's sim does itself.
+        media_impl->mMediaEntryURL = media_entry->getCurrentURL().empty() ? media_entry->getHomeURL() : media_entry->getCurrentURL();
         if(media_impl->isAutoPlayable())
         {
             needs_navigate = true;

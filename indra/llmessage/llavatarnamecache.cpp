@@ -633,6 +633,7 @@ void LLAvatarNameCache::expireStalePendingNames()
         }
     }
 
+    S32 placeholders = 0;
     for (const LLUUID& agent_id : stale)
     {
         cache_t::iterator existing = mCache.find(agent_id);
@@ -648,12 +649,17 @@ void LLAvatarNameCache::expireStalePendingNames()
         // "Unknown 1a2b3c4d": two words so fromString() makes a unique
         // username out of the id prefix. Short lifetime, so the real name is
         // picked up if the grid ever learns it.
-        LL_INFOS("AvNameCache") << "No name reply for " << agent_id
-                                << ", using a placeholder" << LL_ENDL;
+        LL_DEBUGS("AvNameCache") << "No name reply for " << agent_id
+                                 << ", using a placeholder" << LL_ENDL;
+        ++placeholders;
         LLAvatarName av_name;
         av_name.fromString("Unknown " + agent_id.asString().substr(0, 8));
         av_name.setExpires(TEMP_CACHE_ENTRY_LIFETIME);
         processName(agent_id, av_name);
+    }
+    if (placeholders > 0)
+    {
+        LL_INFOS("AvNameCache") << "No name reply for " << placeholders << " avatar(s), using placeholders" << LL_ENDL;
     }
 }
 

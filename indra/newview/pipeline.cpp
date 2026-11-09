@@ -3476,8 +3476,38 @@ void LLPipeline::stateSort(LLDrawable* drawablep, LLCamera& camera)
 
     if (drawablep->isAvatar())
     { //don't draw avatars beyond render distance or if we don't have a spatial group.
+        // Craftstorm diag: which exit drops our own avatar from the draw list
+        {
+            LLVOAvatar* fs_av = (LLVOAvatar*) drawablep->getVObj().get();
+            if (fs_av && fs_av->isSelf() && !LLPipeline::sShadowRender && !LLPipeline::sImpostorRender && !gCubeSnapshot)
+            {
+                static std::string sLastWhy;
+                const char* why = "ok";
+                if (drawablep->getSpatialGroup() == NULL) why = "nogroup";
+                else if (drawablep->getSpatialGroup()->mDistance > LLVOAvatar::sRenderDistance) why = "distance";
+                else if (!fs_av->isVisible()) why = "notvisible";
+                else if (drawablep->isState(LLDrawable::INVISIBLE|LLDrawable::FORCE_INVISIBLE)) why = "invisiblestate";
+                else
+                {
+                    bool geo = false;
+                    for (LLFace* f : drawablep->mFaces) { if (f->hasGeometry()) { geo = true; break; } }
+                    if (!geo) why = "nogeometry";
+                }
+                if (sLastWhy != why)
+                {
+                    sLastWhy = why;
+                    LL_INFOS("Avatar") << "STATESORT self avatar: " << why << " dist="
+                        << (drawablep->getSpatialGroup() ? drawablep->getSpatialGroup()->mDistance : -1.f)
+                        << " renderDist=" << LLVOAvatar::sRenderDistance << LL_ENDL;
+                }
+            }
+        }
+        // <FS> Craftstorm: the spatial-group distance of our own avatar swings between ~90 and
+        // ~160 m even while standing next to the camera, so this check made the body vanish and
+        // reappear every ~0.5 s. Never apply the render-distance cull to ourselves.
         if ((drawablep->getSpatialGroup() == NULL) ||
-            (drawablep->getSpatialGroup()->mDistance > LLVOAvatar::sRenderDistance))
+            (drawablep->getSpatialGroup()->mDistance > LLVOAvatar::sRenderDistance
+             && !((LLVOAvatar*) drawablep->getVObj().get())->isSelf()))
         {
             return;
         }

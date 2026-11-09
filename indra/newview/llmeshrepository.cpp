@@ -599,7 +599,13 @@ F32 calculate_score(LLVOVolume* object)
                     radius *= 0.9f;
                 }
             }
-            return radius / llmax(av_drawable->mDistanceWRTCamera, 1.f);
+            // <FS> Craftstorm: fetch the meshes of our own attachments (body, clothes) before
+            // anything else. At login the region sends thousands of other meshes and the
+            // plain radius/distance score could rank a large nearby object above our own
+            // rigged body, leaving it invisible for tens of seconds.
+            const F32 score = radius / llmax(av_drawable->mDistanceWRTCamera, 1.f);
+            return avatar->isSelf() ? score + 1.0e6f : score;
+            // </FS>
         }
     }
     return drawable->getRadius() / llmax(drawable->mDistanceWRTCamera, 1.f);

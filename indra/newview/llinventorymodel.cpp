@@ -3041,7 +3041,10 @@ bool LLInventoryModel::loadSkeleton(
             }
         }
         bool is_cache_obsolete = false;
-        if (loadFromFile(inventory_filename, categories, items, categories_to_update, is_cache_obsolete))
+        const F64 inv_load_t0 = LLTimer::getTotalSeconds();
+        const bool inv_load_ok = loadFromFile(inventory_filename, categories, items, categories_to_update, is_cache_obsolete);
+        LL_INFOS(LOG_INV) << "INVLOAD loadFromFile took " << (LLTimer::getTotalSeconds() - inv_load_t0) * 1000.0 << " ms, items=" << items.size() << ", cats=" << categories.size() << LL_ENDL;
+        if (inv_load_ok)
         {
             LL_PROFILE_ZONE_NAMED("loadFromFile");
             // We were able to find a cache of files. So, use what we
@@ -3735,7 +3738,7 @@ bool LLInventoryModel::loadFromFile(const std::string& filename,
     // Optional Goose fast path: decode the whole cache into flat records instead of building
     // one big LLSD. It declines (and the code below runs unchanged) if anything about the file
     // is unexpected, if called off the Goose thread, or if the categories fail to parse.
-    if (!is_cache_obsolete)
+    if (!is_cache_obsolete && !getenv("CS_NO_GOOSE"))
     {
         LL_PROFILE_ZONE_NAMED("inventory load from file - goose");
         const std::streampos body_start = file.tellg();

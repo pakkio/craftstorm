@@ -671,6 +671,10 @@ void LLDrawPoolAvatar::endDeferredSkinned()
     gGL.getTexUnit(0)->activate();
 }
 
+U32 gFSPoolCalls = 0; U32 gFSPoolFaces = 0; // Craftstorm diag
+U32 gFSSelfAvatarPassMask = 0; // Craftstorm diag: bit per pass reached this frame
+U32 gFSSelfAvatarDrawCount = 0; // Craftstorm diag: frames in which our own avatar reached the draw pass
+
 void LLDrawPoolAvatar::renderAvatars(LLVOAvatar* single_avatar, S32 pass)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR; //LL_RECORD_BLOCK_TIME(FTM_RENDER_CHARACTERS);
@@ -690,6 +694,7 @@ void LLDrawPoolAvatar::renderAvatars(LLVOAvatar* single_avatar, S32 pass)
     }
 
 
+    if (!single_avatar && pass >= 0) { gFSPoolCalls++; gFSPoolFaces = (U32)mDrawFace.size(); } // Craftstorm diag
     if (mDrawFace.empty() && !single_avatar)
     {
         return;
@@ -863,11 +868,13 @@ void LLDrawPoolAvatar::renderAvatars(LLVOAvatar* single_avatar, S32 pass)
         return;
     }
 
+    if (avatarp->isSelf() && !single_avatar && !LLPipeline::sShadowRender && !LLPipeline::sReflectionRender && !LLPipeline::sImpostorRender && pass >= 0 && pass < 31) { gFSSelfAvatarPassMask |= (1u << pass); } // Craftstorm diag
     if (pass == 0)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_AVATAR("pass 0"); // <FS:Beq/> Tracy markup
         if (!LLPipeline::sReflectionRender)
         {
+            if (avatarp->isSelf() && !LLPipeline::sShadowRender) { gFSSelfAvatarDrawCount++; } // Craftstorm diag
             LLVOAvatar::sNumVisibleAvatars++;
         }
 

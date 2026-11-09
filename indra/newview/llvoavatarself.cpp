@@ -2562,6 +2562,16 @@ bool LLVOAvatarSelf::getHasMissingParts() const
             if (i == BAKED_SKIRT && !isWearingWearableType(LLWearableType::WT_SKIRT))
                 continue;
 
+            // <FS> Craftstorm: the Bakes-on-Mesh aux layers only texture BoM attachments, not
+            // the body. With legacy (viewer-side) baking they are uploaded one after another
+            // after login and can take 10-30 s, during which the avatar counted as clouded
+            // and the body was not drawn. Attachments using them show a default texture until
+            // the bake arrives. The left arm and left leg layers DO texture the body, so they
+            // still count.
+            if (i == BAKED_AUX1 || i == BAKED_AUX2 || i == BAKED_AUX3)
+                continue;
+            // </FS>
+
             const BakedTextureData& texture_data = mBakedTextureDatas[i];
             if (!isTextureDefined(texture_data.mTextureIndex, 0))
                 continue;

@@ -24,6 +24,7 @@
  * $/LicenseInfo$
  */
 
+#include <chrono>
 #include "llviewerprecompiledheaders.h"
 
 #include "llviewertexlayer.h"
@@ -616,6 +617,11 @@ void LLViewerTexLayerSetBuffer::doUpload(LLRenderTarget* bound_target)
     LLViewerTexLayerSet* layer_set = getViewerTexLayerSet();
     LL_DEBUGS("Avatar") << "Uploading baked " << layer_set->getBodyRegionName() << LL_ENDL;
     add(LLStatViewer::TEX_BAKES, 1);
+    // <FS> Craftstorm diagnostics: bake lifecycle, so a slow or missing bake is visible in the log.
+    LL_INFOS("Avatar") << "BAKE doUpload begin " << layer_set->getBodyRegionName() << " " << mFullWidth << "x" << mFullHeight
+                       << " final=" << layer_set->isLocalTextureDataFinal() << " lowresUploads=" << mNumLowresUploads
+                       << " failCount=" << mUploadFailCount << LL_ENDL;
+    // </FS>
 
     // Don't need caches since we're baked now.  (note: we won't *really* be baked
     // until this image is sent to the server and the Avatar Appearance message is received.)
@@ -655,7 +661,13 @@ void LLViewerTexLayerSetBuffer::doUpload(LLRenderTarget* bound_target)
 
     LLPointer<LLImageJ2C> compressedImage = new LLImageJ2C;
     const char* comment_text = LINDEN_J2C_COMMENT_PREFIX "RGBHM"; // writes into baked_color_data. 5 channels (rgb, heightfield/alpha, mask)
-    if (compressedImage->encode(baked_image, comment_text))
+    // <FS> Craftstorm diagnostics: time the J2C encode, which runs on the main thread.
+    const auto fs_enc_start = std::chrono::steady_clock::now();
+    const bool fs_encoded = compressedImage->encode(baked_image, comment_text);
+    LL_INFOS("Avatar") << "BAKETIME " << layer_set->getBodyRegionName() << " " << mFullWidth << "x" << mFullHeight
+                       << " J2C encode took " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fs_enc_start).count() << " ms" << LL_ENDL;
+    // </FS>
+    if (fs_encoded)
     {
         LLTransactionID tid;
         tid.generate();

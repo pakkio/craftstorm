@@ -780,6 +780,24 @@ void LLPermissions::importLLSD(const LLSD& sd_perm)
     fix();
 }
 
+void LLPermissions::importFields(const LLUUID* creator, const LLUUID* owner, const LLUUID* last_owner,
+                                 const LLUUID* group, const PermissionMask* base, const PermissionMask* owner_mask,
+                                 const PermissionMask* everyone, const PermissionMask* group_mask,
+                                 const PermissionMask* next_owner)
+{
+    if (creator) mCreator = *creator;
+    if (owner) mOwner = *owner;
+    if (last_owner) mLastOwner = *last_owner;
+    if (group) mGroup = *group;
+    if (base) mMaskBase = *base;
+    if (owner_mask) mMaskOwner = *owner_mask;
+    if (everyone) mMaskEveryone = *everyone;
+    if (group_mask) mMaskGroup = *group_mask;
+    if (next_owner) mMaskNextOwner = *next_owner;
+    fixOwnership();
+    fix();
+}
+
 bool LLPermissions::operator==(const LLPermissions &rhs) const
 {
     return

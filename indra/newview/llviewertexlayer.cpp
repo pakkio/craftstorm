@@ -24,6 +24,7 @@
  * $/LicenseInfo$
  */
 
+#include <chrono>
 #include "llviewerprecompiledheaders.h"
 
 #include "llviewertexlayer.h"
@@ -40,6 +41,7 @@
 #include "llviewerassetupload.h"
 #include "llsdutil.h"
 #include "llfilesystem.h" // <FS:Ansariel> [Legacy Bake]
+#include "workqueue.h" // <FS> Craftstorm: off-thread bake encode
 
 static const S32 BAKE_UPLOAD_ATTEMPTS = 7;
 static const F32 BAKE_UPLOAD_RETRY_DELAY = 2.f; // actual delay grows by power of 2 each attempt
@@ -120,6 +122,7 @@ void LLViewerTexLayerSetBuffer::requestUpdate()
     // If we're in the middle of uploading a baked texture, we don't care about it any more.
     // When it's downloaded, ignore it.
     mUploadID.setNull();
+    mFSUploadSerial++; // <FS> Craftstorm: a running encode is now stale
     // </FS:Ansariel> [Legacy Bake]
 }
 
@@ -489,6 +492,7 @@ void LLViewerTexLayerSetBuffer::conditionalRestartUploadTimer()
 void LLViewerTexLayerSetBuffer::cancelUpload()
 {
     mNeedsUpload = false;
+    mFSUploadSerial++; // <FS> Craftstorm: a running encode is now stale
     mUploadPending = false;
     mNeedsUploadTimer.pause();
     mUploadRetryTimer.reset();
@@ -511,6 +515,7 @@ bool LLViewerTexLayerSetBuffer::uploadInProgress() const
 
 bool LLViewerTexLayerSetBuffer::isReadyToUpload() const
 {
+    if (mFSEncodeInFlight) return false; // <FS> Craftstorm: wait for the running off-thread encode
     if (!gAgentQueryManager.hasNoPendingQueries()) return false; // Can't upload if there are pending queries.
     if (isAgentAvatarValid() && gAgentAvatarp->isEditingAppearance()) return false; // Don't upload if avatar is being edited.
 
@@ -616,6 +621,11 @@ void LLViewerTexLayerSetBuffer::doUpload(LLRenderTarget* bound_target)
     LLViewerTexLayerSet* layer_set = getViewerTexLayerSet();
     LL_DEBUGS("Avatar") << "Uploading baked " << layer_set->getBodyRegionName() << LL_ENDL;
     add(LLStatViewer::TEX_BAKES, 1);
+    // <FS> Craftstorm diagnostics: bake lifecycle, so a slow or missing bake is visible in the log.
+    LL_INFOS("Avatar") << "BAKE doUpload begin " << layer_set->getBodyRegionName() << " " << mFullWidth << "x" << mFullHeight
+                       << " final=" << layer_set->isLocalTextureDataFinal() << " lowresUploads=" << mNumLowresUploads
+                       << " failCount=" << mUploadFailCount << LL_ENDL;
+    // </FS>
 
     // Don't need caches since we're baked now.  (note: we won't *really* be baked
     // until this image is sent to the server and the Avatar Appearance message is received.)
@@ -653,9 +663,66 @@ void LLViewerTexLayerSetBuffer::doUpload(LLRenderTarget* bound_target)
         }
     }
 
-    LLPointer<LLImageJ2C> compressedImage = new LLImageJ2C;
-    const char* comment_text = LINDEN_J2C_COMMENT_PREFIX "RGBHM"; // writes into baked_color_data. 5 channels (rgb, heightfield/alpha, mask)
-    if (compressedImage->encode(baked_image, comment_text))
+    // The colour readback is no longer needed: everything is in baked_image now.
+    delete [] baked_color_data;
+    baked_color_data = nullptr;
+
+    // <FS> Craftstorm: the J2C encode (~180 ms for a 2048x2048 bake, five bakes at login) used to run here, on
+    // the main thread, freezing the viewer for close to a second after login. It now runs on the General worker
+    // pool; fsFinishUpload() does the rest (cache write, validation, upload) back on the main thread.
+    const bool highest_lod = layer_set->isLocalTextureDataFinal();
+    const std::string region_name = layer_set->getBodyRegionName();
+    const U32 width = mFullWidth, height = mFullHeight;
+    auto encode = [baked_image, region_name, width, height]() -> LLPointer<LLImageJ2C>
+    {
+        LLPointer<LLImageJ2C> compressed = new LLImageJ2C;
+        const char* comment_text = LINDEN_J2C_COMMENT_PREFIX "RGBHM"; // 5 channels (rgb, heightfield/alpha, mask)
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = compressed->encode(baked_image, comment_text);
+        LL_INFOS("Avatar") << "BAKETIME " << region_name << " " << width << "x" << height << " J2C encode took "
+                           << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()
+                           << " ms (off main thread)" << LL_ENDL;
+        return ok ? compressed : LLPointer<LLImageJ2C>();
+    };
+
+    LL::WorkQueue::ptr_t main_queue = LL::WorkQueue::getInstance("mainloop");
+    LL::WorkQueue::ptr_t general_queue = LL::WorkQueue::getInstance("General");
+    if (!main_queue || !general_queue)
+    {
+        fsFinishUpload(encode(), highest_lod);   // no worker pool (startup/shutdown): encode here as before
+        return;
+    }
+
+    mFSEncodeInFlight = true;
+    const U32 serial = mFSUploadSerial;
+    std::weak_ptr<bool> alive = mFSAlive;
+    main_queue->postTo(general_queue, std::move(encode),
+        [this, alive, serial, highest_lod, region_name](LLPointer<LLImageJ2C> compressed)
+        {
+            if (alive.expired())
+            {
+                return;   // the bake buffer is gone (logout, outfit rebuilt)
+            }
+            mFSEncodeInFlight = false;
+            if (serial != mFSUploadSerial)
+            {
+                LL_INFOS("Avatar") << "BAKE " << region_name << ": dropping a stale encode, a newer bake was requested" << LL_ENDL;
+                return;
+            }
+            fsFinishUpload(compressed, highest_lod);
+        });
+}
+
+void LLViewerTexLayerSetBuffer::fsFinishUpload(const LLPointer<LLImageJ2C>& compressedImage, bool highest_lod)
+{
+    if (!isAgentAvatarValid())
+    {
+        mUploadPending = false;
+        return;
+    }
+    LLViewerTexLayerSet* layer_set = getViewerTexLayerSet();
+    const bool fs_encoded = compressedImage.notNull();
+    if (fs_encoded)
     {
         LLTransactionID tid;
         tid.generate();
@@ -685,7 +752,6 @@ void LLViewerTexLayerSetBuffer::doUpload(LLRenderTarget* bound_target)
 
             if (valid)
             {
-                const bool highest_lod = layer_set->isLocalTextureDataFinal();
                 // Baked_upload_data is owned by the responder and deleted after the request completes.
                 LLBakedUploadData* baked_upload_data = new LLBakedUploadData(gAgentAvatarp,
                                                                              layer_set,
@@ -763,7 +829,6 @@ void LLViewerTexLayerSetBuffer::doUpload(LLRenderTarget* bound_target)
         LL_INFOS() << "Unable to create baked upload file (reason: failed to write file)" << LL_ENDL;
     }
 
-    delete [] baked_color_data;
 }
 
 // static

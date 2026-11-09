@@ -131,6 +131,11 @@ constexpr S32 MAX_OBJECTS_PER_PACKET = 254;
 bool LLSelectMgr::sRectSelectInclusive = true;
 bool LLSelectMgr::sRenderHiddenSelections = true;
 bool LLSelectMgr::sRenderLightRadius = false;
+// <FS> Craftstorm: scale for the silhouette thickness; the clickable-object contour is drawn
+// much thinner than a selection silhouette.
+static F32 sSilhouetteThicknessScale = 1.f;
+extern F32 gFSWireframeLineWidth;   // llface.cpp
+
 F32 LLSelectMgr::sHighlightThickness = 0.f;
 F32 LLSelectMgr::sHighlightUScale = 0.f;
 F32 LLSelectMgr::sHighlightVScale = 0.f;
@@ -6848,6 +6853,12 @@ void LLSelectMgr::renderSilhouettes(bool for_hud)
     if (((mFSShowHideHighlight == FS_SHOW_HIDE_HIGHLIGHT_NORMAL) && (!mRenderSilhouettes || !mRenderHighlightSelections)) || (mFSShowHideHighlight == FS_SHOW_HIDE_HIGHLIGHT_HIDE))
     // </FS:KC>
     {
+        if (!for_hud) // Craftstorm diag
+        {
+            static std::string sLastRet;
+            std::string cur = std::string("show/hide=") + std::to_string((S32)mFSShowHideHighlight) + " silhouettes=" + std::to_string(mRenderSilhouettes) + " highlightSel=" + std::to_string(mRenderHighlightSelections);
+            if (cur != sLastRet) { sLastRet = cur; LL_INFOS("Select") << "OUTLINE renderSilhouettes returns early: " << cur << LL_ENDL; }
+        }
         return;
     }
 
@@ -7083,28 +7094,45 @@ void LLSelectMgr::renderSilhouettes(bool for_hud)
     if (mClickableObjects->getNumNodes())
     {
         static const LLColor4 clickable_color(0.25f, 0.6f, 1.f, 1.f);
+        S32 fs_nodes = 0, fs_skipped = 0, fs_mesh = 0, fs_prim = 0, fs_sil = 0, fs_verts = 0; // Craftstorm diag
         for (LLObjectSelection::iterator iter = mClickableObjects->begin();
              iter != mClickableObjects->end(); iter++)
         {
             LLSelectNode* node = *iter;
             LLViewerObject* objectp = node->getObject();
+            fs_nodes++;
             if (!objectp || objectp->isSelected() || objectp->isHUDAttachment() != for_hud)
             {
+                fs_skipped++;
                 continue;
             }
             if (objectp->mDrawable
                 && objectp->mDrawable->getVOVolume()
                 && objectp->mDrawable->getVOVolume()->isMesh())
             {
+                fs_mesh++;
+                gFSWireframeLineWidth = 3.f;   // visible contour
                 renderMeshSelection_f(node, objectp, clickable_color);
+                gFSWireframeLineWidth = 5.f;
             }
             else
             {
-                bool oldHidden = LLSelectMgr::sRenderHiddenSelections;
-                LLSelectMgr::sRenderHiddenSelections = false;
-                node->renderOneSilhouette(clickable_color, true);
-                LLSelectMgr::sRenderHiddenSelections = oldHidden;
+                fs_prim++;
+                if (node->mSilhouetteExists && !node->mSilhouetteVertices.empty()) { fs_sil++; fs_verts += (S32)node->mSilhouetteVertices.size(); }
+                sSilhouetteThicknessScale = 1.f;   // visible contour
+                {
+                    // the strip lies in the object's own surface plane, so the depth test hid it
+                    LLGLDepthTest no_depth(GL_FALSE, GL_FALSE);
+                    node->renderOneSilhouette(clickable_color);
+                }
+                sSilhouetteThicknessScale = 1.f;
             }
+        }
+        if (!for_hud) // Craftstorm diag
+        {
+            static std::string sLastDrawn;
+            std::string cur = "nodes=" + std::to_string(fs_nodes) + " skipped=" + std::to_string(fs_skipped) + " mesh=" + std::to_string(fs_mesh) + " prim=" + std::to_string(fs_prim) + " withSilhouette=" + std::to_string(fs_sil) + " verts=" + std::to_string(fs_verts);
+            if (cur != sLastDrawn) { sLastDrawn = cur; LL_INFOS("Select") << "OUTLINE drawn " << cur << LL_ENDL; }
         }
     }
 
@@ -7633,6 +7661,7 @@ void LLSelectNode::renderOneSilhouette(const LLColor4 &color, bool no_overbright
             LLVector3 view_vector = camera.getOrigin() - objectp->getRenderPosition();
             silhouette_thickness = view_vector.magVec() * LLSelectMgr::sHighlightThickness * (camera.getView() / camera.getDefaultFOV());
         }
+        silhouette_thickness *= sSilhouetteThicknessScale;
         F32 animationTime = (F32)LLFrameTimer::getElapsedSeconds();
 
         F32 u_coord = fmod(animationTime * LLSelectMgr::sHighlightUAnim, 1.f);

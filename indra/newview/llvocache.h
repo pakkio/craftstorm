@@ -303,11 +303,12 @@ public:
     U32 getCacheEntries() { return mNumEntries; }
     U32 getCacheEntriesMax() { return mCacheSize; }
 
-private:
-    void setDirNames(ELLPath location);
-    // determine the cache filename for the region from the region handle
+    // determine the cache filename for the region from the region handle (public for the Craftstorm load timing)
     void getObjectCacheFilename(U64 handle, std::string& filename);
     std::string getObjectCacheExtrasFilename(U64 handle);
+
+private:
+    void setDirNames(ELLPath location);
     void removeFromCache(HeaderEntryInfo* entry);
     void readCacheHeader();
     void writeCacheHeader();

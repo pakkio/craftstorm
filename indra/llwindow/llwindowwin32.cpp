@@ -4083,7 +4083,13 @@ namespace
         }
         if (sGdiplusToken)
         {
-            Gdiplus::Graphics g(hdc);
+            // Double buffer: draw every layer (navy, photo, scrim, text) off screen and copy the finished frame
+            // once. Drawing them straight onto the window showed each layer in turn on every status update,
+            // which looked like flashing.
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP membmp = CreateCompatibleBitmap(hdc, width, height);
+            HGDIOBJ oldbmp = SelectObject(mem, membmp);
+            Gdiplus::Graphics g(mem);
             g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
             g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
@@ -4112,6 +4118,11 @@ namespace
             drawCentered(g, width, L"CRAFTSTORM", 84.f * k, Gdiplus::FontStyleBold, Gdiplus::Color(255, 236, 240, 241), height * 0.40f);
             drawCentered(g, width, L"Craft-World Viewer", 22.f * k, Gdiplus::FontStyleRegular, Gdiplus::Color(255, 93, 173, 226), height * 0.40f + 78.f * k);
             drawCentered(g, width, sSplashMessage.c_str(), 15.f * k, Gdiplus::FontStyleRegular, Gdiplus::Color(230, 236, 240, 241), height - 30.f * k);
+            g.Flush(Gdiplus::FlushIntentionSync);
+            BitBlt(hdc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, oldbmp);
+            DeleteObject(membmp);
+            DeleteDC(mem);
         }
         else
         {

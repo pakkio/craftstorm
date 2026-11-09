@@ -1480,8 +1480,6 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
             if (advancedToolTip)
             {
                 tooltip_msg.append(CS_RULE);
-                tooltip_msg.append("\n Craftstorm");
-                tooltip_msg.append(CS_RULE);
                 // Set description
                 if (!nodep->mDescription.empty() && nodep->mDescription != DEFAULT_DESC)
                 {

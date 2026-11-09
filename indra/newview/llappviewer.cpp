@@ -3578,7 +3578,7 @@ bool LLAppViewer::initConfiguration()
     //
     // Set the name of the window
     //
-    gWindowTitle = LLVersionInfo::getInstance()->getChannelAndVersion();    // <FS:CR>
+    gWindowTitle = "CraftStorm 1.2";    // <CS:Craftstorm> was LLVersionInfo::getChannelAndVersion() (<FS:CR>)
 #if LL_DEBUG
     gWindowTitle += std::string(" [DEBUG]");
 #endif

@@ -2562,6 +2562,16 @@ LRESULT CALLBACK LLWindowWin32::mainWindowProc(HWND h_wnd, UINT u_msg, WPARAM w_
             break;
         }
 
+        case WM_ERASEBKGND:
+        {
+            // <FS> Craftstorm: the splash, not white, until the first frame is drawn
+            if (paintStartupBackdrop(h_wnd, (HDC)w_param))
+            {
+                return 1;
+            }
+            break;
+        }
+
         case WM_PAINT:
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_WIN32("mwp - WM_PAINT");
@@ -4183,7 +4193,6 @@ static void endStartupBackdrop()
 
 void LLSplashScreenWin32::showImpl()
 {
-    // This appears to work.  ???
     HINSTANCE hinst = GetModuleHandle(NULL);
 
     sSplashStartTick = GetTickCount64();
@@ -4206,9 +4215,27 @@ void LLSplashScreenWin32::showImpl()
         }
     }
 
-    // Should set taskbar text without creating a header for the window (caption)
-    //SetWindowText(mWindow, TEXT("Second Life"));
-    SetWindowText(mWindow, ll_convert<std::wstring>(APP_NAME).c_str());
+    if (!sSplashClassRegistered)
+    {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = (WNDPROC) LLSplashScreenWin32::windowProc;
+        wc.hInstance = hinst;
+        wc.hIcon = gIconResource ? LoadIcon(hinst, gIconResource) : NULL;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = CreateSolidBrush(RGB(44, 62, 80));
+        wc.lpszClassName = SPLASH_CLASS;
+        sSplashClassRegistered = RegisterClassW(&wc) != 0;
+    }
+
+    const int x = (GetSystemMetrics(SM_CXSCREEN) - SPLASH_WIDTH) / 2;
+    const int y = (GetSystemMetrics(SM_CYSCREEN) - SPLASH_HEIGHT) / 2;
+    mWindow = CreateWindowExW(WS_EX_APPWINDOW, SPLASH_CLASS, ll_convert<std::wstring>(APP_NAME).c_str(),
+                              WS_POPUP | WS_VISIBLE, x, y, SPLASH_WIDTH, SPLASH_HEIGHT, NULL, NULL, hinst, NULL);
+    if (mWindow)
+    {
+        ShowWindow(mWindow, SW_SHOW);
+        UpdateWindow(mWindow);      // paint now: nothing pumps messages for this window during startup
+    }
 }
 
 
@@ -4227,11 +4254,10 @@ void LLSplashScreenWin32::updateImpl(const std::string& mesg)
     //looks like MultiByteToWideChar didn't add null terminator to converted string, see EXT-4858
     w_mesg[output_str_len] = 0;
 
-    SendDlgItemMessage(mWindow,
-        666,        // HACK: text id
-        WM_SETTEXT,
-        FALSE,
-        (LPARAM)w_mesg);
+    // <FS> Craftstorm: the status line is drawn by the splash window itself
+    sSplashMessage = w_mesg;
+    InvalidateRect(mWindow, NULL, FALSE);
+    UpdateWindow(mWindow);
 }
 
 
@@ -4245,6 +4271,8 @@ void LLSplashScreenWin32::hideImpl()
         }
         mWindow = NULL;
     }
+    // <FS> Craftstorm: the photo and GDI+ stay for the main window's own backdrop; endStartupBackdrop() frees them
+    // at its first frame.
 }
 
 
@@ -4252,9 +4280,20 @@ void LLSplashScreenWin32::hideImpl()
 LRESULT CALLBACK LLSplashScreenWin32::windowProc(HWND h_wnd, UINT u_msg,
                                             WPARAM w_param, LPARAM l_param)
 {
-    // Just give it to windows
+    // <FS> Craftstorm: the splash draws itself
+    switch (u_msg)
+    {
+    case WM_PAINT:
+        paintSplash(h_wnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;   // painted in full by WM_PAINT: no white flash, no flicker
+    default:
+        break;
+    }
     return DefWindowProc(h_wnd, u_msg, w_param, l_param);
 }
+// </FS>
 
 //
 // Helper Funcs

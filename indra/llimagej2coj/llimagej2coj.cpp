@@ -36,6 +36,30 @@ LLImageJ2CImpl* fallbackCreateLLImageJ2CImpl()
     return new LLImageJ2COJ();
 }
 
+// <FS> Craftstorm: decode timing. One "J2CDECODE" log line every 200 decodes.
+#include <atomic>
+#include <chrono>
+namespace
+{
+    std::atomic<U64> sDecodeCount{ 0 };
+    std::atomic<U64> sDecodeMicros{ 0 };
+    std::atomic<U64> sDecodePixels{ 0 };
+
+    void noteDecode(U64 micros, U64 pixels)
+    {
+        sDecodeMicros += micros;
+        sDecodePixels += pixels;
+        const U64 n = ++sDecodeCount;
+        if (n % 200 == 0)
+        {
+            const U64 us = sDecodeMicros.load(), px = sDecodePixels.load();
+            LL_INFOS("Texture") << "J2CDECODE openjpeg n=" << n << " avg=" << (us ? (double)us / n / 1000.0 : 0.0)
+                                << " ms, " << (us ? (double)px / us : 0.0) << " Mpx/s" << LL_ENDL;
+        }
+    }
+}
+// </FS>
+
 std::string LLImageJ2COJ::getEngineInfo() const
 {
 // <FS:Ansariel> OpenJpeg fixes
@@ -852,6 +876,7 @@ bool LLImageJ2COJ::decodeImpl(LLImageJ2C &base, LLImageRaw &raw_image, F32 decod
     }
     // </FS:Techwolf Lupindo>
 
+    const auto fs_t0 = std::chrono::steady_clock::now(); // <FS> Craftstorm: decode timing
     U32 image_channels = 0;
     S32 data_size = base.getDataSize();
     S32 max_bytes = (base.getMaxBytes() ? base.getMaxBytes() : data_size);
@@ -933,6 +958,9 @@ bool LLImageJ2COJ::decodeImpl(LLImageJ2C &base, LLImageRaw &raw_image, F32 decod
     }
 
     base.setDiscardLevel(f);
+
+    noteDecode((U64)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - fs_t0).count(),
+               (U64)width * height); // <FS> Craftstorm: decode timing
 
     return true; // done
 }

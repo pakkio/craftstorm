@@ -3512,6 +3512,7 @@ void LLPipeline::stateSort(LLDrawable* drawablep, LLCamera& camera)
             return;
         }
         // </FS>
+        LLVOAvatar* avatarp = (LLVOAvatar*) drawablep->getVObj().get();
         if (!avatarp->isVisible())
         {
             return;

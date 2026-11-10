@@ -29,6 +29,7 @@
 
 #include "llpanel.h"
 #include "lltool.h"
+#include "lluuid.h"
 
 class LLButton;
 class LLViewerRegion;
@@ -49,6 +50,10 @@ public:
 
     static void setObjectType( LLPCode type )       { sObjectType = type; }
     static LLPCode getObjectType()                  { return sObjectType; }
+
+    // CraftStorm: block mode. The build a new block was placed against; when the block
+    // arrives it is linked into that build. Null when there is nothing to link to.
+    static LLUUID   sBlockLinkTarget;
 
 protected:
     static LLPCode  sObjectType;

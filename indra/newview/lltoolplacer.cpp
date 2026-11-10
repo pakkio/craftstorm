@@ -217,6 +217,41 @@ bool LLToolPlacer::raycastForNewObjPos( S32 x, S32 y, LLViewerObject** hit_obj, 
 }
 
 
+// CraftStorm: block mode. Where the cube goes when "CraftStormBlockMode" is on: the grid cell
+// next to the face under the cursor (or on top of the ground), as a region-space centre.
+static bool craftstorm_block_center(LLViewerRegion* regionp, F32 size, LLVector3& center_region)
+{
+    const LLPickInfo& pick = gViewerWindow->getLastPick();
+    if (!regionp || size <= 0.f || pick.mPosGlobal.isExactlyZero())
+    {
+        return false;
+    }
+
+    // Snap the surface normal to the nearest axis; ground picks carry no normal, so use up.
+    LLVector3 axis = LLVector3::z_axis;
+    if (pick.getObject() && pick.mNormal.magVecSquared() > 0.f)
+    {
+        const LLVector3& n = pick.mNormal;
+        const F32 ax = fabsf(n.mV[VX]), ay = fabsf(n.mV[VY]), az = fabsf(n.mV[VZ]);
+        if (ax >= ay && ax >= az)       axis = LLVector3(n.mV[VX] < 0.f ? -1.f : 1.f, 0.f, 0.f);
+        else if (ay >= az)              axis = LLVector3(0.f, n.mV[VY] < 0.f ? -1.f : 1.f, 0.f);
+        else                            axis = LLVector3(0.f, 0.f, n.mV[VZ] < 0.f ? -1.f : 1.f);
+    }
+
+    // Half a cell out from the face lands inside the neighbouring cell.
+    const LLVector3 p = regionp->getPosRegionFromGlobal(pick.mPosGlobal) + axis * (size * 0.5f);
+    for (S32 i = 0; i < 3; ++i)
+    {
+        center_region.mV[i] = (floorf(p.mV[i] / size) + 0.5f) * size;
+    }
+
+    return center_region.mV[VX] > 0.f && center_region.mV[VX] < 256.f
+        && center_region.mV[VY] > 0.f && center_region.mV[VY] < 256.f
+        && center_region.mV[VZ] > 0.f && center_region.mV[VZ] < 4096.f;
+}
+
+LLUUID LLToolPlacer::sBlockLinkTarget;
+
 bool LLToolPlacer::addObject( LLPCode pcode, S32 x, S32 y, U8 use_physics )
 {
     LLVector3 ray_start_region;
@@ -265,6 +300,27 @@ bool LLToolPlacer::addObject( LLPCode pcode, S32 x, S32 y, U8 use_physics )
     else if (default_material == "Flesh")   material = LL_MCODE_FLESH;
     else if (default_material == "Rubber")  material = LL_MCODE_RUBBER;
     else if (default_material == "Plastic") material = LL_MCODE_PLASTIC;
+
+    // CraftStorm: block mode turns a cube into a grid-aligned block next to the clicked face.
+    bool block_mode = false;
+    if (pcode == LL_PCODE_CUBE && gSavedSettings.getBOOL("CraftStormBlockMode"))
+    {
+        const F32 block_size = gSavedSettings.getF32("CraftStormBlockSize");
+        LLVector3 block_center;
+        if (!craftstorm_block_center(regionp, block_size, block_center))
+        {
+            return false;
+        }
+        block_mode = true;
+        scale.setVec(block_size, block_size, block_size);
+        ray_end_region = block_center;
+        // Link into the build that was clicked on (on by default); blocks on the ground start a new build.
+        sBlockLinkTarget.setNull();
+        if (hit_obj && gSavedSettings.getBOOL("CraftStormBlockAutoLink"))
+        {
+            sBlockLinkTarget = hit_obj->getRootEdit()->getID();
+        }
+    }
 
     bool            create_selected = false;
     LLVolumeParams  volume_params;
@@ -486,8 +542,8 @@ bool LLToolPlacer::addObject( LLPCode pcode, S32 x, S32 y, U8 use_physics )
     gMessageSystem->addQuatFast(_PREHASH_Rotation,          rotation );
     gMessageSystem->addVector3Fast(_PREHASH_RayStart,       ray_start_region );
     gMessageSystem->addVector3Fast(_PREHASH_RayEnd,         ray_end_region );
-    gMessageSystem->addU8Fast(_PREHASH_BypassRaycast,       (U8)b_hit_land );
-    gMessageSystem->addU8Fast(_PREHASH_RayEndIsIntersection, (U8)false );
+    gMessageSystem->addU8Fast(_PREHASH_BypassRaycast,       (U8)(b_hit_land || block_mode) );
+    gMessageSystem->addU8Fast(_PREHASH_RayEndIsIntersection, (U8)block_mode );
     gMessageSystem->addU8Fast(_PREHASH_State, state);
 
     // Limit raycast to a single object.

@@ -64,6 +64,7 @@
 #include "llvoavatarself.h"
 #include "lltoolmgr.h"
 #include "lltoolpie.h"
+#include "lltoolplacer.h" // CraftStorm block mode auto-link
 #include "llkeyboard.h"
 #include "llmeshrepository.h"
 #include "u64.h"
@@ -322,6 +323,20 @@ void LLViewerObjectList::processUpdateCore(LLViewerObject* objectp,
                 // LL_INFOS() << "DEBUG selecting " << objectp->mID << " "
                 // << objectp->mLocalID << LL_ENDL;
                 LLSelectMgr::getInstance()->selectObjectAndFamily(objectp);
+                // CraftStorm: a block-mode block joins the build it was placed against. The build
+                // is selected last so its root stays the root of the linkset; linkObjects() sends the
+                // link straight away, so everything is deselected afterwards to leave nothing selected.
+                if (LLToolPlacer::sBlockLinkTarget.notNull())
+                {
+                    LLViewerObject* target = findObject(LLToolPlacer::sBlockLinkTarget);
+                    LLToolPlacer::sBlockLinkTarget.setNull();
+                    if (target && !target->isDead() && target != objectp)
+                    {
+                        LLSelectMgr::getInstance()->selectObjectAndFamily(target->getRootEdit(), false);
+                        LLSelectMgr::getInstance()->linkObjects();
+                        LLSelectMgr::getInstance()->deselectAll();
+                    }
+                }
                 dialog_refresh_all();
             }
         }

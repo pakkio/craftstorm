@@ -353,10 +353,13 @@ namespace
     std::string mcpBearer()
     {
         static std::string jwt;
+        static std::string jwtCmd;
         static F64 until = 0.0;
         std::string cmd = jwtCommand();
         if (cmd.empty()) return cfg("FSConsoleMcpToken", "CRAFTSIM_MCP_TOKEN");
         F64 now = LLTimer::getTotalSeconds();
+        // A different command (e.g. after /key) must not reuse the token minted by the old one
+        if (cmd != jwtCmd) { jwt.clear(); jwtCmd = cmd; }
         if (jwt.empty() || now >= until)
         {
             jwt = lastLineOf(cmd);

@@ -51,7 +51,7 @@ test('face corners come from the face group by UV corner (tl, tr, br, bl)', () =
 test('app.js wires object_media, the per-frame update and the page host', () => {
   const src = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
   assert.match(src, /case 'object_media':\s*mediaLayer\.setFaces\(msg\.localId, msg\.faces\);/);
-  assert.match(src, /mediaLayer\.update\(\);\s*renderer\.render\(scene, camera\);/);
+  assert.match(src, /mediaLayer\.update\(\);\s*renderer\.render\(scene, xrMode\?\.active \? xrMode\.camera : camera\);/);
   assert.match(src, /function killObject\(localId\) \{\s*mediaLayer\.remove\(localId\);/);
   assert.match(src, /pageHost: location\.hostname/);
 });

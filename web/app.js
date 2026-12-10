@@ -31,6 +31,7 @@ import { slAffineToThree } from './assets/anim_frame.js';
 import { createStaticBatcher } from './assets/static_batch.js';
 import { createHeightRecorder } from './assets/height_recorder.js';
 import { createMediaLayer } from './ui/media.js';
+import { createXRMode } from './scene/xr_mode.js';
 
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
@@ -138,6 +139,14 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;   // replaced by SCENE_EXPOSURE once the HUD block below runs
 wrap.appendChild(renderer.domElement);
+// VR (scene/xr_mode.js), created at the end of this file. While a headset session runs the picture is
+// lighter (no shadows, shorter draw distance, fewer triangles) unless the page was opened with ?xrfull=1.
+let xrMode = null;
+let xrRay = null;          // the controller ray that picks instead of the mouse
+let xrSaved = null;        // settings to put back when VR ends
+const XR_FULL = /[?&]xrfull=1/.test(location.search);
+const XR_DRAW_DISTANCE = 32;
+const XR_TRI_BUDGET = 0.5e6;
 // GPU wall-time, disjoint from the CPU milliseconds around renderer.render
 // (see assets/gpu_timer.js): unsupported contexts degrade to nulls and cost
 // nothing. Created here so every later frame can bracket the draw.
@@ -145,6 +154,7 @@ let gpuTimer = null;
 try { gpuTimer = createGPUTimer(renderer.getContext()); } catch { gpuTimer = null; }
 
 window.addEventListener('resize', () => {
+  if (xrMode?.active) return;      // the headset owns the picture size
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
@@ -180,7 +190,7 @@ function applyResolutionChoice() {
   renderer.setSize(window.innerWidth, window.innerHeight, false);
 }
 function updateRenderScale(dt, frameMs) {
-  if (fixedPixelRatio() != null || perfProbeRunning) return;
+  if (fixedPixelRatio() != null || perfProbeRunning || xrMode?.active) return;
   renderScaleCooldown -= dt;
   // Huge hitch (>500ms: the 4000ms freezes): the gradual -0.1 step would need
   // dozens of bad frames to reach the floor. Snap straight to the floor now
@@ -8716,10 +8726,10 @@ function handleBridgeMessage(msg) {
       currentParcelName = msg.name || '';
       refreshAudioPanel();
       break;
-    case 'load_url': scriptDialogs().loadUrl(msg); break;
-    case 'script_dialog': scriptDialogs().scriptDialog(msg); break;
-    case 'script_question': scriptDialogs().scriptQuestion(msg); break;
-    case 'alert': scriptDialogs().alert(msg); break;
+    case 'load_url': xrMode?.dialog(scriptDialogs().loadUrl(msg)); break;
+    case 'script_dialog': xrMode?.dialog(scriptDialogs().scriptDialog(msg)); break;
+    case 'script_question': xrMode?.dialog(scriptDialogs().scriptQuestion(msg)); break;
+    case 'alert': xrMode?.dialog(scriptDialogs().alert(msg)); break;
     case 'chat': {
       const dName = (msg.sourceId && displayNames.get(msg.sourceId)) || msg.from;
       addChatLine(dName, msg.message);
@@ -11609,7 +11619,13 @@ function pickObject(force = false) {
   if (!force && (!pickDirty || now - lastPickAt < PICK_INTERVAL_MS)) return;
   pickDirty = false;
   lastPickAt = now;
-  raycaster.setFromCamera(mouseUV, camera);
+  if (xrMode?.active) {
+    if (!xrRay) return;            // pointing at a VR panel: keep the selection
+    raycaster.camera = camera;     // sprites need one to be raycast
+    raycaster.set(xrRay.origin, xrRay.direction);
+  } else {
+    raycaster.setFromCamera(mouseUV, camera);
+  }
   raycaster.layers.enable(PROXY_LAYER);  // instanced prims pick via their proxy
   raycaster.far = TOUCH_RANGE;
   // Reach pre-filter: raycasting thousands of roots when only a handful are
@@ -12025,7 +12041,7 @@ const AUTO_DD_FLOOR = 32;
 let autoGuardLowT = 0, autoGuardCooldown = 0;
 function autoReduceLoad(dt) {
   if (!loggedIn) { autoGuardLowT = 0; return; }
-  if (perfProbeRunning) return;
+  if (perfProbeRunning || xrMode?.active) return;
   autoGuardCooldown = Math.max(0, autoGuardCooldown - dt);
   if (loadAvgMs > 100) autoGuardLowT += dt; else autoGuardLowT = 0;
   if (autoGuardLowT < 3 || autoGuardCooldown > 0) return;
@@ -12116,9 +12132,11 @@ const TRI_BUDGET = (() => {
 })();
 let tinyPxScale = 1;
 function updateTriBudget(tris) {
-  if (!(TRI_BUDGET > 0)) { tinyPxScale = 1; return; }
-  if (tris > TRI_BUDGET) tinyPxScale = Math.min(24, tinyPxScale * 1.12);
-  else if (tris < TRI_BUDGET * 0.7) tinyPxScale = Math.max(1, tinyPxScale / 1.03);
+  // In VR the count covers both eyes.
+  const limit = xrMode?.active && !XR_FULL ? XR_TRI_BUDGET * 2 : TRI_BUDGET;
+  if (!(limit > 0)) { tinyPxScale = 1; return; }
+  if (tris > limit) tinyPxScale = Math.min(24, tinyPxScale * 1.12);
+  else if (tris < limit * 0.7) tinyPxScale = Math.max(1, tinyPxScale / 1.03);
 }
 function updatePrimCulling() {
   // Chunked pass state lives outside: a full sweep over 11k+ objects must
@@ -12893,8 +12911,7 @@ const touchControls = wantsTouchUI(window) ? createTouchControls({
   },
 }) : null;
 
-function animate(rafStamp) {
-  requestAnimationFrame(animate);
+function animate(rafStamp, xrFrame) {
   // Same clock as performance.now(), but even from frame to frame.
   const animStamp = typeof rafStamp === 'number' ? rafStamp : performance.now();
   clock.tick(animStamp);
@@ -12945,6 +12962,13 @@ function animate(rafStamp) {
   updateRenderScale(dt, frameGap);
   updateShedLevel(dt);
   autoReduceLoad(dt);
+  if (xrMode?.active) {
+    if (!XR_FULL) {
+      shedLevel = Math.max(shedLevel, 1);
+      sun.castShadow = false;
+    }
+    xrMode.update(xrFrame);        // controllers: movement keys, heading, buttons
+  }
   let perfStarted = performance.now();
   drainMsgQueue();
   recordPerf('message', perfStarted);
@@ -13316,37 +13340,45 @@ function animate(rafStamp) {
       // jump against the camera by up to 71 mm in one frame (measured with craftJitter).
       smoothLook.y = selfDisplayPos.y + (lookTarget.y - playerPos.y);
     }
-    if (cameraMode === 'front') {
-      // Camera in front of the avatar looking back at their face -- fixed to
-      // avatar yaw only (no mouse pitch), matching Front.xml's non-orbiting preset.
-      const faceOffset = _animCamOff.set(0, 0, -1).applyEuler(_animEulerYaw.set(0, yawEuler, 0)).multiplyScalar(FRONT_DISTANCE);
-      camera.position.copy(smoothLook).add(faceOffset);
+    if (xrMode?.active) {
+      // The headset is the camera: stand it on the avatar's feet and don't draw our own body around it.
+      _xrFeet.copy(selfDisplayPos).y -= AVATAR_HALF_HEIGHT;
+      xrMode.placeCamera(_xrFeet);
+      selfAvatarMesh.visible = false;
+      selfNameSprite.visible = false;
     } else {
-      // Alt focus: the boom hangs from the pointed object, not the avatar,
-      // so Alt+drag orbits around it. Otherwise the avatar anchor as usual.
-      const boomAnchor = altFocus || smoothLook;
-      const camOffset = _animCamOff.set(0, 0, camDistance).applyEuler(_animEuler.set(pitchEuler, yawEuler, 0, 'YXZ'));
-      camera.position.copy(boomAnchor).add(camOffset);
-      // Boom/ground collision: SHORTEN the boom (dolly in toward the eyes),
-      // never lift the camera. Lifting changes the view angle, so every
-      // steep up-look snapped back toward level ("bouncing") as soon as the
-      // boom swung under the floor -- shortening preserves the angle, the
-      // same tradeoff reference viewers make.
-      const floorY = worldFloorY + 0.4;
-      if (camera.position.y < floorY) {
-        const MIN_BOOM = 0.6; // never pull inside the head
-        const t = camOffset.y < -1e-4 ? (floorY - boomAnchor.y) / camOffset.y : -1;
-        if (t > 0 && t < 1) {
-          camera.position.copy(boomAnchor).addScaledVector(
-            camOffset, Math.max(t, Math.min(1, MIN_BOOM / camOffset.length())));
-        } else {
-          camera.position.y = floorY;
+      if (cameraMode === 'front') {
+        // Camera in front of the avatar looking back at their face -- fixed to
+        // avatar yaw only (no mouse pitch), matching Front.xml's non-orbiting preset.
+        const faceOffset = _animCamOff.set(0, 0, -1).applyEuler(_animEulerYaw.set(0, yawEuler, 0)).multiplyScalar(FRONT_DISTANCE);
+        camera.position.copy(smoothLook).add(faceOffset);
+      } else {
+        // Alt focus: the boom hangs from the pointed object, not the avatar,
+        // so Alt+drag orbits around it. Otherwise the avatar anchor as usual.
+        const boomAnchor = altFocus || smoothLook;
+        const camOffset = _animCamOff.set(0, 0, camDistance).applyEuler(_animEuler.set(pitchEuler, yawEuler, 0, 'YXZ'));
+        camera.position.copy(boomAnchor).add(camOffset);
+        // Boom/ground collision: SHORTEN the boom (dolly in toward the eyes),
+        // never lift the camera. Lifting changes the view angle, so every
+        // steep up-look snapped back toward level ("bouncing") as soon as the
+        // boom swung under the floor -- shortening preserves the angle, the
+        // same tradeoff reference viewers make.
+        const floorY = worldFloorY + 0.4;
+        if (camera.position.y < floorY) {
+          const MIN_BOOM = 0.6; // never pull inside the head
+          const t = camOffset.y < -1e-4 ? (floorY - boomAnchor.y) / camOffset.y : -1;
+          if (t > 0 && t < 1) {
+            camera.position.copy(boomAnchor).addScaledVector(
+              camOffset, Math.max(t, Math.min(1, MIN_BOOM / camOffset.length())));
+          } else {
+            camera.position.y = floorY;
+          }
         }
       }
+      if (cameraMode === 'front') camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
+      camera.lookAt(altFocus && cameraMode !== 'front' ? altFocus : smoothLook);
+      camera.updateMatrixWorld();
     }
-    if (cameraMode === 'front') camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
-    camera.lookAt(altFocus && cameraMode !== 'front' ? altFocus : smoothLook);
-    camera.updateMatrixWorld();
     _cullMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     _cullFrustum.setFromProjectionMatrix(_cullMatrix);
     updateSkyBodyPositions();
@@ -13480,7 +13512,8 @@ function animate(rafStamp) {
   updatePrimLights(dt);
   if (sun.castShadow && frameCount % SHADOW_UPDATE_EVERY === 0) renderer.shadowMap.needsUpdate = true;
   mediaLayer.update();
-  renderer.render(scene, camera);
+  renderer.render(scene, xrMode?.active ? xrMode.camera : camera);
+  xrMode?.afterRender(frameGap, renderer.info.render);
   lastDrawCalls = renderer.info.render.calls;
   updateTriBudget(renderer.info.render.triangles);
   recordPerf('render', perfStarted);
@@ -13490,8 +13523,10 @@ function animate(rafStamp) {
   // skipped while hot, but ran 232 times in one session before that gate
   // engaged, and neither was ever measured.
   perfStarted = performance.now();
-  runPixelProbe();
-  captureFrameShot();
+  if (!xrMode?.active) {           // in VR the picture is in the headset's buffer, and a stall is felt
+    runPixelProbe();
+    captureFrameShot();
+  }
   recordPerf('probe', perfStarted);
   if (bench) {
     if (bench.running) {
@@ -13502,7 +13537,70 @@ function animate(rafStamp) {
     }
   }
 }
-animate();
+const _xrFeet = new THREE.Vector3();
+
+// What VR mode asks of the viewer.
+const xrApp = {
+  isLoggedIn: () => loggedIn,
+  getHeading: () => yawEuler,
+  setHeading: (yaw) => { yawEuler = yaw; pitchEuler = 0; },
+  setMoveKey,
+  setFlying,
+  isFlying: () => flying,
+  jump: () => { jumpRequested = true; },
+  stand: () => send({ type: 'stand' }),
+  sitOrStand() {
+    if (selfSitting) { send({ type: 'stand' }); return; }
+    if (!xrRay) return;
+    pickObject(true);
+    if (selectedFullId) send({ type: 'sit', fullId: selectedFullId });
+  },
+  setPointerRay: (ray) => { xrRay = ray; if (ray) pickDirty = true; },
+  pointedDistance: () => (selectedLocalId == null ? null : lastPointingDist),
+  touchPointed() {
+    if (!xrRay) return;
+    pickObject(true);
+    if (selectedLocalId != null) touchObject(selectedLocalId);
+  },
+  chatLines: (n) => [...chatlog.children].slice(-n).map((line) => line.textContent),
+  notify: (text) => addChatLine('System', text),
+  report: (stats) => send({ type: 'diag', text: JSON.stringify({ xr: stats, lite: !XR_FULL, drawDistance: DRAW_DISTANCE }) }),
+  enterVR() {
+    if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+    xrSaved = { shadows: sun.castShadow, drawDistance: DRAW_DISTANCE, pitch: pitchEuler, nameTag: selfNameSprite.visible };
+    if (!XR_FULL) {
+      sun.castShadow = false;
+      DRAW_DISTANCE = Math.min(DRAW_DISTANCE, XR_DRAW_DISTANCE);   // not saved, not sent to the sim
+    }
+    requestLodRefresh();
+    for (const card of document.querySelectorAll('#script-dialogs > div')) xrMode.dialog(card);
+  },
+  leaveVR() {
+    xrRay = null;
+    selfAvatarMesh.visible = true;
+    if (xrSaved) {
+      sun.castShadow = xrSaved.shadows && !shadowsShed;
+      DRAW_DISTANCE = xrSaved.drawDistance;
+      pitchEuler = xrSaved.pitch;
+      selfNameSprite.visible = xrSaved.nameTag;
+      xrSaved = null;
+    }
+    smoothLookInit = false;
+    requestLodRefresh();
+  },
+};
+xrMode = createXRMode({ THREE, renderer, scene, camera, button: document.getElementById('vr-btn'), app: xrApp });
+xrMode.init();
+
+// three's loop (it keeps running inside a headset session, where window.requestAnimationFrame stops).
+// It does not reschedule after a throw, so a bad frame is caught here and the next one still runs.
+renderer.setAnimationLoop((time, xrFrame) => {
+  try {
+    animate(time, xrFrame);
+  } catch (err) {
+    console.error('[craftstorm] frame failed:', err);
+  }
+});
 
 function makeSLBoxGeometry(sx, sy, sz) {
   const geo = new THREE.BufferGeometry();

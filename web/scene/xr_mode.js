@@ -128,8 +128,9 @@ export function createXRMode({ THREE, renderer, scene, camera, button, app, navi
       title: 'VR menu',
       lines: [
         'Left stick: walk, turn (A/D). Right stick: turn in steps, fly up/down.',
-        'Trigger: touch or press. Right grip: sit / stand.',
-        'A: jump. B: fly. X: this menu. Y: chat.',
+        'Either trigger: touch or press. Right stick click: sit / stand.',
+        'A or left grip: fly up. B or right grip: fly down.',
+        'Left stick click: this menu. X or Y: leave VR.',
         '',
         `${stats.fps} fps, worst ${stats.worstMs} ms, ${stats.draws} draws, ${Math.round(stats.triangles / 1000)}k triangles`,
       ],
@@ -352,29 +353,28 @@ export function createXRMode({ THREE, renderer, scene, camera, button, app, navi
 
       const sources = [...session.inputSources];
       const c = input.update(sources);
+      if (c.leave) { exit(); return; }
 
       // Something else changed the heading (A/D, a teleport, a seat): turn the rig by the same amount.
       const external = wrapAngle(app.getHeading() - sentHeading);
       if (Math.abs(external) > 1e-5) turn(external);
       if (c.snap) turn(c.snap * SNAP);
 
+      if (c.flyUp && !app.isFlying()) app.setFlying(true);
       const flying = app.isFlying();
       setKey('w', c.w);
       setKey('s', c.s);
       setKey('a', c.a);
       setKey('d', c.d);
       setKey('shift', c.run && !flying);        // shift means "descend" while flying
-      setKey('space', c.jumpHeld || (flying && c.up));
-      setKey('pgdn', flying && c.down);
-      if (c.jump) app.jump();
-      if (c.fly) app.setFlying(!flying);
+      setKey('space', flying && (c.up || c.flyUpHeld));
+      setKey('pgdn', flying && (c.down || c.flyDownHeld));
 
       // Walk and fly where you look.
       sentHeading = wrapAngle(rigYaw + headYaw());
       app.setHeading(sentHeading);
 
       if (c.menu) screen?.kind === 'menu' ? close() : show(menuScreen());
-      if (c.chat) screen?.kind === 'chat' ? close() : show(chatScreen());
       if (c.leftTrigger) hand = 'left';
       if (c.rightTrigger) hand = 'right';
       pointers(frame, sources, space);

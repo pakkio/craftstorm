@@ -6,9 +6,9 @@ import { createXRInput } from '../input/xr_controls.js';
 import { layoutPanel, hitButton, wrapText, PANEL_WIDTH, PANEL_HEIGHT } from '../ui/xr_panel.js';
 import { createXRMode } from '../scene/xr_mode.js';
 
-const pad = ({ x = 0, y = 0, trigger = 0, grip = false, one = false, two = false } = {}) => ({
+const pad = ({ x = 0, y = 0, trigger = 0, grip = false, click = false, one = false, two = false } = {}) => ({
   axes: [0, 0, x, y],
-  buttons: [{ value: trigger, pressed: trigger > 0.5 }, { value: +grip, pressed: grip }, {}, {},
+  buttons: [{ value: trigger, pressed: trigger > 0.5 }, { value: +grip, pressed: grip }, {}, { pressed: click },
     { pressed: one }, { pressed: two }],
 });
 const hands = (left, right) => [
@@ -34,10 +34,21 @@ test('right stick turns once per push; buttons and triggers report presses, not 
   assert.equal(input.update(hands({}, { x: -0.9 })).snap, 0);
   input.update(hands({}, {}));
   assert.equal(input.update(hands({}, { x: 0.9 })).snap, -1);
-  let c = input.update(hands({}, { trigger: 0.9, one: true }));
-  assert.deepEqual([c.rightTrigger, c.leftTrigger, c.jump, c.jumpHeld], [true, false, true, true]);
-  c = input.update(hands({}, { trigger: 0.6, one: true }));
-  assert.deepEqual([c.rightTrigger, c.jump, c.jumpHeld], [false, false, true]);
+  let c = input.update(hands({ click: true }, { trigger: 0.9 }));
+  assert.deepEqual([c.rightTrigger, c.leftTrigger, c.menu], [true, false, true]);
+  c = input.update(hands({ click: true }, { trigger: 0.6 }));
+  assert.deepEqual([c.rightTrigger, c.menu], [false, false]);
+});
+
+test('A is PgUp, B is PgDn, X or Y leaves', () => {
+  const state = (left, right) => {
+    const c = createXRInput().update(hands(left, right));
+    return [c.flyUpHeld, c.flyDownHeld, c.leave];
+  };
+  assert.deepEqual(state({}, { one: true }), [true, false, false]);    // A
+  assert.deepEqual(state({}, { two: true }), [false, true, false]);    // B
+  assert.deepEqual(state({ one: true }, {}), [false, false, true]);    // X
+  assert.deepEqual(state({ two: true }, {}), [false, false, true]);    // Y
 });
 
 test('panel wraps text, keeps the newest chat lines and finds the pressed button', () => {
@@ -135,6 +146,30 @@ test('sticks hold the movement keys and snap turns keep the head in place', asyn
   assert.ok(r.camera.position.distanceTo(before) < 1e-6);
 });
 
+test('left grip takes off and climbs, right grip descends, right stick click sits', async () => {
+  const r = rig();
+  await r.mode.enter();
+  r.step();
+  r.step({}, { grip: true });                   // on the ground: right grip does nothing
+  assert.ok(!r.state.flying && !r.calls.includes('key pgdn true'));
+  r.step({ grip: true });
+  assert.ok(r.state.flying && r.calls.includes('key space true'));
+  r.step();
+  assert.ok(r.calls.includes('key space false'));
+  r.step({}, { grip: true });
+  assert.ok(r.calls.includes('key pgdn true'));
+  assert.ok(!r.calls.includes('sit'));
+  r.step();
+  r.state.flying = false;
+  r.calls.length = 0;
+  r.step({}, { one: true });                    // A is PgUp too
+  assert.ok(r.state.flying && r.calls.includes('key space true'));
+  r.step({}, { two: true });                    // B is PgDn too
+  assert.ok(r.calls.includes('key pgdn true'));
+  r.step({}, { click: true });
+  assert.ok(r.calls.includes('sit'));
+});
+
 test('keys still held are released when the session ends', async () => {
   const r = rig();
   await r.mode.enter();
@@ -177,6 +212,15 @@ test('a script dialog is shown in VR and its panel button presses the card butto
   r.step();
   r.step({}, { trigger: 1 });
   assert.equal(pressed, 1);
+});
+
+test('X leaves VR', async () => {
+  const r = rig();
+  await r.mode.enter();
+  r.step();
+  r.step({ one: true });
+  assert.equal(r.mode.active, false);
+  assert.equal(r.calls.at(-1), 'leave');
 });
 
 test('logging out ends the session', async () => {

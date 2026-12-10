@@ -3,12 +3,19 @@
 //
 //   left stick   forward/back = W/S (pushed all the way: run), left/right = A/D (turn)
 //   right stick  left/right = turn 30 degrees per push; up/down = fly up/down
-//   A  jump / fly up      B  fly on or off
-//   X  menu               Y  chat
 //   trigger      press a panel button, or touch what the beam points at
-//   right grip   sit on what the beam points at / stand up
+//   A or left grip       PgUp: take off and climb while held
+//   B or right grip      PgDn: descend while held (down to the ground lands)
+//   X or Y               leave VR
+//   left stick click     menu (chat is in it)
+//   right stick click    sit on what the beam points at / stand up
+//   trigger      press a panel button, or touch what the beam points at
+//   A or left grip    PgUp: take off and climb while held
+//   B or right grip   PgDn: descend while held (down to the ground lands)
+//   left stick click  jump
+//   right stick click   sit on what the beam points at / stand up
 //
-// Button indexes are the "xr-standard" gamepad mapping: 0 trigger, 1 grip, 4 A or X, 5 B or Y; axes 2, 3.
+// Button indexes are the "xr-standard" gamepad mapping: 0 trigger, 1 grip, 3 stick click, 4 A or X, 5 B or Y; axes 2, 3.
 
 const STICK_ON = 0.45, STICK_OFF = 0.25;     // hysteresis, so a stick near the edge doesn't chatter
 const RUN_ON = 0.95, RUN_OFF = 0.8;
@@ -63,16 +70,19 @@ export function createXRInput() {
         return edge(name, now);
       };
 
+      const pgUp = down(right, 4) || down(left, 1);       // A, left grip
+      const pgDown = down(right, 5) || down(right, 1);    // B, right grip
+
       return {
         w: held.w, s: held.s, a: held.a, d: held.d, run: held.run, up: held.up, down: held.down,
         // +1 = turn left (yaw grows), -1 = turn right
         snap: (held.snapLeft && !wasLeft ? 1 : 0) - (held.snapRight && !wasRight ? 1 : 0),
-        jumpHeld: down(right, 4),
-        jump: edge('a', down(right, 4)),
-        fly: edge('b', down(right, 5)),
-        menu: edge('x', down(left, 4)),
-        chat: edge('y', down(left, 5)),
-        sit: edge('grip', down(right, 1)),
+        menu: edge('ls', down(left, 3)),
+        leave: edge('xy', down(left, 4) || down(left, 5)),
+        flyUp: edge('up', pgUp),                      // the frame PgUp goes down: take off
+        flyUpHeld: pgUp,
+        flyDownHeld: pgDown,
+        sit: edge('rs', down(right, 3)),
         leftTrigger: trigger('lt', left),
         rightTrigger: trigger('rt', right),
       };

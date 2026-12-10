@@ -145,7 +145,7 @@ let xrMode = null;
 let xrRay = null;          // the controller ray that picks instead of the mouse
 let xrSaved = null;        // settings to put back when VR ends
 const XR_FULL = /[?&]xrfull=1/.test(location.search);
-const XR_DRAW_DISTANCE = 32;
+const XR_MIN_DRAW_DISTANCE = 96;
 const XR_TRI_BUDGET = 0.5e6;
 // GPU wall-time, disjoint from the CPU milliseconds around renderer.render
 // (see assets/gpu_timer.js): unsupported contexts degrade to nulls and cost
@@ -10103,6 +10103,9 @@ const CTRL_UP_POS = 0x10, CTRL_UP_NEG = 0x20;
 // indra/llcommon/indra_constants.h AGENT_CONTROL_FAST_AT/FLY -- FAST_AT is a
 // modifier bit sent alongside AT_POS/AT_NEG (not a separate fast-backward flag).
 const CTRL_FAST_AT = 0x400, CTRL_FLY = 0x2000;
+// VR slow gear: a nudge marked with FAST_LEFT. The CraftSim sim moves at half speed for that pair;
+// any other sim moves at its normal speed.
+const CTRL_NUDGE_AT_POS = 0x80000, CTRL_NUDGE_AT_NEG = 0x100000, CTRL_FAST_LEFT = 0x800;
 // Keyboard turning, as the desktop viewer does it: 90 deg/s
 // (llagent.cpp YAW_RATE), ramping in from 5% over the first 0.25s a key is
 // held (LLFloaterMove::getYawRate) so a tap is a small, precise nudge.
@@ -10228,7 +10231,8 @@ function tpSurfaceHits(raycaster, includeObjects) {
   return best;
 }
 function computeTpTarget(aim, includeObjects, maxDist = Infinity) {
-  tpRaycaster.setFromCamera(aim, camera);
+  if (aim.origin) tpRaycaster.set(aim.origin, aim.direction);   // a VR controller's ray
+  else tpRaycaster.setFromCamera(aim, camera);
   tpRaycaster.far = maxDist;
   const best = tpSurfaceHits(tpRaycaster, includeObjects);
   if (!best) return null;
@@ -12838,6 +12842,7 @@ const keyLatchUntil = { w: 0, s: 0, space: 0, shift: 0, pgdn: 0 };
 // runs for as long as that second press stays held.
 const DOUBLE_TAP_RUN_MS = 450;   // down-to-down; a natural double-tap is 200-400 ms
 let lastWDownAt = 0, tapRun = false;
+let xrGear = null;               // VR speed gear: -1 slow, 0 normal, 1 fast; null outside VR
 function keyHeld(name) {
   return keyState[name] || performance.now() < (keyLatchUntil[name] || 0);
 }
@@ -12872,12 +12877,14 @@ function currentMoveKeys() {
   const back = keyHeld('s') || mouseBackward;
   // Shift already means descend while flying, so it only means run on ground.
   const shiftRun = keyHeld('shift') && !flying;
+  // In VR the speed gear decides, not Shift or a double-tap.
   const running = (fwd || back) &&
-    (shiftRun || tapRun);
+    (xrGear === null ? shiftRun || tapRun : xrGear > 0);
   let keys = 0;
-  if (fwd) keys |= CTRL_AT_POS;
-  if (back) keys |= CTRL_AT_NEG;
+  if (fwd) keys |= xrGear < 0 ? CTRL_NUDGE_AT_POS : CTRL_AT_POS;
+  if (back) keys |= xrGear < 0 ? CTRL_NUDGE_AT_NEG : CTRL_AT_NEG;
   if (running) keys |= CTRL_FAST_AT;
+  if (xrGear < 0 && (fwd || back)) keys |= CTRL_FAST_LEFT;
   // AGENT_CONTROL_UP_POS serves double duty in the real protocol: ascend
   // while flying, jump/pre-jump while grounded -- so it is sent for Space
   // regardless of flying, not just while airborne.
@@ -12890,7 +12897,9 @@ function currentMoveKeys() {
 }
 function sendMoveState() {
   if (!loggedIn) return;
-  send({ type: 'move', keys: currentMoveKeys(), yaw: yawEuler,
+  const keys = currentMoveKeys();
+  // VR fast gear in flight also asks the sim to "always run": the fast flag alone only flies 1.7x.
+  send({ type: 'move', keys, yaw: yawEuler, run: xrGear > 0 && flying && !!(keys & CTRL_FAST_AT),
          cameraPos: [camera.position.x, -camera.position.z, camera.position.y] });
 }
 setInterval(sendMoveState, MOVE_SEND_MS);
@@ -13105,13 +13114,13 @@ function animate(rafStamp, xrFrame) {
     // viewer. Shift already means "descend" while flying, so it only means "run"
     // with both feet on the ground.
     const shiftRun = keyHeld('shift') && !flying;
-    const running = isMoving && (shiftRun || tapRun);
+    const running = isMoving && (xrGear === null ? shiftRun || tapRun : xrGear > 0);
     if (isMoving) {
       // Flying: predict at the speed the sim is actually flying us (measured,
       // see flySpeed). The run multiplier is a ground concept -- the sim's fly
       // speed already accounts for AGENT_CONTROL_FAST_AT, which the key sender
       // includes while flying too.
-      const target = flying ? flySpeed.horizontal : (running ? runSpeed : MOVE_SPEED);
+      const target = (flying ? flySpeed.horizontal : (running ? runSpeed : MOVE_SPEED)) * (xrGear < 0 ? 0.5 : 1);
       // Ease the ground speed up instead of stepping it: the sim accelerates
       // its avatar, and a walk->run jump here showed as a lurch plus a pull-back.
       if (flying || groundSpeedCur <= 0) groundSpeedCur = flying ? target : Math.min(target, MOVE_SPEED);
@@ -13562,6 +13571,29 @@ const xrApp = {
     pickObject(true);
     if (selectedLocalId != null) touchObject(selectedLocalId);
   },
+  teleportPointed() {
+    if (!xrRay) return;            // pointing at a panel
+    const target = computeTpTarget(xrRay, true);
+    if (!target) {
+      addChatLine('System', 'Teleport: point at the ground or an object.');
+      worldAudio.uiSound('fail');
+      return;
+    }
+    const p = target.point;
+    send({ type: 'teleport', x: p.x, y: -p.z, z: p.y + 0.5 });
+    worldAudio.uiSound('send');
+  },
+  // Same path as typing in the chat box, so /commands work too.
+  say(text) {
+    chatInput.value = text;
+    chatInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+  },
+  setGear(gear) {
+    if (gear === xrGear) return;
+    xrGear = gear;
+    resetFlySpeed(flySpeed);       // what was measured belongs to the old gear
+    sendMoveState();
+  },
   chatLines: (n) => [...chatlog.children].slice(-n).map((line) => line.textContent),
   notify: (text) => addChatLine('System', text),
   report: (stats) => send({ type: 'diag', text: JSON.stringify({ xr: stats, lite: !XR_FULL, drawDistance: DRAW_DISTANCE }) }),
@@ -13570,17 +13602,24 @@ const xrApp = {
     xrSaved = { shadows: sun.castShadow, drawDistance: DRAW_DISTANCE, pitch: pitchEuler, nameTag: selfNameSprite.visible };
     if (!XR_FULL) {
       sun.castShadow = false;
-      DRAW_DISTANCE = Math.min(DRAW_DISTANCE, XR_DRAW_DISTANCE);   // not saved, not sent to the sim
+    }
+    if (DRAW_DISTANCE < XR_MIN_DRAW_DISTANCE) {
+      DRAW_DISTANCE = XR_MIN_DRAW_DISTANCE;                        // the slider setting is not touched
+      send({ type: 'set_draw_distance', meters: DRAW_DISTANCE });  // or nothing further out is streamed
     }
     requestLodRefresh();
     for (const card of document.querySelectorAll('#script-dialogs > div')) xrMode.dialog(card);
   },
   leaveVR() {
     xrRay = null;
+    xrGear = null;
     selfAvatarMesh.visible = true;
     if (xrSaved) {
       sun.castShadow = xrSaved.shadows && !shadowsShed;
-      DRAW_DISTANCE = xrSaved.drawDistance;
+      if (DRAW_DISTANCE !== xrSaved.drawDistance) {
+        DRAW_DISTANCE = xrSaved.drawDistance;
+        if (loggedIn) send({ type: 'set_draw_distance', meters: DRAW_DISTANCE });
+      }
       pitchEuler = xrSaved.pitch;
       selfNameSprite.visible = xrSaved.nameTag;
       xrSaved = null;

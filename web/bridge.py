@@ -639,6 +639,7 @@ MSG = {
     "KillObject": (FREQ_HIGH, 16),
     "RequestMultipleObjects": (FREQ_MEDIUM, 3),
     "ObjectGrab": (FREQ_LOW, 117),
+    "SetAlwaysRun": (FREQ_LOW, 88),
     "ObjectDeGrab": (FREQ_LOW, 119),
     "AgentRequestSit": (FREQ_HIGH, 6),
     "AgentSit": (FREQ_HIGH, 7),
@@ -2559,6 +2560,13 @@ class Session:
         await asyncio.sleep(0.1)
         await self.send("AgentSit", agent, reliable=True)
         _log("sit AgentSit sent")
+
+    async def set_always_run(self, run):
+        if run == getattr(self, "always_run", False) or not self.alive or not self.agent_id:
+            return
+        self.always_run = run
+        agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        await self.send("SetAlwaysRun", agent + struct.pack("<B", int(run)), reliable=True)
 
     async def send_stand(self):
         _log(f"stand agent {self.agent_id[:8] if self.agent_id else '?'}")
@@ -8249,6 +8257,7 @@ async def dispatch(session: Session, cmd: dict):
         cp = cmd.get("cameraPos")
         if cp and len(cp) == 3:
             session.cam_pos = [float(cp[0]), float(cp[1]), float(cp[2])]
+        await session.set_always_run(bool(cmd.get("run")))
     elif t == "set_draw_distance":
         try:
             meters = max(10.0, min(256.0, float(cmd.get("meters", 100))))

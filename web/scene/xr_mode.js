@@ -6,7 +6,7 @@
 // which the headset moves. app.js supplies the viewer actions as `app`.
 
 import { createXRInput } from '../input/xr_controls.js';
-import { PANEL_WIDTH, PANEL_HEIGHT, layoutPanel, hitButton, drawPanel } from '../ui/xr_panel.js';
+import { PANEL_WIDTH, PANEL_HEIGHT, layoutPanel, hitButton, drawPanel, keyboardRows } from '../ui/xr_panel.js';
 
 const SNAP = Math.PI / 6;
 const CULL_FOV = 120;            // wider than the headset, so nothing pops in at the edges between cull passes
@@ -45,6 +45,7 @@ export function createXRMode({ THREE, renderer, scene, camera, button, app, navi
   let layout = null, hover = -1, drawnAt = 0;
   const dialogs = [];             // script dialog cards waiting to be shown
   let greeted = false;
+  let draft = '', shifted = false; // the chat message being typed; kept when the panel closes
 
   // ── statistics ───────────────────────────────────────────────────────────
   let frames = 0, worst = 0, since = 0, reportedAt = 0;
@@ -129,8 +130,9 @@ export function createXRMode({ THREE, renderer, scene, camera, button, app, navi
       lines: [
         'Left stick: walk, turn (A/D). Right stick: turn in steps, fly up/down.',
         'Either trigger: touch or press. Right stick click: sit / stand.',
-        'A or left grip: fly up. B or right grip: fly down.',
-        'Left stick click: this menu. X or Y: leave VR.',
+        'A: teleport where you point. B: chat. X or Y: leave VR.',
+        'Left grip: fly up. Right grip: fly down. Left stick click: menu.',
+        'Push forward twice: faster. Back twice: slower.',
         '',
         `${stats.fps} fps, worst ${stats.worstMs} ms, ${stats.draws} draws, ${Math.round(stats.triangles / 1000)}k triangles`,
       ],
@@ -146,9 +148,15 @@ export function createXRMode({ THREE, renderer, scene, camera, button, app, navi
   }
 
   function chatScreen() {
+    const keys = {
+      type: (ch) => { if (draft.length < 250) draft += ch; shifted = false; redraw(); },
+      erase: () => { draft = draft.slice(0, -1); redraw(); },
+      shift: () => { shifted = !shifted; redraw(); },
+      send: () => { if (draft.trim()) app.say(draft); draft = ''; redraw(); },
+      close,
+    };
     return { kind: 'chat', content: () => ({
-      title: 'Chat', tail: true, lines: app.chatLines(20),
-      buttons: [{ label: 'Close', press: close }],
+      title: 'Chat', tail: true, lines: app.chatLines(20), input: draft, keys: keyboardRows(shifted, keys),
     }) };
   }
 
@@ -272,6 +280,7 @@ export function createXRMode({ THREE, renderer, scene, camera, button, app, navi
       camera.fov = CULL_FOV;
       camera.aspect = 1;
       camera.updateProjectionMatrix();
+      input.reset();
       rigYaw = app.getHeading();
       sentHeading = rigYaw;
       needsCentre = true;
@@ -362,11 +371,11 @@ export function createXRMode({ THREE, renderer, scene, camera, button, app, navi
 
       if (c.flyUp && !app.isFlying()) app.setFlying(true);
       const flying = app.isFlying();
+      app.setGear(c.gear);                      // before the keys, which send the movement
       setKey('w', c.w);
       setKey('s', c.s);
       setKey('a', c.a);
       setKey('d', c.d);
-      setKey('shift', c.run && !flying);        // shift means "descend" while flying
       setKey('space', flying && (c.up || c.flyUpHeld));
       setKey('pgdn', flying && (c.down || c.flyDownHeld));
 
@@ -375,6 +384,7 @@ export function createXRMode({ THREE, renderer, scene, camera, button, app, navi
       app.setHeading(sentHeading);
 
       if (c.menu) screen?.kind === 'menu' ? close() : show(menuScreen());
+      if (c.chat) screen?.kind === 'chat' ? close() : show(chatScreen());
       if (c.leftTrigger) hand = 'left';
       if (c.rightTrigger) hand = 'right';
       pointers(frame, sources, space);
@@ -383,6 +393,7 @@ export function createXRMode({ THREE, renderer, scene, camera, button, app, navi
         else app.touchPointed();
       }
       if (c.sit) app.sitOrStand();
+      if (c.teleport) app.teleportPointed();
 
       if (screen?.element && !screen.element.isConnected) close();
       else if (screen && (screen.kind === 'chat' || screen.kind === 'menu') && performance.now() - drawnAt > 500) redraw();

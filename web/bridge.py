@@ -155,7 +155,7 @@ SOUND_CACHE_DIR = os.path.join(CACHE_DIR, "sounds")   # raw Ogg assets, served a
 # Bump when the decoding of anything stored in an object entry changes: cached
 # entries are replayed verbatim and are never re-parsed, so a decoder fix would
 # otherwise keep serving values produced by the old, wrong parser.
-OBJECT_CACHE_VERSION = "v6"     # v3: animated (animesh) flag; v4: attached sound; v5: animesh flag also from compressed updates; v6: media on a prim (mediaUrl)
+OBJECT_CACHE_VERSION = "v7"     # v3: animated (animesh) flag; v4: attached sound; v5: animesh flag also from compressed updates; v6: media on a prim (mediaUrl); v7: textureAnim from compressed updates
 OBJECT_CACHE_DIR = os.path.join(CACHE_DIR, "objects", OBJECT_CACHE_VERSION)
 OBJECT_CACHE_SAVE_INTERVAL = 60.0
 CACHE_MAX_AGE_DAYS = float(os.environ.get("CRAFTSTORM_CACHE_MAX_AGE_DAYS", "7"))
@@ -4402,6 +4402,8 @@ class Session:
                 obj["faceTexTransforms"] = extras["faceTexTransforms"]
             if extras.get("mediaUrl"):
                 obj["mediaUrl"] = extras["mediaUrl"]
+            if extras.get("textureAnim") is not None:
+                obj["textureAnim"] = extras["textureAnim"]
             # propagate shape hint if present
             if extras.get("shape"):
                 obj["shape"] = extras["shape"]
@@ -4634,7 +4636,22 @@ class Session:
             texture_id = bytes_to_uuid(texture_blob[0:16]) if te_len >= 16 else None
             if texture_id == ZERO_UUID_STR:
                 texture_id = texture_ids[0] if texture_ids else None
+            # llSetTextureAnim block: flag 0x40, U32 length then the 16-byte
+            # TA block, straight after the TextureEntry (OpenSim
+            # ObjectUpdateCompressed layout). Without this, prims the sim
+            # sends compressed (e.g. flying-seagull rings) never animate.
+            texture_anim = None
+            if flags & 0x40:
+                try:
+                    q = p + te_len
+                    if q + 4 <= len(b):
+                        ta_len = struct.unpack_from("<I", b, q)[0]
+                        if ta_len == 16 and q + 4 + ta_len <= len(b):
+                            texture_anim = self._parse_texture_anim(bytes(b[q + 4:q + 4 + ta_len]))
+                except Exception:
+                    texture_anim = None
             return {
+                "textureAnim": texture_anim,
                 "parentId": parent_id, "textureId": texture_id, "textureIds": texture_ids,
                 "particle": particle, "shape": shape,
                 "sculptId": sculpt_id, "sculptType": sculpt_type, "sculptFlags": sculpt_flags,

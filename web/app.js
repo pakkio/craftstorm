@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.3 (2026-10-23) - login screen shows a random landscape photo; viewer frame is 3px';
+const APP_BUILD = 'v2.4.3 (2026-12-11) - NPCs with mesh bodies no longer show the system body underneath';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -5784,30 +5784,47 @@ function selfBakeId(slot) {
 // jacket's shoulders). Do what the alpha layer does: once any mesh face uses
 // the Bakes-on-Mesh placeholder for head/upper/lower, hide that system part.
 const BOM_SYSTEM_PART = { head: 'headMat', upper: 'upperMat', lower: 'lowerMat' };
-// Does one of OUR attachments (or a linked child of one) put this Bakes-on-Mesh
-// placeholder on a face? primMaterialKeysByTex cannot answer that: it lists
-// every material ever built on the texture, for any prim in the region and
-// including prims long since gone, so one far-off BOM outfit (or another
-// avatar's) used to hide our own body for good.
-function selfWearsPlaceholder(placeholder) {
-  if (!selfLocalId) return false;
-  const roots = new Set([selfLocalId]);
-  for (const [lid, st] of objectState) if (st.parentId === selfLocalId && !st.isAvatar) roots.add(lid);
-  for (const [lid, st] of objectState) {
-    if (st.isAvatar || !roots.has(st.parentId)) continue;
-    if (st.textureId === placeholder || (st.textureIds && st.textureIds.includes(placeholder))) return true;
+// Which Bakes-on-Mesh placeholders each avatar wears (on an attachment or a
+// linked child of one): avatar localId -> Set of placeholder ids.
+// primMaterialKeysByTex cannot answer that: it lists every material ever built
+// on the texture, for any prim in the region and including prims long since
+// gone, so one far-off BOM outfit used to hide our own body for good.
+function wornBomPlaceholders() {
+  const wearerOfRoot = new Map();
+  for (const [lid, st] of objectState) if (!st.isAvatar && isAvatarLocalId(st.parentId)) wearerOfRoot.set(lid, st.parentId);
+  const worn = new Map();
+  for (const st of objectState.values()) {
+    if (st.isAvatar) continue;
+    const wearer = isAvatarLocalId(st.parentId) ? st.parentId : wearerOfRoot.get(st.parentId);
+    if (!wearer) continue;
+    for (const id of [st.textureId, ...(st.textureIds || [])]) {
+      if (!BOM_PLACEHOLDERS.has(id)) continue;
+      if (!worn.has(wearer)) worn.set(wearer, new Set());
+      worn.get(wearer).add(id);
+    }
   }
-  return false;
+  return worn;
+}
+function selfWearsPlaceholder(placeholder) {
+  return !!selfLocalId && !!wornBomPlaceholders().get(selfLocalId)?.has(placeholder);
 }
 let _bomCheckAt = 0;
 function hideSystemPartsForBom() {
-  const ud = selfAvatarMesh && selfAvatarMesh.userData;
-  if (!ud || !ud.isRealAvatar) return;
   _bomCheckAt = performance.now();
+  const worn = wornBomPlaceholders();
+  hideAvatarSystemParts(selfAvatarMesh, worn.get(selfLocalId));
+  // Everyone else too (NPCs included), or their system body is drawn under their mesh body.
+  for (const [lid, st] of objectState) {
+    if (st.isAvatar && lid !== selfLocalId) hideAvatarSystemParts(avatarMeshForLocalId(lid), worn.get(lid));
+  }
+}
+function hideAvatarSystemParts(avatarMesh, worn) {
+  const ud = avatarMesh && avatarMesh.userData;
+  if (!ud || !ud.isRealAvatar) return;
   for (const [placeholder, slot] of BOM_PLACEHOLDERS) {
     const matName = BOM_SYSTEM_PART[slot];
     if (!matName || !ud[matName]) continue;
-    const show = !selfWearsPlaceholder(placeholder);
+    const show = !worn?.has(placeholder);
     if (ud[matName].visible !== show) { ud[matName].visible = show; ud[matName].needsUpdate = true; }
   }
   // The stand-in hair and eyes belong to the system head: follow it, but only

@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.7 (2026-12-11) - craftFaces(name) diagnostic: per-face material state of worn attachments';
+const APP_BUILD = 'v2.4.8 (2026-12-11) - Bakes-on-Mesh faces use the wearer bake (NPC heads no longer show your face)';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -5408,7 +5408,7 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
     const tid = textureIds[faceIdx] || textureIds[0];
     return makePrimMaterial(tid, null, priority, 'mesh',
                             faceColors[faceIdx] || faceColors[0],
-                            faceXf[faceIdx] || faceXf[0]);
+                            faceXf[faceIdx] || faceXf[0], targetMesh.userData._localId);
   });
   const old = targetMesh.userData._riggedMesh;
   if (old) {
@@ -5886,8 +5886,9 @@ function cloneWithTexXform(sharedTex, xf) {
 // bare shoulders -- while the desktop viewer swaps the avatar's baked texture
 // in. Done here by substituting the bake id when the face's material is made,
 // and re-pointing already-made materials when the bake arrives.
-// Limitation: materials are shared by texture id, so every avatar's BoM faces
-// show the *self* bake; other avatars' BoM parts need a per-wearer material.
+// BoM materials are keyed per wearer (bomWearerOf), so an NPC's mesh head
+// shows the NPC's own bake -- with one shared material every avatar's head
+// showed *our* face, which is why Syra's mouth was a patchwork of colours.
 const BOM_PLACEHOLDERS = new Map([
   ['5a9f4a74-30f2-821c-b88d-70499d3e7183', 'head'],
   ['ae2de45c-d252-50b8-5c6e-19f39ce79317', 'upper'],
@@ -5897,9 +5898,23 @@ const BOM_PLACEHOLDERS = new Map([
   ['09aac1fb-6bce-0bee-7d44-caac6dbb6c63', 'hair'],
 ]);
 function selfBakeId(slot) {
-  const m = avatarTexByFullId.get('self');
+  return bakeIdFor('self', slot);
+}
+// wearer: 'self' or an avatar's full UUID (see bomWearerOf).
+function bakeIdFor(wearer, slot) {
+  const m = avatarTexByFullId.get(wearer);
   const id = m && m[slot];
   return id && id !== '00000000-0000-0000-0000-000000000000' ? id : null;
+}
+// Who wears the prim localId (worn directly, or a linked child of a worn
+// root): 'self', another avatar's full UUID, or 'self' when unknown -- the
+// old behaviour, so nothing regresses for prims whose wearer we can't see.
+// parentId is passed for a prim that is not in objectState yet.
+function bomWearerOf(localId, parentId) {
+  let p = parentId ?? objectState.get(localId)?.parentId;
+  if (p && !isAvatarLocalId(p)) p = objectState.get(p)?.parentId;
+  if (!p || !isAvatarLocalId(p) || p === selfLocalId) return 'self';
+  return objectState.get(p)?.fullId || 'self';
 }
 // A mesh body hides the system body under it with an alpha layer. The
 // desktop viewer composites that alpha itself for its own avatar, but the
@@ -5968,12 +5983,13 @@ function hideAvatarSystemParts(avatarMesh, worn) {
 function refreshBomMaterials() {
   hideSystemPartsForBom();
   for (const [placeholder, slot] of BOM_PLACEHOLDERS) {
-    const bakeId = selfBakeId(slot);
     const keys = primMaterialKeysByTex.get(placeholder);
-    if (!bakeId || !keys) continue;
+    if (!keys) continue;
     for (const key of keys) {
       const mat = primMaterialCache.get(key);
       if (!mat) continue;
+      const bakeId = bakeIdFor(mat.userData.bomWearer || 'self', slot);
+      if (!bakeId || mat.map?.userData?.texId === bakeId) continue;
       loadTexture(bakeId, (ready) => {
         applyTextureAlpha(mat, ready, mat.opacity);
         mat.map = ready;
@@ -5984,11 +6000,13 @@ function refreshBomMaterials() {
   }
 }
 
-function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, faceColor, texXform) {
+function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, faceColor, texXform,
+                          ownerLid, ownerParentId) {
   const tid = faceTextureId || defaultTextureId;
   // The texture actually fetched: the wearer's bake for a Bakes-on-Mesh face.
   const bomSlot = tid ? BOM_PLACEHOLDERS.get(tid) : null;
-  const loadId = bomSlot ? selfBakeId(bomSlot) : tid;
+  const bomWearer = bomSlot ? bomWearerOf(ownerLid, ownerParentId) : null;
+  const loadId = bomSlot ? bakeIdFor(bomWearer, bomSlot) : tid;
   if (bomSlot) queueMicrotask(hideSystemPartsForBom);   // after the key is registered below
   // A prim's own RGBA from the TextureEntry. Alpha here is where object-level
   // transparency lives -- a veil is usually an opaque texture on a face whose
@@ -5999,7 +6017,8 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
   const colKey = col ? `|${col.map(v => v.toFixed(3)).join(',')}` : '';
   const xf = (texXform && texXform.length === 5 && texXformKey(texXform)) ? texXform : null;
   const key = (tid ? `t:${tid}` : `c:${untexturedPrimColor(shape).toString(16)}`)
-              + colKey + texXformKey(texXform);
+              + colKey + texXformKey(texXform)
+              + (bomWearer && bomWearer !== 'self' ? `|w:${bomWearer}` : '');
   const cached = primMaterialCache.get(key);
   if (cached) {
     // Re-assert priority so a shared material still gets its texture bumped up
@@ -6040,6 +6059,7 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
     mat.depthWrite = false;   // translucent surfaces must not occlude each other
   }
   mat.userData.shared = true;  // dispose-guards must never free this
+  if (bomWearer) mat.userData.bomWearer = bomWearer;
   primMaterialCache.set(key, mat);
   if (tid) {
     let keys = primMaterialKeysByTex.get(tid);
@@ -6088,12 +6108,12 @@ function refreshFaceColors(mesh, msg, shape, priority) {
   const faceXf = msg.faceTexTransforms || [];
   if (!Array.isArray(mesh.material)) {
     mesh.material = makePrimMaterial(ids[0] || msg.textureId, null, priority, shape,
-                                     faceColors[0], faceXf[0]);
+                                     faceColors[0], faceXf[0], msg.localId, msg.parentId);
   } else {
     mesh.material.forEach((m, i) => {
       mesh.material[i] = makePrimMaterial(ids[i] || ids[0], null, priority, shape,
                                           faceColors[i] || faceColors[0],
-                                          faceXf[i] || faceXf[0]);
+                                          faceXf[i] || faceXf[0], msg.localId, msg.parentId);
     });
   }
   return true;
@@ -6565,7 +6585,8 @@ function fitVolumeMaterials(mesh) {
   let uniform = true;
   for (let i = 1; i < count; i++) if (keyOf(i) !== first) { uniform = false; break; }
   const make = (i) => makePrimMaterial(texIds[i] || texIds[0], null, priority, shape,
-                                       faceColors[i] || faceColors[0], faceXf[i] || faceXf[0]);
+                                       faceColors[i] || faceColors[0], faceXf[i] || faceXf[0],
+                                       mesh.userData._localId);
   if (uniform) {
     if (Array.isArray(mesh.material)) mesh.material = make(0);
   } else {
@@ -6945,10 +6966,11 @@ function upsertObject(msg) {
       if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1)) {
         materials = [0, 1, 2, 3, 4, 5].map(i =>
           makePrimMaterial(texIds[i] || texIds[0] || msg.textureId, null, priority, shape,
-                           faceColors[i] || faceColors[0], faceXf[i] || faceXf[0]));
+                           faceColors[i] || faceColors[0], faceXf[i] || faceXf[0],
+                           msg.localId, msg.parentId));
       } else {
         materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
-                                     faceColors[0], faceXf[0]);
+                                     faceColors[0], faceXf[0], msg.localId, msg.parentId);
       }
       const useVol = wantsVolume(msg.volumeParams, shape, texIds, faceColors);
       const volAsync = useVol
@@ -7063,7 +7085,8 @@ function upsertObject(msg) {
         // Materials are shared and immutable now, so a texture change means
         // moving to the group that already owns that material.
         const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
-                                     (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0]);
+                                     (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0],
+                                     msg.localId, msg.parentId);
         const nextKey = instanceKeyFor(msg, shape, mat);
         if (nextKey && nextKey !== mesh.userData._instanceKey) {
           assignInstance(msg.localId, nextKey, shape, mat);
@@ -7088,7 +7111,8 @@ function upsertObject(msg) {
           const curTid = m && m.map && m.map.userData ? m.map.userData.texId : null;
           if (curTid === tid) return;
           nextMats[i] = makePrimMaterial(tid, null, priority, shape,
-                                         faceCols[i] || faceCols[0], faceXf2[i] || faceXf2[0]);
+                                         faceCols[i] || faceCols[0], faceXf2[i] || faceXf2[0],
+                                         msg.localId, msg.parentId);
           swapped = true;
         });
         if (swapped) mesh.material = nextMats;
@@ -7099,7 +7123,8 @@ function upsertObject(msg) {
             ? mesh.material.map.userData.texId : null;
           if (curTid !== tid) {
             mesh.material = makePrimMaterial(tid, null, priority, shape,
-              (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0]);
+              (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0],
+              msg.localId, msg.parentId);
           }
         }
       }
@@ -7344,6 +7369,8 @@ function applyAvatarTextures(msg) {
   // no other way to know its own agent UUID client-side), so mirror it there too.
   if (msg.isSelf) avatarTexByFullId.set('self', msg);
   const mesh = msg.isSelf ? selfAvatarMesh : avatarMeshByFullId.get(msg.avatarId);
+  // Their mesh head/body BoM faces wait on this bake (bomWearerOf).
+  if (!msg.isSelf) refreshBomMaterials();
   if (!mesh) return;
   // A pooled guest has no outfit on the grid, so its server bake is bare skin.
   // Applying it replaced the clothing this client bakes locally, which is why

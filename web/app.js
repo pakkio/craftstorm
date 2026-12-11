@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.3 (2026-12-11) - NPCs with mesh bodies no longer show the system body underneath';
+const APP_BUILD = 'v2.4.3 (2026-12-11) - mouse tilt goes from straight up to straight down';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -10180,9 +10180,13 @@ const keyState = { w: false, a: false, s: false, d: false, space: false, shift: 
 const mouseState = { left: false, right: false };
 let flying = false;
 let yawEuler = 0, pitchEuler = 0;
-// Boom-camera pitch limit, just shy of straight up/down so lookAt never
-// degenerates at the pole.
-const MAX_PITCH = 89 * Math.PI / 180;
+// View tilt: straight up to straight down (180 degrees), never over the pole,
+// where the view would flip.
+const MAX_PITCH = Math.PI / 2;
+const clampPitch = (p) => Math.max(-MAX_PITCH, Math.min(MAX_PITCH, p));
+// Looking up, the camera stops sinking here and only turns: further down it
+// would hit the floor and end up inside our own avatar, hiding the sky.
+const MAX_BOOM_UP = 0.35;
 // Damped camera anchor (see the lookTarget smoothing at the camera block).
 const smoothLook = new THREE.Vector3(0, 20, 0);
 let smoothLookInit = false;
@@ -10681,8 +10685,7 @@ document.addEventListener('mousemove', (e) => {
     return;
   }
   yawEuler -= e.movementX * 0.0025;
-  pitchEuler -= e.movementY * 0.0025;
-  // pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler)); // removed constraint
+  pitchEuler = clampPitch(pitchEuler - e.movementY * 0.0025);
   pickDirty = true;
 });
 
@@ -12973,7 +12976,7 @@ const touchControls = wantsTouchUI(window) ? createTouchControls({
   jump: () => { jumpRequested = true; },
   look: (dx, dy) => {
     yawEuler -= dx * LOOK_RATE;
-    pitchEuler -= dy * LOOK_RATE;
+    pitchEuler = clampPitch(pitchEuler - dy * LOOK_RATE);
     pickDirty = true;
   },
 }) : null;
@@ -13132,8 +13135,7 @@ function animate(rafStamp, xrFrame) {
     }
     if (camPad.yaw) yawEuler += camPad.yaw * CAM_PAD_RATE * dt;
     if (camPad.pitch) {
-      pitchEuler += camPad.pitch * CAM_PAD_RATE * dt;
-      // pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler)); // same clamp as mouse-look
+      pitchEuler = clampPitch(pitchEuler + camPad.pitch * CAM_PAD_RATE * dt);
     }
     // Keep yaw wrapped to (-PI, PI]. It's sent to the bridge as the z
     // component of a compressed quaternion (see bridge.py send_agent_update),
@@ -13424,7 +13426,9 @@ function animate(rafStamp, xrFrame) {
         // Alt focus: the boom hangs from the pointed object, not the avatar,
         // so Alt+drag orbits around it. Otherwise the avatar anchor as usual.
         const boomAnchor = altFocus || smoothLook;
-        const camOffset = _animCamOff.set(0, 0, camDistance).applyEuler(_animEuler.set(pitchEuler, yawEuler, 0, 'YXZ'));
+        // Alt-orbit goes all the way round its focus; otherwise see MAX_BOOM_UP.
+        const boomPitch = altFocus ? pitchEuler : Math.min(pitchEuler, MAX_BOOM_UP);
+        const camOffset = _animCamOff.set(0, 0, camDistance).applyEuler(_animEuler.set(boomPitch, yawEuler, 0, 'YXZ'));
         camera.position.copy(boomAnchor).add(camOffset);
         // Boom/ground collision: SHORTEN the boom (dolly in toward the eyes),
         // never lift the camera. Lifting changes the view angle, so every
@@ -13444,7 +13448,9 @@ function animate(rafStamp, xrFrame) {
         }
       }
       if (cameraMode === 'front') camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
-      camera.lookAt(altFocus && cameraMode !== 'front' ? altFocus : smoothLook);
+      if (cameraMode === 'front') camera.lookAt(smoothLook);
+      else if (altFocus) camera.lookAt(altFocus);
+      else camera.quaternion.setFromEuler(_animEuler.set(pitchEuler, yawEuler, 0, 'YXZ'));
       camera.updateMatrixWorld();
     }
     _cullMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);

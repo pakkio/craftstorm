@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.6 (2026-12-11) - craftAnimSkip() diagnostic: freeze face/finger animation';
+const APP_BUILD = 'v2.4.7 (2026-12-11) - craftFaces(name) diagnostic: per-face material state of worn attachments';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -4028,6 +4028,52 @@ window.craftRezPoint = () => {
   dir.normalize().multiplyScalar(2);
   return threeToSim(playerPos.clone().add(dir)).map(v => +v.toFixed(2));
 };
+// Diagnostic: per-face material state of everything an avatar wears, one line
+// per face (copied to the clipboard). craftFaces('syra').
+window.craftFaces = (who = '') => {
+  const q = String(who).toLowerCase();
+  let avLid = null;
+  for (const [lid, rec] of avatarNameSprites) {
+    if ((rec.name || '').toLowerCase().includes(q)) { avLid = lid; break; }
+  }
+  if (avLid == null) return `no avatar named like "${who}"`;
+  const wornBy = (lid) => {
+    for (let id = lid, d = 0; d < 8 && id; d++) {
+      const st = objectState.get(id);
+      if (!st) return false;
+      if (st.parentId === avLid) return true;
+      id = st.parentId;
+    }
+    return false;
+  };
+  const lines = [];
+  for (const [lid, m] of objectMeshes) {
+    if (!wornBy(lid)) continue;
+    const st = objectState.get(lid);
+    const props = st.fullId ? objectPropertiesCache.get(st.fullId) : null;
+    const name = st.name || props?.name || '';
+    const sm = m.userData._riggedMesh;
+    const draw = sm || m;
+    const mats = Array.isArray(draw.material) ? draw.material : [draw.material];
+    const cols = m.userData._faceColors || [];
+    const tids = st.textureIds || [st.textureId];
+    mats.forEach((mt, i) => {
+      if (!mt) return;
+      const t = mt.map && mt.map.userData ? mt.map.userData : {};
+      lines.push([lid, name, sm ? 'rig' : 'static', `f${i}`,
+        (tids[i] || tids[0] || '-').slice(0, 8),
+        `col=${(cols[i] || cols[0] || [1, 1, 1, 1]).join(',')}`,
+        `vis=${mt.visible ? 1 : 0}`, `tr=${mt.transparent ? 1 : 0}`, `op=${mt.opacity}`,
+        `at=${mt.alphaTest}`, `dw=${mt.depthWrite ? 1 : 0}`,
+        `tex=${t.ready ? (t.opaque ? 'jpg' : t.alphaMask ? 'mask' : 'png') : 'none'}${t.invisible ? ',inv' : ''}`,
+      ].join(' '));
+    });
+  }
+  const out = lines.join('\n');
+  copyText(out);
+  return `${lines.length} faces (copied to clipboard)\n` + out;
+};
+
 window.craftInspect = (id) => {
   const lid = id ?? selectedLocalId;
   const st = objectState.get(lid);

@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.4 (2026-12-11) - avatars no longer flash while moving (no self-shadowing on skinned bodies)';
+const APP_BUILD = 'v2.4.5 (2026-12-11) - worn rigged mesh applies its joint position overrides (Bento face / fingers)';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -2397,6 +2397,7 @@ function buildBoneHierarchy(skeletonData) {
     // Scale swaps axes with the frame but never changes sign: it is a size,
     // not a direction.
     if (j.scale) bone.scale.set(j.scale[0], j.scale[2], j.scale[1]);
+    bone.userData.restPos = bone.position.clone();   // joint overrides revert to this
     byName.set(name, bone);
   }
   let root = null;
@@ -5266,7 +5267,80 @@ function buildRiggedSkinnedMesh(geo, mats, meshData, avatarMesh) {
   // applies the skin), so accuracy comes from there, not from this.
   sm.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 6);
   sm.boundingBox = null;
+  sm.userData.jointOverrides = jointOverridesFor(skin, bones);
   return sm;
+}
+
+// Joint position overrides (LLVOAvatar::addAttachmentOverridesForObject). A
+// mesh uploaded with "include joint positions" carries the skeleton it was
+// built on in alt_inverse_bind_matrix, and indra moves the wearer's joints to
+// those positions (the matrix translation, parent-local, SL frame) while it is
+// worn. Mesh heads and hands rely on it for the Bento face and finger bones:
+// left on the stock rest positions, lips, teeth, tongue and fingernails land
+// centimetres off -- the mouth's inner faces show through the chin and nails
+// float loose around the hand. mPelvis is left alone: avatar height and
+// hover are placed elsewhere and an override there would lift the whole body.
+function jointOverridesFor(skin, bones) {
+  const alt = skin.altInverseBindMatrix;
+  if (!Array.isArray(alt) || alt.length !== skin.jointNames.length) return null;
+  const out = [];
+  skin.jointNames.forEach((name, i) => {
+    const b = bones.get(name);
+    const m = alt[i];
+    if (!b || name === 'mPelvis' || !m || m.length !== 16 || !b.userData.restPos) return;
+    const pos = new THREE.Vector3(m[12], m[14], -m[13]);   // SL -> three axes
+    if (!pos.toArray().every(Number.isFinite)) return;
+    out.push({ bone: b, pos });
+  });
+  return out.length ? out : null;
+}
+
+// Every avatar wearing at least one overriding mesh. Re-evaluated when a
+// rigged mesh is built and on the periodic outfit check, so a detached head
+// or hands hands the joints back to the stock skeleton.
+const jointOverrideAvatars = new Set();
+
+function inScene(obj) {
+  for (let o = obj; o; o = o.parent) if (o === scene) return true;
+  return false;
+}
+
+function applyJointOverrides(avatarMesh) {
+  const ud = avatarMesh.userData;
+  if (!ud.bones) return;
+  const touched = ud._overriddenBones || new Set();
+  for (const b of touched) b.position.copy(b.userData.restPos);
+  touched.clear();
+  const live = new Set();
+  for (const sm of ud._overrideMeshes || []) {
+    if (!inScene(sm) || !sm.userData.jointOverrides) continue;
+    live.add(sm);
+    // Later-built meshes win a shared joint (indra: most recent attachment).
+    for (const { bone, pos } of sm.userData.jointOverrides) {
+      if (ud.bones.get(bone.name) !== bone) continue;   // rig rebuilt since
+      bone.position.copy(pos);
+      touched.add(bone);
+    }
+  }
+  ud._overrideMeshes = live;
+  ud._overriddenBones = touched;
+  if (live.size) jointOverrideAvatars.add(avatarMesh);
+  else jointOverrideAvatars.delete(avatarMesh);
+}
+
+function registerJointOverrides(avatarMesh, sm) {
+  if (!sm.userData.jointOverrides) return;
+  const ud = avatarMesh.userData;
+  if (!ud._overrideMeshes) ud._overrideMeshes = new Set();
+  ud._overrideMeshes.add(sm);
+  applyJointOverrides(avatarMesh);
+}
+
+function syncJointOverrides() {
+  for (const av of jointOverrideAvatars) {
+    if (!inScene(av)) { jointOverrideAvatars.delete(av); continue; }
+    applyJointOverrides(av);
+  }
 }
 
 // Zero-vertex stand-in for the object mesh itself while a skinned child does
@@ -5322,6 +5396,7 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
     targetMesh.material = mats;
     targetMesh.add(sm);
     targetMesh.userData._riggedMesh = sm;
+    registerJointOverrides(host, sm);
   } else {
     targetMesh.material = mats.length === 1 ? mats[0] : mats;
     const buildToken = Symbol('mesh-build');
@@ -12220,7 +12295,10 @@ function updatePrimCulling() {
     cullCursor = 0;
     _cullManaged = 0; _cullTiny = 0;
     syncInstanceMatrices();
-    if (performance.now() - _bomCheckAt > 1500) hideSystemPartsForBom();   // outfit changed / detached
+    if (performance.now() - _bomCheckAt > 1500) {
+      hideSystemPartsForBom();   // outfit changed / detached
+      syncJointOverrides();      // a detached head/hands releases its joints
+    }
   // Cone gate: only roots inside the camera frustum stay rendered. three.js
   // would skip them at draw anyway, but that still pays matrix updates,
   // LOD rebuilds and (for skinned meshes) bone uploads -- hiding them here

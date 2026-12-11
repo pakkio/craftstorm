@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.3 (2026-12-11) - clicking a painting shows it and touches it';
+const APP_BUILD = 'v2.4.4 (2026-12-11) - avatars no longer flash while moving (no self-shadowing on skinned bodies)';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -2962,7 +2962,10 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
     function makeSkinned(geo, mat) {
       const bones = geo.userData.jointNames.map((n) => byName.get(n));
       const mesh = new THREE.SkinnedMesh(geo, mat);
-      mesh.castShadow = true; mesh.receiveShadow = true;
+      // Casts onto the ground but takes no shadow itself: the shadow map is redrawn
+      // every SHADOW_UPDATE_EVERY frames, so while moving the body was shaded by its
+      // own shadow from a frame ago and the head and shoulders flashed dark.
+      mesh.castShadow = true; mesh.receiveShadow = false;
       // three.js freezes a skinned mesh's culling sphere from the bind pose,
       // so once the bones move away from it (walk, fly, sit, scaled shape) the
       // body gets frustum-culled while it is plainly on screen -- the avatar
@@ -5250,7 +5253,7 @@ function buildRiggedSkinnedMesh(geo, mats, meshData, avatarMesh) {
   sm.bind(new THREE.Skeleton(boneList, inverses), new THREE.Matrix4());
   sm.frustumCulled = false;   // its bounds live wherever the bones are, not at the placeholder
   sm.castShadow = true;
-  sm.receiveShadow = true;
+  sm.receiveShadow = false;   // see makeSkinned: self-shadow lags the pose and flashes
   // THREE.SkinnedMesh computes a bounding sphere from the *current* pose and
   // then caches it forever, so on a walking avatar it goes stale within a
   // frame and the raycaster starts rejecting the mesh before it ever runs
@@ -8327,7 +8330,7 @@ function remountAnimRig(mesh, meshData) {
   sm.boundingSphere = new THREE.Sphere(bs.center.clone(), bs.radius + 1);
   sm.boundingBox = null;
   sm.castShadow = true;
-  sm.receiveShadow = true;
+  sm.receiveShadow = false;   // see makeSkinned: self-shadow lags the pose and flashes
   disposeGeometry(mesh.geometry);
   mesh.geometry = emptyGeometry();
   mesh.add(sm);

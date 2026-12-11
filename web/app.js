@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.3 (2026-12-11) - mouse tilt goes from straight up to straight down';
+const APP_BUILD = 'v2.4.3 (2026-12-11) - clicking a painting shows it and touches it';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -10650,9 +10650,10 @@ window.addEventListener('mouseup', (e) => {
           const mat = Array.isArray(mats) ? mats[hit.face ? hit.face.materialIndex : 0] : mats;
           if (d[0] <= 0.4 && d[1] >= 0.7 && mat && mat.map) {
             const panelLid = o.userData._localId;
-            // Clicking the picture in the full-screen view touches the panel, like clicking it in-world.
-            // Opening the view is not itself a touch, or the panel's script runs twice.
-            pictureOpened = mediaLayer.viewTexture(mat.map, panelLid != null ? () => touchObject(panelLid) : null);
+            // The view does not replace the in-world click: touch the panel too, so its script runs
+            // (once -- a click in the view only closes it).
+            pictureOpened = mediaLayer.viewTexture(mat.map);
+            if (pictureOpened && panelLid != null) touchObject(panelLid);
           }
         }
       }

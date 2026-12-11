@@ -28,7 +28,7 @@ test('evicted texture requeues when requested close-up', () => {
   const cache = new Map();
   const index = new Map();
   const c = vm.createContext({
-    THREE, textureEdgeForPriority, textureCache: cache,
+    THREE, textureEdgeForPriority, xrMode: null, textureCache: cache,
     MAX_CONCURRENT_TEXTURE_FETCHES: 6, MAX_QUEUED_TEXTURE_FETCHES: 5,
     activeTextureFetches: 6, downloadsPaused: false, textureFetchQueue: queue,
     textureQueueIndex: index, texIssued: 0, texCacheHits: 0,
@@ -37,7 +37,7 @@ test('evicted texture requeues when requested close-up', () => {
     activeTextureControllers: new Set(), activeTextureTex: new Map(),
     fetchTextureImage: () => {},
   });
-  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c);
+  vm.runInContext(['wantedTextureEdge', 'loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c);
   for (let i = 0; i < 6; i++) c.loadTexture(`texture-${i}`, () => {}, 9);
   const t0 = cache.get('texture-0');
   assert.equal(t0.userData.reqState, 'deferred');
@@ -60,7 +60,7 @@ test('avatar bake preempts farthest in-flight object fetch', () => {
   const ctrls = new Set();
   const texByCtl = new Map();
   const c = vm.createContext({
-    THREE, textureEdgeForPriority, textureCache: cache,
+    THREE, textureEdgeForPriority, xrMode: null, textureCache: cache,
     MAX_CONCURRENT_TEXTURE_FETCHES: 1, MAX_QUEUED_TEXTURE_FETCHES: 1500,
     activeTextureFetches: 1, downloadsPaused: false, textureFetchQueue: queue,
     textureQueueIndex: index, texIssued: 0, texCacheHits: 0,
@@ -69,7 +69,7 @@ test('avatar bake preempts farthest in-flight object fetch', () => {
     activeTextureControllers: ctrls, activeTextureTex: texByCtl,
     fetchTextureImage: () => {},
   });
-  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c);
+  vm.runInContext(['wantedTextureEdge', 'loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c);
   // One object fetch in flight (priority 9), slots saturated.
   const victimCtl = { aborted: false, abort() { this.aborted = true; } };
   const victimTex = { userData: { priority: 9, ready: false, preempted: false } };
@@ -84,7 +84,7 @@ test('avatar bake preempts farthest in-flight object fetch', () => {
   const ctrls2 = new Set();
   const texByCtl2 = new Map();
   const c2 = vm.createContext({
-    THREE, textureEdgeForPriority, textureCache: new Map(),
+    THREE, textureEdgeForPriority, xrMode: null, textureCache: new Map(),
     MAX_CONCURRENT_TEXTURE_FETCHES: 1, MAX_QUEUED_TEXTURE_FETCHES: 1500,
     activeTextureFetches: 1, downloadsPaused: false, textureFetchQueue: [],
     textureQueueIndex: new Map(), texIssued: 0, texCacheHits: 0,
@@ -93,7 +93,7 @@ test('avatar bake preempts farthest in-flight object fetch', () => {
     activeTextureControllers: ctrls2, activeTextureTex: texByCtl2,
     fetchTextureImage: () => {},
   });
-  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c2);
+  vm.runInContext(['wantedTextureEdge', 'loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c2);
   const avCtl = { aborted: false, abort() { this.aborted = true; } };
   texByCtl2.set(avCtl, { userData: { priority: 1, ready: false, preempted: false } });
   ctrls2.add(avCtl);
@@ -110,7 +110,7 @@ test('saturated enqueue does not sort without a free slot', () => {
   const cache = new Map();
   const index = new Map();
   const c = vm.createContext({
-    THREE, textureEdgeForPriority, textureCache: cache,
+    THREE, textureEdgeForPriority, xrMode: null, textureCache: cache,
     MAX_CONCURRENT_TEXTURE_FETCHES: 6, MAX_QUEUED_TEXTURE_FETCHES: 1500,
     activeTextureFetches: 6, downloadsPaused: false, textureFetchQueue: queue,
     textureQueueIndex: index, texIssued: 0, texCacheHits: 0,
@@ -119,7 +119,7 @@ test('saturated enqueue does not sort without a free slot', () => {
     activeTextureControllers: new Set(), activeTextureTex: new Map(),
     fetchTextureImage: () => {},
   });
-  vm.runInContext(['loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c);
+  vm.runInContext(['wantedTextureEdge', 'loadTexture', 'enqueueTextureFetch', 'pumpTextureFetchQueue', 'preemptTextureSlotFor'].map(fn).join('\n'), c);
   for (let i = 0; i < 100; i++) c.loadTexture(`q-${i}`, () => {}, 9);
   assert.equal(sorts, 0);
 });
@@ -392,4 +392,20 @@ test('legacy unlabelled PNGs in the texture store are refetched, others are hits
   assert.equal(await run('image/png; alpha=blend'), 'hit');
   assert.equal(await run('image/png; alpha=mask'), 'hit');
   assert.equal(await run('image/jpeg'), 'hit');
+});
+
+// VR: textures stay small while the wearer moves and sharpen (one band further out) once still.
+test('VR texture edge: capped while moving, sharper once still', () => {
+  const c = vm.createContext({ textureEdgeForPriority, xrMode: null, xrTexStill: false,
+    XR_MOVING_TEX_EDGE: 256, XR_STILL_TEX_EDGE: 1024 });
+  vm.runInContext(fn('wantedTextureEdge'), c);
+  assert.equal(c.wantedTextureEdge(2), 512);                  // desktop unchanged
+  assert.equal(c.wantedTextureEdge(5), 256);
+  c.xrMode = { active: true };
+  assert.equal(c.wantedTextureEdge(2), 256);                  // moving in VR
+  assert.equal(c.wantedTextureEdge(9), 128);
+  vm.runInContext('xrTexStill = true', c);
+  assert.equal(c.wantedTextureEdge(2), 1024);                 // still: nearest band at ?xrTexEdge
+  assert.equal(c.wantedTextureEdge(5), 512);                  // next band now sharp
+  assert.equal(c.wantedTextureEdge(7), 256);
 });

@@ -147,6 +147,23 @@ let xrSaved = null;        // settings to put back when VR ends
 const XR_FULL = /[?&]xrfull=1/.test(location.search);
 const XR_MIN_DRAW_DISTANCE = 96;
 const XR_TRI_BUDGET = 0.5e6;
+// VR textures sharpen when you stand still. While the avatar moves they load (and stay) at no more
+// than XR_MOVING_TEX_EDGE: fewer decodes and GPU uploads, which a headset feels as dropped frames,
+// and nothing is in view long enough to see the detail. After XR_STILL_MS without moving, the
+// upgrades run, and the sharp radius reaches one distance band further than on the desktop (in a
+// headset everything is seen from closer up). ?xrTexEdge=<px> sets the edge for the
+// nearest surfaces (default 2048); the bridge serves it only if started with CRAFTSTORM_TEXTURE_SIZE at least that big.
+const XR_MOVING_TEX_EDGE = 256;
+const XR_STILL_MS = 1000;
+const XR_STILL_SPEED = 0.3;      // m/s: slower than this counts as standing still (sway, settling)
+const XR_STILL_TEX_EDGE = (() => {
+  const v = parseInt(new URLSearchParams(location.search).get('xrTexEdge'), 10);
+  return Number.isFinite(v) && v >= 128 ? Math.min(4096, v) : 2048;
+})();
+let xrTexStill = false;          // true once the VR wearer has stood still for XR_STILL_MS
+let xrStillSince = 0;
+const _xrLastFeet = new THREE.Vector3();
+let _xrLastFeetAt = 0;
 // GPU wall-time, disjoint from the CPU milliseconds around renderer.render
 // (see assets/gpu_timer.js): unsupported contexts degrade to nulls and cost
 // nothing. Created here so every later frame can bracket the draw.
@@ -1484,9 +1501,33 @@ function meshTexturePriority(mesh) {
 // Distance-graded texture resolution lives in assets/texture_lod.js so tests
 // can import the pure mapping without booting the whole scene.
 
+// The edge to ask for; the desktop mapping, changed in VR (see XR_STILL_MS).
+function wantedTextureEdge(priority) {
+  if (!xrMode?.active) return textureEdgeForPriority(priority);
+  if (!xrTexStill) return Math.min(textureEdgeForPriority(priority), XR_MOVING_TEX_EDGE);
+  if (priority <= 3) return Math.max(textureEdgeForPriority(priority), XR_STILL_TEX_EDGE);
+  return textureEdgeForPriority(priority - 2);
+}
+
+// Called every VR frame with the avatar's feet. Movement (walking, flying, a teleport, a vehicle)
+// restarts the wait; once it has lasted, a cull pass is asked for at once so the visible surfaces
+// re-request their textures at the sharp edge instead of waiting for the next scheduled pass.
+function updateXrTextureStill(feet) {
+  const now = performance.now();
+  const elapsed = (now - _xrLastFeetAt) / 1000;
+  const moved = _xrLastFeetAt > 0 && elapsed > 0 && feet.distanceTo(_xrLastFeet) / elapsed > XR_STILL_SPEED;
+  _xrLastFeet.copy(feet);
+  _xrLastFeetAt = now;
+  if (moved || !xrStillSince) { xrStillSince = now; xrTexStill = false; return; }
+  if (!xrTexStill && now - xrStillSince >= XR_STILL_MS) {
+    xrTexStill = true;
+    requestLodRefresh();
+  }
+}
+
 function loadTexture(textureId, onReady, priority = 9) {
   if (!textureId || textureId === '00000000-0000-0000-0000-000000000000') return null;
-  const wantEdge = textureEdgeForPriority(priority);
+  const wantEdge = wantedTextureEdge(priority);
   let tex = textureCache.get(textureId);
   if (tex && tex.userData.ready) {
     texCacheHits++;
@@ -13353,6 +13394,7 @@ function animate(rafStamp, xrFrame) {
       // The headset is the camera: stand it on the avatar's feet and don't draw our own body around it.
       _xrFeet.copy(selfDisplayPos).y -= AVATAR_HALF_HEIGHT;
       xrMode.placeCamera(_xrFeet);
+      updateXrTextureStill(_xrFeet);
       selfAvatarMesh.visible = false;
       selfNameSprite.visible = false;
     } else {
@@ -13607,6 +13649,9 @@ const xrApp = {
       DRAW_DISTANCE = XR_MIN_DRAW_DISTANCE;                        // the slider setting is not touched
       send({ type: 'set_draw_distance', meters: DRAW_DISTANCE });  // or nothing further out is streamed
     }
+    xrTexStill = false;            // sharpen only after the first still second in the headset
+    xrStillSince = 0;
+    _xrLastFeetAt = 0;
     requestLodRefresh();
     for (const card of document.querySelectorAll('#script-dialogs > div')) xrMode.dialog(card);
   },
@@ -13625,6 +13670,7 @@ const xrApp = {
       xrSaved = null;
     }
     smoothLookInit = false;
+    xrTexStill = false;
     requestLodRefresh();
   },
 };

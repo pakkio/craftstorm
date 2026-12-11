@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.5 (2026-12-11) - worn rigged mesh applies its joint position overrides (Bento face / fingers)';
+const APP_BUILD = 'v2.4.6 (2026-12-11) - craftAnimSkip() diagnostic: freeze face/finger animation';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -8006,9 +8006,23 @@ function findAnimTargetForLid(lid, fullId) {
 const _blendQ = new THREE.Quaternion();
 const _blendP = new THREE.Vector3();
 
+// Diagnostic: craftAnimSkip('face'|'hand'|'bento'|'') leaves those joint
+// groups at rest instead of animating them (bento = face + fingers).
+let animSkipRe = null;
+window.craftAnimSkip = (what = 'bento') => {
+  const re = { face: /^mFace/, hand: /^mHand/, bento: /^m(Face|Hand)/ }[what] || null;
+  animSkipRe = re;
+  if (re) for (const av of [selfAvatarMesh, ...avatarMeshByFullId.values()]) {
+    if (!av) continue;
+    for (const [name, b] of av.userData.bones || []) if (re.test(name)) b.quaternion.identity();
+  }
+  return re ? `animations off for ${what} joints` : 'all joints animate';
+};
+
 function applyTargetToBones(target, bones, nowMs, positions) {
   let played = false;
   for (const joint of target.union || []) {
+    if (animSkipRe && animSkipRe.test(joint)) continue;
     const contributors = jointContributors(target, joint, nowMs);
     if (!contributors.length) continue;
     const bone = bones.get(joint);

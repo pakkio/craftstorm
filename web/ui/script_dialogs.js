@@ -69,6 +69,44 @@ export function createScriptDialogs({ send, notify = () => {}, doc = document, o
     return b;
   }
 
+  // An exhibit sheet (/mostra/<name>.html on this viewer's own host) opens at once as a
+  // side panel with its own vertical scroll. The frame loads the same-origin path with
+  // scripts disabled; any other address still gets the "Open page" card below.
+  let sheet = null;
+  function sheetPath(url) {
+    try {
+      const u = new URL(url);
+      if (u.hostname !== doc.location?.hostname) return null;
+      return /^\/mostra\/[\w-]+\.html$/.test(u.pathname) ? u.pathname : null;
+    } catch { return null; }
+  }
+  function showSheet(title, path) {
+    sheet?.remove();
+    const el = doc.createElement('div');
+    sheet = el;
+    Object.assign(el.style, { position: 'fixed', top: '70px', right: '16px', bottom: '70px', width: 'min(92vw, 420px)',
+      zIndex: '100002', display: 'flex', flexDirection: 'column', borderRadius: '10px', overflow: 'hidden',
+      background: '#141820', color: '#e8eef8', font: '14px system-ui, sans-serif', boxShadow: '0 6px 24px rgba(0,0,0,0.5)' });
+    const bar = doc.createElement('div');
+    Object.assign(bar.style, { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', background: '#232a38' });
+    const h = doc.createElement('div');
+    h.textContent = title;
+    h.style.fontWeight = '600';
+    const x = doc.createElement('button');
+    x.textContent = 'Close';
+    Object.assign(x.style, { padding: '4px 10px', borderRadius: '6px', border: '0', cursor: 'pointer', background: '#3a4150', color: '#fff' });
+    x.addEventListener('click', () => el.remove());
+    bar.appendChild(h);
+    bar.appendChild(x);
+    const frame = doc.createElement('iframe');
+    frame.setAttribute('sandbox', '');
+    frame.src = path;
+    Object.assign(frame.style, { flex: '1', width: '100%', border: '0' });
+    el.appendChild(bar);
+    el.appendChild(frame);
+    doc.body.appendChild(el);
+  }
+
   return {
     // llDialog / llTextBox
     scriptDialog(msg) {
@@ -109,6 +147,8 @@ export function createScriptDialogs({ send, notify = () => {}, doc = document, o
     // llLoadURL
     loadUrl(msg) {
       if (!msg.url || !/^https?:\/\//i.test(msg.url)) return null;
+      const path = sheetPath(msg.url);
+      if (path) { showSheet(msg.message || msg.name || 'Scheda', path); return null; }
       openUrlCards.get(msg.url)?.remove();
       const { el, close } = card(msg.name || 'Object', [msg.message || 'Open this page?', msg.url], 60000);
       openUrlCards.set(msg.url, el);

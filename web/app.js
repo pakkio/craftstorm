@@ -31,6 +31,7 @@ import { slAffineToThree } from './assets/anim_frame.js';
 import { createStaticBatcher } from './assets/static_batch.js';
 import { createHeightRecorder } from './assets/height_recorder.js';
 import { createMediaLayer } from './ui/media.js';
+import { createXRMode } from './scene/xr_mode.js';
 
 // Bump this string on every real edit -- lets us confirm from the console
 // whether a loaded page is actually running the latest app.js or a stale
@@ -38,7 +39,7 @@ import { createMediaLayer } from './ui/media.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.3 (2026-10-23) - login screen shows a random landscape photo; viewer frame is 3px';
+const APP_BUILD = 'v2.4.8 (2026-12-11) - Bakes-on-Mesh faces use the wearer bake (NPC heads no longer show your face)';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -138,6 +139,31 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;   // replaced by SCENE_EXPOSURE once the HUD block below runs
 wrap.appendChild(renderer.domElement);
+// VR (scene/xr_mode.js), created at the end of this file. While a headset session runs the picture is
+// lighter (no shadows, shorter draw distance, fewer triangles) unless the page was opened with ?xrfull=1.
+let xrMode = null;
+let xrRay = null;          // the controller ray that picks instead of the mouse
+let xrSaved = null;        // settings to put back when VR ends
+const XR_FULL = /[?&]xrfull=1/.test(location.search);
+const XR_MIN_DRAW_DISTANCE = 96;
+const XR_TRI_BUDGET = 0.5e6;
+// VR textures sharpen when you stand still. While the avatar moves they load (and stay) at no more
+// than XR_MOVING_TEX_EDGE: fewer decodes and GPU uploads, which a headset feels as dropped frames,
+// and nothing is in view long enough to see the detail. After XR_STILL_MS without moving, the
+// upgrades run, and the sharp radius reaches one distance band further than on the desktop (in a
+// headset everything is seen from closer up). ?xrTexEdge=<px> sets the edge for the
+// nearest surfaces (default 2048); the bridge serves it only if started with CRAFTSTORM_TEXTURE_SIZE at least that big.
+const XR_MOVING_TEX_EDGE = 256;
+const XR_STILL_MS = 1000;
+const XR_STILL_SPEED = 0.3;      // m/s: slower than this counts as standing still (sway, settling)
+const XR_STILL_TEX_EDGE = (() => {
+  const v = parseInt(new URLSearchParams(location.search).get('xrTexEdge'), 10);
+  return Number.isFinite(v) && v >= 128 ? Math.min(4096, v) : 2048;
+})();
+let xrTexStill = false;          // true once the VR wearer has stood still for XR_STILL_MS
+let xrStillSince = 0;
+const _xrLastFeet = new THREE.Vector3();
+let _xrLastFeetAt = 0;
 // GPU wall-time, disjoint from the CPU milliseconds around renderer.render
 // (see assets/gpu_timer.js): unsupported contexts degrade to nulls and cost
 // nothing. Created here so every later frame can bracket the draw.
@@ -145,6 +171,7 @@ let gpuTimer = null;
 try { gpuTimer = createGPUTimer(renderer.getContext()); } catch { gpuTimer = null; }
 
 window.addEventListener('resize', () => {
+  if (xrMode?.active) return;      // the headset owns the picture size
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
@@ -180,7 +207,7 @@ function applyResolutionChoice() {
   renderer.setSize(window.innerWidth, window.innerHeight, false);
 }
 function updateRenderScale(dt, frameMs) {
-  if (fixedPixelRatio() != null || perfProbeRunning) return;
+  if (fixedPixelRatio() != null || perfProbeRunning || xrMode?.active) return;
   renderScaleCooldown -= dt;
   // Huge hitch (>500ms: the 4000ms freezes): the gradual -0.1 step would need
   // dozens of bad frames to reach the floor. Snap straight to the floor now
@@ -1474,9 +1501,33 @@ function meshTexturePriority(mesh) {
 // Distance-graded texture resolution lives in assets/texture_lod.js so tests
 // can import the pure mapping without booting the whole scene.
 
+// The edge to ask for; the desktop mapping, changed in VR (see XR_STILL_MS).
+function wantedTextureEdge(priority) {
+  if (!xrMode?.active) return textureEdgeForPriority(priority);
+  if (!xrTexStill) return Math.min(textureEdgeForPriority(priority), XR_MOVING_TEX_EDGE);
+  if (priority <= 3) return Math.max(textureEdgeForPriority(priority), XR_STILL_TEX_EDGE);
+  return textureEdgeForPriority(priority - 2);
+}
+
+// Called every VR frame with the avatar's feet. Movement (walking, flying, a teleport, a vehicle)
+// restarts the wait; once it has lasted, a cull pass is asked for at once so the visible surfaces
+// re-request their textures at the sharp edge instead of waiting for the next scheduled pass.
+function updateXrTextureStill(feet) {
+  const now = performance.now();
+  const elapsed = (now - _xrLastFeetAt) / 1000;
+  const moved = _xrLastFeetAt > 0 && elapsed > 0 && feet.distanceTo(_xrLastFeet) / elapsed > XR_STILL_SPEED;
+  _xrLastFeet.copy(feet);
+  _xrLastFeetAt = now;
+  if (moved || !xrStillSince) { xrStillSince = now; xrTexStill = false; return; }
+  if (!xrTexStill && now - xrStillSince >= XR_STILL_MS) {
+    xrTexStill = true;
+    requestLodRefresh();
+  }
+}
+
 function loadTexture(textureId, onReady, priority = 9) {
   if (!textureId || textureId === '00000000-0000-0000-0000-000000000000') return null;
-  const wantEdge = textureEdgeForPriority(priority);
+  const wantEdge = wantedTextureEdge(priority);
   let tex = textureCache.get(textureId);
   if (tex && tex.userData.ready) {
     texCacheHits++;
@@ -2346,6 +2397,7 @@ function buildBoneHierarchy(skeletonData) {
     // Scale swaps axes with the frame but never changes sign: it is a size,
     // not a direction.
     if (j.scale) bone.scale.set(j.scale[0], j.scale[2], j.scale[1]);
+    bone.userData.restPos = bone.position.clone();   // joint overrides revert to this
     byName.set(name, bone);
   }
   let root = null;
@@ -2911,7 +2963,10 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
     function makeSkinned(geo, mat) {
       const bones = geo.userData.jointNames.map((n) => byName.get(n));
       const mesh = new THREE.SkinnedMesh(geo, mat);
-      mesh.castShadow = true; mesh.receiveShadow = true;
+      // Casts onto the ground but takes no shadow itself: the shadow map is redrawn
+      // every SHADOW_UPDATE_EVERY frames, so while moving the body was shaded by its
+      // own shadow from a frame ago and the head and shoulders flashed dark.
+      mesh.castShadow = true; mesh.receiveShadow = false;
       // three.js freezes a skinned mesh's culling sphere from the bind pose,
       // so once the bones move away from it (walk, fly, sit, scaled shape) the
       // body gets frustum-culled while it is plainly on screen -- the avatar
@@ -3973,6 +4028,52 @@ window.craftRezPoint = () => {
   dir.normalize().multiplyScalar(2);
   return threeToSim(playerPos.clone().add(dir)).map(v => +v.toFixed(2));
 };
+// Diagnostic: per-face material state of everything an avatar wears, one line
+// per face (copied to the clipboard). craftFaces('syra').
+window.craftFaces = (who = '') => {
+  const q = String(who).toLowerCase();
+  let avLid = null;
+  for (const [lid, rec] of avatarNameSprites) {
+    if ((rec.name || '').toLowerCase().includes(q)) { avLid = lid; break; }
+  }
+  if (avLid == null) return `no avatar named like "${who}"`;
+  const wornBy = (lid) => {
+    for (let id = lid, d = 0; d < 8 && id; d++) {
+      const st = objectState.get(id);
+      if (!st) return false;
+      if (st.parentId === avLid) return true;
+      id = st.parentId;
+    }
+    return false;
+  };
+  const lines = [];
+  for (const [lid, m] of objectMeshes) {
+    if (!wornBy(lid)) continue;
+    const st = objectState.get(lid);
+    const props = st.fullId ? objectPropertiesCache.get(st.fullId) : null;
+    const name = st.name || props?.name || '';
+    const sm = m.userData._riggedMesh;
+    const draw = sm || m;
+    const mats = Array.isArray(draw.material) ? draw.material : [draw.material];
+    const cols = m.userData._faceColors || [];
+    const tids = st.textureIds || [st.textureId];
+    mats.forEach((mt, i) => {
+      if (!mt) return;
+      const t = mt.map && mt.map.userData ? mt.map.userData : {};
+      lines.push([lid, name, sm ? 'rig' : 'static', `f${i}`,
+        (tids[i] || tids[0] || '-').slice(0, 8),
+        `col=${(cols[i] || cols[0] || [1, 1, 1, 1]).join(',')}`,
+        `vis=${mt.visible ? 1 : 0}`, `tr=${mt.transparent ? 1 : 0}`, `op=${mt.opacity}`,
+        `at=${mt.alphaTest}`, `dw=${mt.depthWrite ? 1 : 0}`,
+        `tex=${t.ready ? (t.opaque ? 'jpg' : t.alphaMask ? 'mask' : 'png') : 'none'}${t.invisible ? ',inv' : ''}`,
+      ].join(' '));
+    });
+  }
+  const out = lines.join('\n');
+  copyText(out);
+  return `${lines.length} faces (copied to clipboard)\n` + out;
+};
+
 window.craftInspect = (id) => {
   const lid = id ?? selectedLocalId;
   const st = objectState.get(lid);
@@ -5199,7 +5300,7 @@ function buildRiggedSkinnedMesh(geo, mats, meshData, avatarMesh) {
   sm.bind(new THREE.Skeleton(boneList, inverses), new THREE.Matrix4());
   sm.frustumCulled = false;   // its bounds live wherever the bones are, not at the placeholder
   sm.castShadow = true;
-  sm.receiveShadow = true;
+  sm.receiveShadow = false;   // see makeSkinned: self-shadow lags the pose and flashes
   // THREE.SkinnedMesh computes a bounding sphere from the *current* pose and
   // then caches it forever, so on a walking avatar it goes stale within a
   // frame and the raycaster starts rejecting the mesh before it ever runs
@@ -5212,7 +5313,80 @@ function buildRiggedSkinnedMesh(geo, mats, meshData, avatarMesh) {
   // applies the skin), so accuracy comes from there, not from this.
   sm.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 6);
   sm.boundingBox = null;
+  sm.userData.jointOverrides = jointOverridesFor(skin, bones);
   return sm;
+}
+
+// Joint position overrides (LLVOAvatar::addAttachmentOverridesForObject). A
+// mesh uploaded with "include joint positions" carries the skeleton it was
+// built on in alt_inverse_bind_matrix, and indra moves the wearer's joints to
+// those positions (the matrix translation, parent-local, SL frame) while it is
+// worn. Mesh heads and hands rely on it for the Bento face and finger bones:
+// left on the stock rest positions, lips, teeth, tongue and fingernails land
+// centimetres off -- the mouth's inner faces show through the chin and nails
+// float loose around the hand. mPelvis is left alone: avatar height and
+// hover are placed elsewhere and an override there would lift the whole body.
+function jointOverridesFor(skin, bones) {
+  const alt = skin.altInverseBindMatrix;
+  if (!Array.isArray(alt) || alt.length !== skin.jointNames.length) return null;
+  const out = [];
+  skin.jointNames.forEach((name, i) => {
+    const b = bones.get(name);
+    const m = alt[i];
+    if (!b || name === 'mPelvis' || !m || m.length !== 16 || !b.userData.restPos) return;
+    const pos = new THREE.Vector3(m[12], m[14], -m[13]);   // SL -> three axes
+    if (!pos.toArray().every(Number.isFinite)) return;
+    out.push({ bone: b, pos });
+  });
+  return out.length ? out : null;
+}
+
+// Every avatar wearing at least one overriding mesh. Re-evaluated when a
+// rigged mesh is built and on the periodic outfit check, so a detached head
+// or hands hands the joints back to the stock skeleton.
+const jointOverrideAvatars = new Set();
+
+function inScene(obj) {
+  for (let o = obj; o; o = o.parent) if (o === scene) return true;
+  return false;
+}
+
+function applyJointOverrides(avatarMesh) {
+  const ud = avatarMesh.userData;
+  if (!ud.bones) return;
+  const touched = ud._overriddenBones || new Set();
+  for (const b of touched) b.position.copy(b.userData.restPos);
+  touched.clear();
+  const live = new Set();
+  for (const sm of ud._overrideMeshes || []) {
+    if (!inScene(sm) || !sm.userData.jointOverrides) continue;
+    live.add(sm);
+    // Later-built meshes win a shared joint (indra: most recent attachment).
+    for (const { bone, pos } of sm.userData.jointOverrides) {
+      if (ud.bones.get(bone.name) !== bone) continue;   // rig rebuilt since
+      bone.position.copy(pos);
+      touched.add(bone);
+    }
+  }
+  ud._overrideMeshes = live;
+  ud._overriddenBones = touched;
+  if (live.size) jointOverrideAvatars.add(avatarMesh);
+  else jointOverrideAvatars.delete(avatarMesh);
+}
+
+function registerJointOverrides(avatarMesh, sm) {
+  if (!sm.userData.jointOverrides) return;
+  const ud = avatarMesh.userData;
+  if (!ud._overrideMeshes) ud._overrideMeshes = new Set();
+  ud._overrideMeshes.add(sm);
+  applyJointOverrides(avatarMesh);
+}
+
+function syncJointOverrides() {
+  for (const av of jointOverrideAvatars) {
+    if (!inScene(av)) { jointOverrideAvatars.delete(av); continue; }
+    applyJointOverrides(av);
+  }
 }
 
 // Zero-vertex stand-in for the object mesh itself while a skinned child does
@@ -5234,7 +5408,7 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
     const tid = textureIds[faceIdx] || textureIds[0];
     return makePrimMaterial(tid, null, priority, 'mesh',
                             faceColors[faceIdx] || faceColors[0],
-                            faceXf[faceIdx] || faceXf[0]);
+                            faceXf[faceIdx] || faceXf[0], targetMesh.userData._localId);
   });
   const old = targetMesh.userData._riggedMesh;
   if (old) {
@@ -5268,6 +5442,7 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
     targetMesh.material = mats;
     targetMesh.add(sm);
     targetMesh.userData._riggedMesh = sm;
+    registerJointOverrides(host, sm);
   } else {
     targetMesh.material = mats.length === 1 ? mats[0] : mats;
     const buildToken = Symbol('mesh-build');
@@ -5711,8 +5886,9 @@ function cloneWithTexXform(sharedTex, xf) {
 // bare shoulders -- while the desktop viewer swaps the avatar's baked texture
 // in. Done here by substituting the bake id when the face's material is made,
 // and re-pointing already-made materials when the bake arrives.
-// Limitation: materials are shared by texture id, so every avatar's BoM faces
-// show the *self* bake; other avatars' BoM parts need a per-wearer material.
+// BoM materials are keyed per wearer (bomWearerOf), so an NPC's mesh head
+// shows the NPC's own bake -- with one shared material every avatar's head
+// showed *our* face, which is why Syra's mouth was a patchwork of colours.
 const BOM_PLACEHOLDERS = new Map([
   ['5a9f4a74-30f2-821c-b88d-70499d3e7183', 'head'],
   ['ae2de45c-d252-50b8-5c6e-19f39ce79317', 'upper'],
@@ -5722,9 +5898,23 @@ const BOM_PLACEHOLDERS = new Map([
   ['09aac1fb-6bce-0bee-7d44-caac6dbb6c63', 'hair'],
 ]);
 function selfBakeId(slot) {
-  const m = avatarTexByFullId.get('self');
+  return bakeIdFor('self', slot);
+}
+// wearer: 'self' or an avatar's full UUID (see bomWearerOf).
+function bakeIdFor(wearer, slot) {
+  const m = avatarTexByFullId.get(wearer);
   const id = m && m[slot];
   return id && id !== '00000000-0000-0000-0000-000000000000' ? id : null;
+}
+// Who wears the prim localId (worn directly, or a linked child of a worn
+// root): 'self', another avatar's full UUID, or 'self' when unknown -- the
+// old behaviour, so nothing regresses for prims whose wearer we can't see.
+// parentId is passed for a prim that is not in objectState yet.
+function bomWearerOf(localId, parentId) {
+  let p = parentId ?? objectState.get(localId)?.parentId;
+  if (p && !isAvatarLocalId(p)) p = objectState.get(p)?.parentId;
+  if (!p || !isAvatarLocalId(p) || p === selfLocalId) return 'self';
+  return objectState.get(p)?.fullId || 'self';
 }
 // A mesh body hides the system body under it with an alpha layer. The
 // desktop viewer composites that alpha itself for its own avatar, but the
@@ -5733,30 +5923,47 @@ function selfBakeId(slot) {
 // jacket's shoulders). Do what the alpha layer does: once any mesh face uses
 // the Bakes-on-Mesh placeholder for head/upper/lower, hide that system part.
 const BOM_SYSTEM_PART = { head: 'headMat', upper: 'upperMat', lower: 'lowerMat' };
-// Does one of OUR attachments (or a linked child of one) put this Bakes-on-Mesh
-// placeholder on a face? primMaterialKeysByTex cannot answer that: it lists
-// every material ever built on the texture, for any prim in the region and
-// including prims long since gone, so one far-off BOM outfit (or another
-// avatar's) used to hide our own body for good.
-function selfWearsPlaceholder(placeholder) {
-  if (!selfLocalId) return false;
-  const roots = new Set([selfLocalId]);
-  for (const [lid, st] of objectState) if (st.parentId === selfLocalId && !st.isAvatar) roots.add(lid);
-  for (const [lid, st] of objectState) {
-    if (st.isAvatar || !roots.has(st.parentId)) continue;
-    if (st.textureId === placeholder || (st.textureIds && st.textureIds.includes(placeholder))) return true;
+// Which Bakes-on-Mesh placeholders each avatar wears (on an attachment or a
+// linked child of one): avatar localId -> Set of placeholder ids.
+// primMaterialKeysByTex cannot answer that: it lists every material ever built
+// on the texture, for any prim in the region and including prims long since
+// gone, so one far-off BOM outfit used to hide our own body for good.
+function wornBomPlaceholders() {
+  const wearerOfRoot = new Map();
+  for (const [lid, st] of objectState) if (!st.isAvatar && isAvatarLocalId(st.parentId)) wearerOfRoot.set(lid, st.parentId);
+  const worn = new Map();
+  for (const st of objectState.values()) {
+    if (st.isAvatar) continue;
+    const wearer = isAvatarLocalId(st.parentId) ? st.parentId : wearerOfRoot.get(st.parentId);
+    if (!wearer) continue;
+    for (const id of [st.textureId, ...(st.textureIds || [])]) {
+      if (!BOM_PLACEHOLDERS.has(id)) continue;
+      if (!worn.has(wearer)) worn.set(wearer, new Set());
+      worn.get(wearer).add(id);
+    }
   }
-  return false;
+  return worn;
+}
+function selfWearsPlaceholder(placeholder) {
+  return !!selfLocalId && !!wornBomPlaceholders().get(selfLocalId)?.has(placeholder);
 }
 let _bomCheckAt = 0;
 function hideSystemPartsForBom() {
-  const ud = selfAvatarMesh && selfAvatarMesh.userData;
-  if (!ud || !ud.isRealAvatar) return;
   _bomCheckAt = performance.now();
+  const worn = wornBomPlaceholders();
+  hideAvatarSystemParts(selfAvatarMesh, worn.get(selfLocalId));
+  // Everyone else too (NPCs included), or their system body is drawn under their mesh body.
+  for (const [lid, st] of objectState) {
+    if (st.isAvatar && lid !== selfLocalId) hideAvatarSystemParts(avatarMeshForLocalId(lid), worn.get(lid));
+  }
+}
+function hideAvatarSystemParts(avatarMesh, worn) {
+  const ud = avatarMesh && avatarMesh.userData;
+  if (!ud || !ud.isRealAvatar) return;
   for (const [placeholder, slot] of BOM_PLACEHOLDERS) {
     const matName = BOM_SYSTEM_PART[slot];
     if (!matName || !ud[matName]) continue;
-    const show = !selfWearsPlaceholder(placeholder);
+    const show = !worn?.has(placeholder);
     if (ud[matName].visible !== show) { ud[matName].visible = show; ud[matName].needsUpdate = true; }
   }
   // The stand-in hair and eyes belong to the system head: follow it, but only
@@ -5776,12 +5983,13 @@ function hideSystemPartsForBom() {
 function refreshBomMaterials() {
   hideSystemPartsForBom();
   for (const [placeholder, slot] of BOM_PLACEHOLDERS) {
-    const bakeId = selfBakeId(slot);
     const keys = primMaterialKeysByTex.get(placeholder);
-    if (!bakeId || !keys) continue;
+    if (!keys) continue;
     for (const key of keys) {
       const mat = primMaterialCache.get(key);
       if (!mat) continue;
+      const bakeId = bakeIdFor(mat.userData.bomWearer || 'self', slot);
+      if (!bakeId || mat.map?.userData?.texId === bakeId) continue;
       loadTexture(bakeId, (ready) => {
         applyTextureAlpha(mat, ready, mat.opacity);
         mat.map = ready;
@@ -5792,11 +6000,13 @@ function refreshBomMaterials() {
   }
 }
 
-function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, faceColor, texXform) {
+function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, faceColor, texXform,
+                          ownerLid, ownerParentId) {
   const tid = faceTextureId || defaultTextureId;
   // The texture actually fetched: the wearer's bake for a Bakes-on-Mesh face.
   const bomSlot = tid ? BOM_PLACEHOLDERS.get(tid) : null;
-  const loadId = bomSlot ? selfBakeId(bomSlot) : tid;
+  const bomWearer = bomSlot ? bomWearerOf(ownerLid, ownerParentId) : null;
+  const loadId = bomSlot ? bakeIdFor(bomWearer, bomSlot) : tid;
   if (bomSlot) queueMicrotask(hideSystemPartsForBom);   // after the key is registered below
   // A prim's own RGBA from the TextureEntry. Alpha here is where object-level
   // transparency lives -- a veil is usually an opaque texture on a face whose
@@ -5807,7 +6017,8 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
   const colKey = col ? `|${col.map(v => v.toFixed(3)).join(',')}` : '';
   const xf = (texXform && texXform.length === 5 && texXformKey(texXform)) ? texXform : null;
   const key = (tid ? `t:${tid}` : `c:${untexturedPrimColor(shape).toString(16)}`)
-              + colKey + texXformKey(texXform);
+              + colKey + texXformKey(texXform)
+              + (bomWearer && bomWearer !== 'self' ? `|w:${bomWearer}` : '');
   const cached = primMaterialCache.get(key);
   if (cached) {
     // Re-assert priority so a shared material still gets its texture bumped up
@@ -5848,6 +6059,7 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
     mat.depthWrite = false;   // translucent surfaces must not occlude each other
   }
   mat.userData.shared = true;  // dispose-guards must never free this
+  if (bomWearer) mat.userData.bomWearer = bomWearer;
   primMaterialCache.set(key, mat);
   if (tid) {
     let keys = primMaterialKeysByTex.get(tid);
@@ -5896,12 +6108,12 @@ function refreshFaceColors(mesh, msg, shape, priority) {
   const faceXf = msg.faceTexTransforms || [];
   if (!Array.isArray(mesh.material)) {
     mesh.material = makePrimMaterial(ids[0] || msg.textureId, null, priority, shape,
-                                     faceColors[0], faceXf[0]);
+                                     faceColors[0], faceXf[0], msg.localId, msg.parentId);
   } else {
     mesh.material.forEach((m, i) => {
       mesh.material[i] = makePrimMaterial(ids[i] || ids[0], null, priority, shape,
                                           faceColors[i] || faceColors[0],
-                                          faceXf[i] || faceXf[0]);
+                                          faceXf[i] || faceXf[0], msg.localId, msg.parentId);
     });
   }
   return true;
@@ -6373,7 +6585,8 @@ function fitVolumeMaterials(mesh) {
   let uniform = true;
   for (let i = 1; i < count; i++) if (keyOf(i) !== first) { uniform = false; break; }
   const make = (i) => makePrimMaterial(texIds[i] || texIds[0], null, priority, shape,
-                                       faceColors[i] || faceColors[0], faceXf[i] || faceXf[0]);
+                                       faceColors[i] || faceColors[0], faceXf[i] || faceXf[0],
+                                       mesh.userData._localId);
   if (uniform) {
     if (Array.isArray(mesh.material)) mesh.material = make(0);
   } else {
@@ -6753,10 +6966,11 @@ function upsertObject(msg) {
       if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1)) {
         materials = [0, 1, 2, 3, 4, 5].map(i =>
           makePrimMaterial(texIds[i] || texIds[0] || msg.textureId, null, priority, shape,
-                           faceColors[i] || faceColors[0], faceXf[i] || faceXf[0]));
+                           faceColors[i] || faceColors[0], faceXf[i] || faceXf[0],
+                           msg.localId, msg.parentId));
       } else {
         materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
-                                     faceColors[0], faceXf[0]);
+                                     faceColors[0], faceXf[0], msg.localId, msg.parentId);
       }
       const useVol = wantsVolume(msg.volumeParams, shape, texIds, faceColors);
       const volAsync = useVol
@@ -6871,7 +7085,8 @@ function upsertObject(msg) {
         // Materials are shared and immutable now, so a texture change means
         // moving to the group that already owns that material.
         const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
-                                     (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0]);
+                                     (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0],
+                                     msg.localId, msg.parentId);
         const nextKey = instanceKeyFor(msg, shape, mat);
         if (nextKey && nextKey !== mesh.userData._instanceKey) {
           assignInstance(msg.localId, nextKey, shape, mat);
@@ -6896,7 +7111,8 @@ function upsertObject(msg) {
           const curTid = m && m.map && m.map.userData ? m.map.userData.texId : null;
           if (curTid === tid) return;
           nextMats[i] = makePrimMaterial(tid, null, priority, shape,
-                                         faceCols[i] || faceCols[0], faceXf2[i] || faceXf2[0]);
+                                         faceCols[i] || faceCols[0], faceXf2[i] || faceXf2[0],
+                                         msg.localId, msg.parentId);
           swapped = true;
         });
         if (swapped) mesh.material = nextMats;
@@ -6907,7 +7123,8 @@ function upsertObject(msg) {
             ? mesh.material.map.userData.texId : null;
           if (curTid !== tid) {
             mesh.material = makePrimMaterial(tid, null, priority, shape,
-              (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0]);
+              (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0],
+              msg.localId, msg.parentId);
           }
         }
       }
@@ -7152,6 +7369,8 @@ function applyAvatarTextures(msg) {
   // no other way to know its own agent UUID client-side), so mirror it there too.
   if (msg.isSelf) avatarTexByFullId.set('self', msg);
   const mesh = msg.isSelf ? selfAvatarMesh : avatarMeshByFullId.get(msg.avatarId);
+  // Their mesh head/body BoM faces wait on this bake (bomWearerOf).
+  if (!msg.isSelf) refreshBomMaterials();
   if (!mesh) return;
   // A pooled guest has no outfit on the grid, so its server bake is bare skin.
   // Applying it replaced the clothing this client bakes locally, which is why
@@ -7860,9 +8079,23 @@ function findAnimTargetForLid(lid, fullId) {
 const _blendQ = new THREE.Quaternion();
 const _blendP = new THREE.Vector3();
 
+// Diagnostic: craftAnimSkip('face'|'hand'|'bento'|'') leaves those joint
+// groups at rest instead of animating them (bento = face + fingers).
+let animSkipRe = null;
+window.craftAnimSkip = (what = 'bento') => {
+  const re = { face: /^mFace/, hand: /^mHand/, bento: /^m(Face|Hand)/ }[what] || null;
+  animSkipRe = re;
+  if (re) for (const av of [selfAvatarMesh, ...avatarMeshByFullId.values()]) {
+    if (!av) continue;
+    for (const [name, b] of av.userData.bones || []) if (re.test(name)) b.quaternion.identity();
+  }
+  return re ? `animations off for ${what} joints` : 'all joints animate';
+};
+
 function applyTargetToBones(target, bones, nowMs, positions) {
   let played = false;
   for (const joint of target.union || []) {
+    if (animSkipRe && animSkipRe.test(joint)) continue;
     const contributors = jointContributors(target, joint, nowMs);
     if (!contributors.length) continue;
     const bone = bones.get(joint);
@@ -8259,7 +8492,7 @@ function remountAnimRig(mesh, meshData) {
   sm.boundingSphere = new THREE.Sphere(bs.center.clone(), bs.radius + 1);
   sm.boundingBox = null;
   sm.castShadow = true;
-  sm.receiveShadow = true;
+  sm.receiveShadow = false;   // see makeSkinned: self-shadow lags the pose and flashes
   disposeGeometry(mesh.geometry);
   mesh.geometry = emptyGeometry();
   mesh.add(sm);
@@ -8716,10 +8949,10 @@ function handleBridgeMessage(msg) {
       currentParcelName = msg.name || '';
       refreshAudioPanel();
       break;
-    case 'load_url': scriptDialogs().loadUrl(msg); break;
-    case 'script_dialog': scriptDialogs().scriptDialog(msg); break;
-    case 'script_question': scriptDialogs().scriptQuestion(msg); break;
-    case 'alert': scriptDialogs().alert(msg); break;
+    case 'load_url': xrMode?.dialog(scriptDialogs().loadUrl(msg)); break;
+    case 'script_dialog': xrMode?.dialog(scriptDialogs().scriptDialog(msg)); break;
+    case 'script_question': xrMode?.dialog(scriptDialogs().scriptQuestion(msg)); break;
+    case 'alert': xrMode?.dialog(scriptDialogs().alert(msg)); break;
     case 'chat': {
       const dName = (msg.sourceId && displayNames.get(msg.sourceId)) || msg.from;
       addChatLine(dName, msg.message);
@@ -10093,6 +10326,9 @@ const CTRL_UP_POS = 0x10, CTRL_UP_NEG = 0x20;
 // indra/llcommon/indra_constants.h AGENT_CONTROL_FAST_AT/FLY -- FAST_AT is a
 // modifier bit sent alongside AT_POS/AT_NEG (not a separate fast-backward flag).
 const CTRL_FAST_AT = 0x400, CTRL_FLY = 0x2000;
+// VR slow gear: a nudge marked with FAST_LEFT. The CraftSim sim moves at half speed for that pair;
+// any other sim moves at its normal speed.
+const CTRL_NUDGE_AT_POS = 0x80000, CTRL_NUDGE_AT_NEG = 0x100000, CTRL_FAST_LEFT = 0x800;
 // Keyboard turning, as the desktop viewer does it: 90 deg/s
 // (llagent.cpp YAW_RATE), ramping in from 5% over the first 0.25s a key is
 // held (LLFloaterMove::getYawRate) so a tap is a small, precise nudge.
@@ -10109,9 +10345,13 @@ const keyState = { w: false, a: false, s: false, d: false, space: false, shift: 
 const mouseState = { left: false, right: false };
 let flying = false;
 let yawEuler = 0, pitchEuler = 0;
-// Boom-camera pitch limit, just shy of straight up/down so lookAt never
-// degenerates at the pole.
-const MAX_PITCH = 89 * Math.PI / 180;
+// View tilt: straight up to straight down (180 degrees), never over the pole,
+// where the view would flip.
+const MAX_PITCH = Math.PI / 2;
+const clampPitch = (p) => Math.max(-MAX_PITCH, Math.min(MAX_PITCH, p));
+// Looking up, the camera stops sinking here and only turns: further down it
+// would hit the floor and end up inside our own avatar, hiding the sky.
+const MAX_BOOM_UP = 0.35;
 // Damped camera anchor (see the lookTarget smoothing at the camera block).
 const smoothLook = new THREE.Vector3(0, 20, 0);
 let smoothLookInit = false;
@@ -10218,7 +10458,8 @@ function tpSurfaceHits(raycaster, includeObjects) {
   return best;
 }
 function computeTpTarget(aim, includeObjects, maxDist = Infinity) {
-  tpRaycaster.setFromCamera(aim, camera);
+  if (aim.origin) tpRaycaster.set(aim.origin, aim.direction);   // a VR controller's ray
+  else tpRaycaster.setFromCamera(aim, camera);
   tpRaycaster.far = maxDist;
   const best = tpSurfaceHits(tpRaycaster, includeObjects);
   if (!best) return null;
@@ -10574,9 +10815,10 @@ window.addEventListener('mouseup', (e) => {
           const mat = Array.isArray(mats) ? mats[hit.face ? hit.face.materialIndex : 0] : mats;
           if (d[0] <= 0.4 && d[1] >= 0.7 && mat && mat.map) {
             const panelLid = o.userData._localId;
-            // Clicking the picture in the full-screen view touches the panel, like clicking it in-world.
-            // Opening the view is not itself a touch, or the panel's script runs twice.
-            pictureOpened = mediaLayer.viewTexture(mat.map, panelLid != null ? () => touchObject(panelLid) : null);
+            // The view does not replace the in-world click: touch the panel too, so its script runs
+            // (once -- a click in the view only closes it).
+            pictureOpened = mediaLayer.viewTexture(mat.map);
+            if (pictureOpened && panelLid != null) touchObject(panelLid);
           }
         }
       }
@@ -10609,8 +10851,7 @@ document.addEventListener('mousemove', (e) => {
     return;
   }
   yawEuler -= e.movementX * 0.0025;
-  pitchEuler -= e.movementY * 0.0025;
-  // pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler)); // removed constraint
+  pitchEuler = clampPitch(pitchEuler - e.movementY * 0.0025);
   pickDirty = true;
 });
 
@@ -11613,7 +11854,13 @@ function pickObject(force = false) {
   if (!force && (!pickDirty || now - lastPickAt < PICK_INTERVAL_MS)) return;
   pickDirty = false;
   lastPickAt = now;
-  raycaster.setFromCamera(mouseUV, camera);
+  if (xrMode?.active) {
+    if (!xrRay) return;            // pointing at a VR panel: keep the selection
+    raycaster.camera = camera;     // sprites need one to be raycast
+    raycaster.set(xrRay.origin, xrRay.direction);
+  } else {
+    raycaster.setFromCamera(mouseUV, camera);
+  }
   raycaster.layers.enable(PROXY_LAYER);  // instanced prims pick via their proxy
   raycaster.far = TOUCH_RANGE;
   // Reach pre-filter: raycasting thousands of roots when only a handful are
@@ -12029,7 +12276,7 @@ const AUTO_DD_FLOOR = 32;
 let autoGuardLowT = 0, autoGuardCooldown = 0;
 function autoReduceLoad(dt) {
   if (!loggedIn) { autoGuardLowT = 0; return; }
-  if (perfProbeRunning) return;
+  if (perfProbeRunning || xrMode?.active) return;
   autoGuardCooldown = Math.max(0, autoGuardCooldown - dt);
   if (loadAvgMs > 100) autoGuardLowT += dt; else autoGuardLowT = 0;
   if (autoGuardLowT < 3 || autoGuardCooldown > 0) return;
@@ -12120,9 +12367,11 @@ const TRI_BUDGET = (() => {
 })();
 let tinyPxScale = 1;
 function updateTriBudget(tris) {
-  if (!(TRI_BUDGET > 0)) { tinyPxScale = 1; return; }
-  if (tris > TRI_BUDGET) tinyPxScale = Math.min(24, tinyPxScale * 1.12);
-  else if (tris < TRI_BUDGET * 0.7) tinyPxScale = Math.max(1, tinyPxScale / 1.03);
+  // In VR the count covers both eyes.
+  const limit = xrMode?.active && !XR_FULL ? XR_TRI_BUDGET * 2 : TRI_BUDGET;
+  if (!(limit > 0)) { tinyPxScale = 1; return; }
+  if (tris > limit) tinyPxScale = Math.min(24, tinyPxScale * 1.12);
+  else if (tris < limit * 0.7) tinyPxScale = Math.max(1, tinyPxScale / 1.03);
 }
 function updatePrimCulling() {
   // Chunked pass state lives outside: a full sweep over 11k+ objects must
@@ -12137,7 +12386,10 @@ function updatePrimCulling() {
     cullCursor = 0;
     _cullManaged = 0; _cullTiny = 0;
     syncInstanceMatrices();
-    if (performance.now() - _bomCheckAt > 1500) hideSystemPartsForBom();   // outfit changed / detached
+    if (performance.now() - _bomCheckAt > 1500) {
+      hideSystemPartsForBom();   // outfit changed / detached
+      syncJointOverrides();      // a detached head/hands releases its joints
+    }
   // Cone gate: only roots inside the camera frustum stay rendered. three.js
   // would skip them at draw anyway, but that still pays matrix updates,
   // LOD rebuilds and (for skinned meshes) bone uploads -- hiding them here
@@ -12824,6 +13076,7 @@ const keyLatchUntil = { w: 0, s: 0, space: 0, shift: 0, pgdn: 0 };
 // runs for as long as that second press stays held.
 const DOUBLE_TAP_RUN_MS = 450;   // down-to-down; a natural double-tap is 200-400 ms
 let lastWDownAt = 0, tapRun = false;
+let xrGear = null;               // VR speed gear: -1 slow, 0 normal, 1 fast; null outside VR
 function keyHeld(name) {
   return keyState[name] || performance.now() < (keyLatchUntil[name] || 0);
 }
@@ -12858,12 +13111,14 @@ function currentMoveKeys() {
   const back = keyHeld('s') || mouseBackward;
   // Shift already means descend while flying, so it only means run on ground.
   const shiftRun = keyHeld('shift') && !flying;
+  // In VR the speed gear decides, not Shift or a double-tap.
   const running = (fwd || back) &&
-    (shiftRun || tapRun);
+    (xrGear === null ? shiftRun || tapRun : xrGear > 0);
   let keys = 0;
-  if (fwd) keys |= CTRL_AT_POS;
-  if (back) keys |= CTRL_AT_NEG;
+  if (fwd) keys |= xrGear < 0 ? CTRL_NUDGE_AT_POS : CTRL_AT_POS;
+  if (back) keys |= xrGear < 0 ? CTRL_NUDGE_AT_NEG : CTRL_AT_NEG;
   if (running) keys |= CTRL_FAST_AT;
+  if (xrGear < 0 && (fwd || back)) keys |= CTRL_FAST_LEFT;
   // AGENT_CONTROL_UP_POS serves double duty in the real protocol: ascend
   // while flying, jump/pre-jump while grounded -- so it is sent for Space
   // regardless of flying, not just while airborne.
@@ -12876,7 +13131,9 @@ function currentMoveKeys() {
 }
 function sendMoveState() {
   if (!loggedIn) return;
-  send({ type: 'move', keys: currentMoveKeys(), yaw: yawEuler,
+  const keys = currentMoveKeys();
+  // VR fast gear in flight also asks the sim to "always run": the fast flag alone only flies 1.7x.
+  send({ type: 'move', keys, yaw: yawEuler, run: xrGear > 0 && flying && !!(keys & CTRL_FAST_AT),
          cameraPos: [camera.position.x, -camera.position.z, camera.position.y] });
 }
 setInterval(sendMoveState, MOVE_SEND_MS);
@@ -12892,13 +13149,12 @@ const touchControls = wantsTouchUI(window) ? createTouchControls({
   jump: () => { jumpRequested = true; },
   look: (dx, dy) => {
     yawEuler -= dx * LOOK_RATE;
-    pitchEuler -= dy * LOOK_RATE;
+    pitchEuler = clampPitch(pitchEuler - dy * LOOK_RATE);
     pickDirty = true;
   },
 }) : null;
 
-function animate(rafStamp) {
-  requestAnimationFrame(animate);
+function animate(rafStamp, xrFrame) {
   // Same clock as performance.now(), but even from frame to frame.
   const animStamp = typeof rafStamp === 'number' ? rafStamp : performance.now();
   clock.tick(animStamp);
@@ -12949,6 +13205,13 @@ function animate(rafStamp) {
   updateRenderScale(dt, frameGap);
   updateShedLevel(dt);
   autoReduceLoad(dt);
+  if (xrMode?.active) {
+    if (!XR_FULL) {
+      shedLevel = Math.max(shedLevel, 1);
+      sun.castShadow = false;
+    }
+    xrMode.update(xrFrame);        // controllers: movement keys, heading, buttons
+  }
   let perfStarted = performance.now();
   drainMsgQueue();
   recordPerf('message', perfStarted);
@@ -13045,8 +13308,7 @@ function animate(rafStamp) {
     }
     if (camPad.yaw) yawEuler += camPad.yaw * CAM_PAD_RATE * dt;
     if (camPad.pitch) {
-      pitchEuler += camPad.pitch * CAM_PAD_RATE * dt;
-      // pitchEuler = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitchEuler)); // same clamp as mouse-look
+      pitchEuler = clampPitch(pitchEuler + camPad.pitch * CAM_PAD_RATE * dt);
     }
     // Keep yaw wrapped to (-PI, PI]. It's sent to the bridge as the z
     // component of a compressed quaternion (see bridge.py send_agent_update),
@@ -13085,13 +13347,13 @@ function animate(rafStamp) {
     // viewer. Shift already means "descend" while flying, so it only means "run"
     // with both feet on the ground.
     const shiftRun = keyHeld('shift') && !flying;
-    const running = isMoving && (shiftRun || tapRun);
+    const running = isMoving && (xrGear === null ? shiftRun || tapRun : xrGear > 0);
     if (isMoving) {
       // Flying: predict at the speed the sim is actually flying us (measured,
       // see flySpeed). The run multiplier is a ground concept -- the sim's fly
       // speed already accounts for AGENT_CONTROL_FAST_AT, which the key sender
       // includes while flying too.
-      const target = flying ? flySpeed.horizontal : (running ? runSpeed : MOVE_SPEED);
+      const target = (flying ? flySpeed.horizontal : (running ? runSpeed : MOVE_SPEED)) * (xrGear < 0 ? 0.5 : 1);
       // Ease the ground speed up instead of stepping it: the sim accelerates
       // its avatar, and a walk->run jump here showed as a lurch plus a pull-back.
       if (flying || groundSpeedCur <= 0) groundSpeedCur = flying ? target : Math.min(target, MOVE_SPEED);
@@ -13320,37 +13582,50 @@ function animate(rafStamp) {
       // jump against the camera by up to 71 mm in one frame (measured with craftJitter).
       smoothLook.y = selfDisplayPos.y + (lookTarget.y - playerPos.y);
     }
-    if (cameraMode === 'front') {
-      // Camera in front of the avatar looking back at their face -- fixed to
-      // avatar yaw only (no mouse pitch), matching Front.xml's non-orbiting preset.
-      const faceOffset = _animCamOff.set(0, 0, -1).applyEuler(_animEulerYaw.set(0, yawEuler, 0)).multiplyScalar(FRONT_DISTANCE);
-      camera.position.copy(smoothLook).add(faceOffset);
+    if (xrMode?.active) {
+      // The headset is the camera: stand it on the avatar's feet and don't draw our own body around it.
+      _xrFeet.copy(selfDisplayPos).y -= AVATAR_HALF_HEIGHT;
+      xrMode.placeCamera(_xrFeet);
+      updateXrTextureStill(_xrFeet);
+      selfAvatarMesh.visible = false;
+      selfNameSprite.visible = false;
     } else {
-      // Alt focus: the boom hangs from the pointed object, not the avatar,
-      // so Alt+drag orbits around it. Otherwise the avatar anchor as usual.
-      const boomAnchor = altFocus || smoothLook;
-      const camOffset = _animCamOff.set(0, 0, camDistance).applyEuler(_animEuler.set(pitchEuler, yawEuler, 0, 'YXZ'));
-      camera.position.copy(boomAnchor).add(camOffset);
-      // Boom/ground collision: SHORTEN the boom (dolly in toward the eyes),
-      // never lift the camera. Lifting changes the view angle, so every
-      // steep up-look snapped back toward level ("bouncing") as soon as the
-      // boom swung under the floor -- shortening preserves the angle, the
-      // same tradeoff reference viewers make.
-      const floorY = worldFloorY + 0.4;
-      if (camera.position.y < floorY) {
-        const MIN_BOOM = 0.6; // never pull inside the head
-        const t = camOffset.y < -1e-4 ? (floorY - boomAnchor.y) / camOffset.y : -1;
-        if (t > 0 && t < 1) {
-          camera.position.copy(boomAnchor).addScaledVector(
-            camOffset, Math.max(t, Math.min(1, MIN_BOOM / camOffset.length())));
-        } else {
-          camera.position.y = floorY;
+      if (cameraMode === 'front') {
+        // Camera in front of the avatar looking back at their face -- fixed to
+        // avatar yaw only (no mouse pitch), matching Front.xml's non-orbiting preset.
+        const faceOffset = _animCamOff.set(0, 0, -1).applyEuler(_animEulerYaw.set(0, yawEuler, 0)).multiplyScalar(FRONT_DISTANCE);
+        camera.position.copy(smoothLook).add(faceOffset);
+      } else {
+        // Alt focus: the boom hangs from the pointed object, not the avatar,
+        // so Alt+drag orbits around it. Otherwise the avatar anchor as usual.
+        const boomAnchor = altFocus || smoothLook;
+        // Alt-orbit goes all the way round its focus; otherwise see MAX_BOOM_UP.
+        const boomPitch = altFocus ? pitchEuler : Math.min(pitchEuler, MAX_BOOM_UP);
+        const camOffset = _animCamOff.set(0, 0, camDistance).applyEuler(_animEuler.set(boomPitch, yawEuler, 0, 'YXZ'));
+        camera.position.copy(boomAnchor).add(camOffset);
+        // Boom/ground collision: SHORTEN the boom (dolly in toward the eyes),
+        // never lift the camera. Lifting changes the view angle, so every
+        // steep up-look snapped back toward level ("bouncing") as soon as the
+        // boom swung under the floor -- shortening preserves the angle, the
+        // same tradeoff reference viewers make.
+        const floorY = worldFloorY + 0.4;
+        if (camera.position.y < floorY) {
+          const MIN_BOOM = 0.6; // never pull inside the head
+          const t = camOffset.y < -1e-4 ? (floorY - boomAnchor.y) / camOffset.y : -1;
+          if (t > 0 && t < 1) {
+            camera.position.copy(boomAnchor).addScaledVector(
+              camOffset, Math.max(t, Math.min(1, MIN_BOOM / camOffset.length())));
+          } else {
+            camera.position.y = floorY;
+          }
         }
       }
+      if (cameraMode === 'front') camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
+      if (cameraMode === 'front') camera.lookAt(smoothLook);
+      else if (altFocus) camera.lookAt(altFocus);
+      else camera.quaternion.setFromEuler(_animEuler.set(pitchEuler, yawEuler, 0, 'YXZ'));
+      camera.updateMatrixWorld();
     }
-    if (cameraMode === 'front') camera.position.y = Math.max(camera.position.y, worldFloorY + 0.4);
-    camera.lookAt(altFocus && cameraMode !== 'front' ? altFocus : smoothLook);
-    camera.updateMatrixWorld();
     _cullMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     _cullFrustum.setFromProjectionMatrix(_cullMatrix);
     updateSkyBodyPositions();
@@ -13484,7 +13759,8 @@ function animate(rafStamp) {
   updatePrimLights(dt);
   if (sun.castShadow && frameCount % SHADOW_UPDATE_EVERY === 0) renderer.shadowMap.needsUpdate = true;
   mediaLayer.update();
-  renderer.render(scene, camera);
+  renderer.render(scene, xrMode?.active ? xrMode.camera : camera);
+  xrMode?.afterRender(frameGap, renderer.info.render);
   lastDrawCalls = renderer.info.render.calls;
   updateTriBudget(renderer.info.render.triangles);
   recordPerf('render', perfStarted);
@@ -13494,8 +13770,10 @@ function animate(rafStamp) {
   // skipped while hot, but ran 232 times in one session before that gate
   // engaged, and neither was ever measured.
   perfStarted = performance.now();
-  runPixelProbe();
-  captureFrameShot();
+  if (!xrMode?.active) {           // in VR the picture is in the headset's buffer, and a stall is felt
+    runPixelProbe();
+    captureFrameShot();
+  }
   recordPerf('probe', perfStarted);
   if (bench) {
     if (bench.running) {
@@ -13506,7 +13784,104 @@ function animate(rafStamp) {
     }
   }
 }
-animate();
+const _xrFeet = new THREE.Vector3();
+
+// What VR mode asks of the viewer.
+const xrApp = {
+  isLoggedIn: () => loggedIn,
+  getHeading: () => yawEuler,
+  setHeading: (yaw) => { yawEuler = yaw; pitchEuler = 0; },
+  setMoveKey,
+  setFlying,
+  isFlying: () => flying,
+  jump: () => { jumpRequested = true; },
+  stand: () => send({ type: 'stand' }),
+  sitOrStand() {
+    if (selfSitting) { send({ type: 'stand' }); return; }
+    if (!xrRay) return;
+    pickObject(true);
+    if (selectedFullId) send({ type: 'sit', fullId: selectedFullId });
+  },
+  setPointerRay: (ray) => { xrRay = ray; if (ray) pickDirty = true; },
+  pointedDistance: () => (selectedLocalId == null ? null : lastPointingDist),
+  touchPointed() {
+    if (!xrRay) return;
+    pickObject(true);
+    if (selectedLocalId != null) touchObject(selectedLocalId);
+  },
+  teleportPointed() {
+    if (!xrRay) return;            // pointing at a panel
+    const target = computeTpTarget(xrRay, true);
+    if (!target) {
+      addChatLine('System', 'Teleport: point at the ground or an object.');
+      worldAudio.uiSound('fail');
+      return;
+    }
+    const p = target.point;
+    send({ type: 'teleport', x: p.x, y: -p.z, z: p.y + 0.5 });
+    worldAudio.uiSound('send');
+  },
+  // Same path as typing in the chat box, so /commands work too.
+  say(text) {
+    chatInput.value = text;
+    chatInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+  },
+  setGear(gear) {
+    if (gear === xrGear) return;
+    xrGear = gear;
+    resetFlySpeed(flySpeed);       // what was measured belongs to the old gear
+    sendMoveState();
+  },
+  chatLines: (n) => [...chatlog.children].slice(-n).map((line) => line.textContent),
+  notify: (text) => addChatLine('System', text),
+  report: (stats) => send({ type: 'diag', text: JSON.stringify({ xr: stats, lite: !XR_FULL, drawDistance: DRAW_DISTANCE }) }),
+  enterVR() {
+    if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+    xrSaved = { shadows: sun.castShadow, drawDistance: DRAW_DISTANCE, pitch: pitchEuler, nameTag: selfNameSprite.visible };
+    if (!XR_FULL) {
+      sun.castShadow = false;
+    }
+    if (DRAW_DISTANCE < XR_MIN_DRAW_DISTANCE) {
+      DRAW_DISTANCE = XR_MIN_DRAW_DISTANCE;                        // the slider setting is not touched
+      send({ type: 'set_draw_distance', meters: DRAW_DISTANCE });  // or nothing further out is streamed
+    }
+    xrTexStill = false;            // sharpen only after the first still second in the headset
+    xrStillSince = 0;
+    _xrLastFeetAt = 0;
+    requestLodRefresh();
+    for (const card of document.querySelectorAll('#script-dialogs > div')) xrMode.dialog(card);
+  },
+  leaveVR() {
+    xrRay = null;
+    xrGear = null;
+    selfAvatarMesh.visible = true;
+    if (xrSaved) {
+      sun.castShadow = xrSaved.shadows && !shadowsShed;
+      if (DRAW_DISTANCE !== xrSaved.drawDistance) {
+        DRAW_DISTANCE = xrSaved.drawDistance;
+        if (loggedIn) send({ type: 'set_draw_distance', meters: DRAW_DISTANCE });
+      }
+      pitchEuler = xrSaved.pitch;
+      selfNameSprite.visible = xrSaved.nameTag;
+      xrSaved = null;
+    }
+    smoothLookInit = false;
+    xrTexStill = false;
+    requestLodRefresh();
+  },
+};
+xrMode = createXRMode({ THREE, renderer, scene, camera, button: document.getElementById('vr-btn'), app: xrApp });
+xrMode.init();
+
+// three's loop (it keeps running inside a headset session, where window.requestAnimationFrame stops).
+// It does not reschedule after a throw, so a bad frame is caught here and the next one still runs.
+renderer.setAnimationLoop((time, xrFrame) => {
+  try {
+    animate(time, xrFrame);
+  } catch (err) {
+    console.error('[craftstorm] frame failed:', err);
+  }
+});
 
 function makeSLBoxGeometry(sx, sy, sz) {
   const geo = new THREE.BufferGeometry();

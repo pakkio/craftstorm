@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.8 (2026-12-11) - Bakes-on-Mesh faces use the wearer bake (NPC heads no longer show your face)';
+const APP_BUILD = 'v2.4.9 (2026-12-13) - trimmed faceColors/texTransforms default to white/identity, not face 0 (fixes invisible Bento hands)';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -4062,7 +4062,7 @@ window.craftFaces = (who = '') => {
       const t = mt.map && mt.map.userData ? mt.map.userData : {};
       lines.push([lid, name, sm ? 'rig' : 'static', `f${i}`,
         (tids[i] || tids[0] || '-').slice(0, 8),
-        `col=${(cols[i] || cols[0] || [1, 1, 1, 1]).join(',')}`,
+        `col=${(cols[i] || [1, 1, 1, 1]).join(',')}`,
         `vis=${mt.visible ? 1 : 0}`, `tr=${mt.transparent ? 1 : 0}`, `op=${mt.opacity}`,
         `at=${mt.alphaTest}`, `dw=${mt.depthWrite ? 1 : 0}`,
         `tex=${t.ready ? (t.opaque ? 'jpg' : t.alphaMask ? 'mask' : 'png') : 'none'}${t.invisible ? ',inv' : ''}`,
@@ -5404,11 +5404,15 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
   // without this every worn mesh attachment rendered untinted (wrong colours).
   const faceColors = targetMesh.userData._faceColors || [];
   const faceXf = targetMesh.userData._faceTexTransforms || [];
+  // Bridge trims trailing plain opaque white [1,1,1,1] from faceColors and
+  // trailing identity [1,1,0,0,0] from faceTexTransforms; an omitted index
+  // means that default, never face 0 (whose alpha=0 on hidden nail faces
+  // otherwise hid the Bento hand/finger skin on face 5).
   const mats = meshData.faces.map((f, faceIdx) => {
     const tid = textureIds[faceIdx] || textureIds[0];
     return makePrimMaterial(tid, null, priority, 'mesh',
-                            faceColors[faceIdx] || faceColors[0],
-                            faceXf[faceIdx] || faceXf[0], targetMesh.userData._localId);
+                            faceColors[faceIdx] || null,
+                            faceXf[faceIdx] || null, targetMesh.userData._localId);
   });
   const old = targetMesh.userData._riggedMesh;
   if (old) {
@@ -6112,8 +6116,8 @@ function refreshFaceColors(mesh, msg, shape, priority) {
   } else {
     mesh.material.forEach((m, i) => {
       mesh.material[i] = makePrimMaterial(ids[i] || ids[0], null, priority, shape,
-                                          faceColors[i] || faceColors[0],
-                                          faceXf[i] || faceXf[0], msg.localId, msg.parentId);
+                                          faceColors[i] || null,
+                                          faceXf[i] || null, msg.localId, msg.parentId);
     });
   }
   return true;
@@ -6485,7 +6489,9 @@ const LL_FACE_SKIP_SHAPES = new Set(['box', 'tree', 'grass', 'rock', 'mesh', 'sc
 function needsLLFaces(vp, shape, texIds, faceColors) {
   if (!VOLUMES_ENABLED || !vp || LL_FACE_SKIP_SHAPES.has(shape)) return false;
   const tex = new Set((texIds || []).filter(Boolean));
-  const col = new Set((faceColors || []).filter(Boolean).map(c => c.join(',')));
+  const fc = faceColors || [];
+  const col = new Set(fc.filter(Boolean).map(c => c.join(',')));
+  if (fc.length > 0 && fc.length < 32) col.add('1,1,1,1');
   return tex.size > 1 || col.size > 1;
 }
 function wantsVolume(vp, shape, texIds, faceColors) {
@@ -6578,14 +6584,14 @@ function fitVolumeMaterials(mesh) {
   for (const g of groups) count = Math.max(count, g.materialIndex + 1);
   const { texIds, faceColors, faceXf, priority, shape } = info;
   const keyOf = (i) => {
-    const c = faceColors[i] || faceColors[0];
-    return `${texIds[i] || texIds[0] || ''}|${c ? c.join(',') : ''}|${JSON.stringify(faceXf[i] || faceXf[0] || null)}`;
+    const c = faceColors[i] || null;
+    return `${texIds[i] || texIds[0] || ''}|${c ? c.join(',') : ''}|${JSON.stringify(faceXf[i] || null)}`;
   };
   const first = keyOf(0);
   let uniform = true;
   for (let i = 1; i < count; i++) if (keyOf(i) !== first) { uniform = false; break; }
   const make = (i) => makePrimMaterial(texIds[i] || texIds[0], null, priority, shape,
-                                       faceColors[i] || faceColors[0], faceXf[i] || faceXf[0],
+                                       faceColors[i] || null, faceXf[i] || null,
                                        mesh.userData._localId);
   if (uniform) {
     if (Array.isArray(mesh.material)) mesh.material = make(0);
@@ -6962,15 +6968,16 @@ function upsertObject(msg) {
       const distinctTex = new Set(texIds.filter(Boolean));
       // Faces can also differ by colour alone -- same texture, one face made
       // translucent -- so that splits a box into per-face materials too.
-      const distinctCol = new Set(faceColors.filter(Boolean).map(c => c.join(',')));
-      if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1)) {
+      const distinctCol = new Set([0, 1, 2, 3, 4, 5].map(i => (faceColors[i] || [1, 1, 1, 1]).join(',')));
+      const distinctXf = new Set([0, 1, 2, 3, 4, 5].map(i => texXformKey(faceXf[i])));
+      if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1 || distinctXf.size > 1)) {
         materials = [0, 1, 2, 3, 4, 5].map(i =>
           makePrimMaterial(texIds[i] || texIds[0] || msg.textureId, null, priority, shape,
-                           faceColors[i] || faceColors[0], faceXf[i] || faceXf[0],
+                           faceColors[i] || null, faceXf[i] || null,
                            msg.localId, msg.parentId));
       } else {
         materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
-                                     faceColors[0], faceXf[0], msg.localId, msg.parentId);
+                                     faceColors[0] || null, faceXf[0] || null, msg.localId, msg.parentId);
       }
       const useVol = wantsVolume(msg.volumeParams, shape, texIds, faceColors);
       const volAsync = useVol
@@ -7111,7 +7118,7 @@ function upsertObject(msg) {
           const curTid = m && m.map && m.map.userData ? m.map.userData.texId : null;
           if (curTid === tid) return;
           nextMats[i] = makePrimMaterial(tid, null, priority, shape,
-                                         faceCols[i] || faceCols[0], faceXf2[i] || faceXf2[0],
+                                         faceCols[i] || null, faceXf2[i] || null,
                                          msg.localId, msg.parentId);
           swapped = true;
         });

@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.17 (2026-12-13) - [hair] debug log; worn attachments exempt from bridge drop-scan, vertical-flight snap tolerance, hair restored on head detach';
+const APP_BUILD = 'v2.4.18 (2026-12-13) - [hair] debug log; worn attachments exempt from bridge drop-scan, vertical-flight snap tolerance, hair restored on head detach';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -13561,6 +13561,19 @@ function animate(rafStamp, xrFrame) {
     // The mesh and tag follow the smoothed position so 10Hz server steps
     // never read as bobbing.
     selfAvatarMesh.position.copy(selfDisplayPos);
+    if (flying || moveSpeedNow > 0) {
+      const ud = selfAvatarMesh.userData;
+      let worn = 0, wornVis = 0;
+      for (const [lid, st] of objectState) {
+        if (st.parentId !== selfLocalId || st.isAvatar) continue;
+        worn++;
+        const m = objectMeshes.get(lid);
+        if (m && m.visible && m.parent) wornVis++;
+      }
+      console.log('[draw]', Math.round(performance.now()), flying ? 'fly' : 'move',
+        'hair', ud.hairMesh?.visible, 'head', ud.headMat?.visible, 'upper', ud.upperMat?.visible, 'lower', ud.lowerMat?.visible,
+        'worn', wornVis + '/' + worn, 'y', +selfDisplayPos.y.toFixed(2));
+    }
     if (HEIGHT_REC && HEIGHT_REC.recording) {
       HEIGHT_REC.sample([performance.now(), selfDisplayPos.y, playerPos.y, haveServerPos ? serverPlayerPos.y : null,
         coll.floorY ?? null, groundY, coll.floorLid ?? null, isMoving ? 1 : 0, playerPos.x, playerPos.z]);

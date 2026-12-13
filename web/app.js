@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.18 (2026-12-13) - [hair] debug log; worn attachments exempt from bridge drop-scan, vertical-flight snap tolerance, hair restored on head detach';
+const APP_BUILD = 'v2.4.22 (2026-12-13) - Bento-hands trim + [hair] debug log; worn attachments exempt from bridge drop-scan, vertical-flight snap tolerance, hair restored on head detach';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -2890,6 +2890,11 @@ function liftAvatarTrees() {
       o.userData._avatarDrawOrder = ++avatarDrawOrderCounter;
       o.renderOrder = -80 + o.userData._avatarDrawOrder * 0.0001;   // after the sky (-100) and sun (-90)
     }
+    // Worn prims, sculpts and mesh nodes take no shadow, like the skinned body (see
+    // makeSkinned): the shadow map is redrawn every SHADOW_UPDATE_EVERY frames, so a
+    // moving attachment was shaded by its own shadow from a frame ago and hair, head
+    // and shoulders flashed dark -- worse when flying, the lag covers more distance.
+    if (o.isMesh) o.receiveShadow = false;
     for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
       if (m && m.isMeshStandardMaterial) liftAvatarMaterial(m);
     }
@@ -2980,7 +2985,8 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
       mesh.bind(new THREE.Skeleton(bones));
       return mesh;
     }
-    bodyGroup.add(makeSkinned(headGeo, headMat));
+    const headSkin = makeSkinned(headGeo, headMat);
+    bodyGroup.add(headSkin);
     bodyGroup.add(makeSkinned(upperGeo, upperMat));
     bodyGroup.add(makeSkinned(lowerGeo, lowerMat));
 
@@ -2998,7 +3004,7 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
     }
 
     // Hair/eyes hang off the real mSkull/mEyeLeft/mEyeRight joints
-    const hairRadius = sex === 'F' ? 0.114 : (sex === 'M' ? 0.103 : 0.106);
+        const hairRadius = sex === 'F' ? 0.114 : (sex === 'M' ? 0.103 : 0.106);
     const hairPhi = sex === 'F' ? Math.PI * 0.68 : (sex === 'M' ? Math.PI * 0.56 : Math.PI * 0.60);
     const hairGeo = new THREE.SphereGeometry(hairRadius, 20, 14, 0, Math.PI * 2, 0, hairPhi);
     const hair = new THREE.Mesh(hairGeo, hairMat);
@@ -3006,6 +3012,45 @@ function makeAvatarMesh(skinColor, sex = 'U', onBodyReady) {
     hair.castShadow = true;
     byName.get('mSkull').add(hair);
     ud.hairMesh = hair;
+    // The scalp is skinned across mNeck/mHead/mSkull, but a rigid child of mSkull
+    // follows only mSkull, so the cap slid over the forehead on every walk head-bob
+    // (the bald flicker). Skin the cap with the weights of the nearest scalp vertex
+    // so both deform together; keep the rigid cap if the spaces do not line up.
+    try {
+      bodyGroup.updateMatrixWorld(true);
+      const toBody = new THREE.Matrix4().copy(bodyGroup.matrixWorld).invert().multiply(byName.get('mSkull').matrixWorld);
+      const hg = hairGeo.clone();
+      hg.translate(hair.position.x, hair.position.y, hair.position.z);
+      hg.applyMatrix4(toBody);
+      const hp = hg.attributes.position, pp = headGeo.attributes.position;
+      const si = headGeo.attributes.skinIndex, sw = headGeo.attributes.skinWeight;
+      const idx = new Uint16Array(hp.count * 4), wt = new Float32Array(hp.count * 4);
+      let far = 0;
+      for (let i = 0; i < hp.count; i++) {
+        let best = 0, bd = Infinity;
+        for (let j = 0; j < pp.count; j++) {
+          const dx = hp.getX(i) - pp.getX(j), dy = hp.getY(i) - pp.getY(j), dz = hp.getZ(i) - pp.getZ(j);
+          const d = dx * dx + dy * dy + dz * dz;
+          if (d < bd) { bd = d; best = j; }
+        }
+        far = Math.max(far, Math.sqrt(bd));
+        idx[i * 4] = si.getX(best); idx[i * 4 + 1] = si.getY(best); idx[i * 4 + 2] = si.getZ(best); idx[i * 4 + 3] = si.getW(best);
+        wt[i * 4] = sw.getX(best); wt[i * 4 + 1] = sw.getY(best); wt[i * 4 + 2] = sw.getZ(best); wt[i * 4 + 3] = sw.getW(best);
+      }
+      if (far > 0.15) throw new Error('hair/head space mismatch ' + far.toFixed(3));
+      hg.setAttribute('skinIndex', new THREE.BufferAttribute(idx, 4));
+      hg.setAttribute('skinWeight', new THREE.BufferAttribute(wt, 4));
+      const skinHair = new THREE.SkinnedMesh(hg, hairMat);
+      skinHair.castShadow = true; skinHair.receiveShadow = false; skinHair.frustumCulled = false;
+      skinHair.bind(headSkin.skeleton, headSkin.bindMatrix);
+      hair.parent.remove(hair);
+      hairGeo.dispose();
+      bodyGroup.add(skinHair);
+      ud.hairMesh = skinHair;
+      console.log('[hair] skinned to scalp weights, max gap', far.toFixed(3));
+    } catch (e) {
+      console.warn('[hair] rigid cap kept:', e.message);
+    }
 
     const eyeWhiteGeo = new THREE.SphereGeometry(0.014, 10, 8);
     const irisGeo = new THREE.SphereGeometry(0.007, 8, 6);
@@ -4067,7 +4112,7 @@ window.craftFaces = (who = '') => {
       const t = mt.map && mt.map.userData ? mt.map.userData : {};
       lines.push([lid, name, sm ? 'rig' : 'static', `f${i}`,
         (tids[i] || tids[0] || '-').slice(0, 8),
-        `col=${(cols[i] || cols[0] || [1, 1, 1, 1]).join(',')}`,
+        `col=${(cols[i] || [1, 1, 1, 1]).join(',')}`,
         `vis=${mt.visible ? 1 : 0}`, `tr=${mt.transparent ? 1 : 0}`, `op=${mt.opacity}`,
         `at=${mt.alphaTest}`, `dw=${mt.depthWrite ? 1 : 0}`,
         `tex=${t.ready ? (t.opaque ? 'jpg' : t.alphaMask ? 'mask' : 'png') : 'none'}${t.invisible ? ',inv' : ''}`,
@@ -5356,6 +5401,14 @@ function inScene(obj) {
   return false;
 }
 
+// Registered until its prim is removed or its rigged mesh rebuilt, not merely
+// while it happens to be in the scene.
+function overrideMeshAlive(sm) {
+  const owner = sm.parent;
+  return !!owner && !!sm.userData.jointOverrides && owner.userData._riggedMesh === sm
+    && objectMeshes.get(owner.userData._localId) === owner;
+}
+
 function applyJointOverrides(avatarMesh) {
   const ud = avatarMesh.userData;
   if (!ud.bones) return;
@@ -5364,8 +5417,13 @@ function applyJointOverrides(avatarMesh) {
   touched.clear();
   const live = new Set();
   for (const sm of ud._overrideMeshes || []) {
-    if (!inScene(sm) || !sm.userData.jointOverrides) continue;
+    if (!jointOverridesOn) { live.add(sm); continue; }
+    if (!overrideMeshAlive(sm)) continue;
     live.add(sm);
+    // Kept but not applied while out of the scene: a head or hands decode before
+    // their linkset reaches the avatar, and dropping them here (as the first
+    // version did) lost the overrides for good -- mouth through the face, nails loose.
+    if (!inScene(sm)) continue;
     // Later-built meshes win a shared joint (indra: most recent attachment).
     for (const { bone, pos } of sm.userData.jointOverrides) {
       if (ud.bones.get(bone.name) !== bone) continue;   // rig rebuilt since
@@ -5375,9 +5433,63 @@ function applyJointOverrides(avatarMesh) {
   }
   ud._overrideMeshes = live;
   ud._overriddenBones = touched;
+  reportJointOverrides(avatarMesh, live);
   if (live.size) jointOverrideAvatars.add(avatarMesh);
   else jointOverrideAvatars.delete(avatarMesh);
 }
+
+// Diagnostic: craftOverrides(false) puts every joint back on the stock
+// skeleton, craftOverrides(true) re-applies. Either way the override meshes on
+// your own avatar are listed (and sent to the bridge log as a diag).
+let jointOverridesOn = true;
+const _lastOverrideReport = new WeakMap();   // avatar mesh -> last report sent
+function overrideReport(live) {
+  const out = [];
+  for (const sm of live) {
+    const owner = sm.parent;
+    const lid = owner && owner.userData._localId;
+    const st = lid != null ? objectState.get(lid) : null;
+    const ov = sm.userData.jointOverrides || [];
+    const r3 = (v) => v.toArray().map((x) => +x.toFixed(3));
+    out.push({ lid, mesh: st && st.sculptId ? String(st.sculptId).slice(0, 8) : null, name: (st && st.name) || null,
+      ap: st ? st.attachPoint || 0 : null, parent: st ? st.parentId : null, inScene: inScene(sm), joints: ov.length,
+      animated: (() => { for (let id = lid, d = 0; id && d < 8; d++) { const x = objectState.get(id); if (!x || x.isAvatar) return false; if (x.animated) return true; id = x.parentId; } return false; })(),
+      far: ov.filter(({ bone, pos }) => pos.distanceTo(bone.userData.restPos) > 0.1).length,
+      sample: ov.filter(({ bone }) => /^(mHipLeft|mKneeLeft|mAnkleLeft|mHead|mFaceJaw|mFaceLipLowerCenter|mHandIndex1Left|mWristLeft|mTorso|mChest)$/.test(bone.name))
+        .map(({ bone, pos }) => [bone.name, r3(pos), r3(bone.userData.restPos)]) });
+  }
+  return out;
+}
+function avatarLabel(avatarMesh) {
+  if (avatarMesh === selfAvatarMesh) return 'self';
+  for (const [fullId, av] of avatarMeshByFullId) {
+    if (av !== avatarMesh) continue;
+    for (const st of objectState.values()) {
+      if (st && st.isAvatar && st.fullId === fullId) return displayNames.get(fullId) || `${st.firstName || ''} ${st.lastName || ''}`.trim() || fullId;
+    }
+    return fullId;
+  }
+  return '?';
+}
+function reportJointOverrides(avatarMesh, live) {
+  const rep = overrideReport(live);
+  const key = JSON.stringify(rep);
+  if (key === _lastOverrideReport.get(avatarMesh)) return;
+  _lastOverrideReport.set(avatarMesh, key);
+  try { send({ type: 'diag', text: JSON.stringify({ jointOverrides: rep, avatar: avatarLabel(avatarMesh), on: jointOverridesOn }) }); } catch {}
+}
+window.craftOverrides = (on) => {
+  if (typeof on === 'boolean') jointOverridesOn = on;
+  if (selfAvatarMesh) applyJointOverrides(selfAvatarMesh);
+  for (const av of avatarMeshByFullId.values()) if (av) applyJointOverrides(av);
+  const rows = [];
+  for (const av of [selfAvatarMesh, ...avatarMeshByFullId.values()]) {
+    if (!av) continue;
+    for (const r of overrideReport(av.userData._overrideMeshes || [])) rows.push({ avatar: avatarLabel(av), ...r, sample: undefined });
+  }
+  console.table(rows);
+  return `joint overrides ${jointOverridesOn ? 'ON' : 'OFF'}, ${rows.length} mesh(es) on all avatars`;
+};
 
 function registerJointOverrides(avatarMesh, sm) {
   if (!sm.userData.jointOverrides) return;
@@ -5409,11 +5521,15 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
   // without this every worn mesh attachment rendered untinted (wrong colours).
   const faceColors = targetMesh.userData._faceColors || [];
   const faceXf = targetMesh.userData._faceTexTransforms || [];
+  // Bridge trims trailing plain opaque white [1,1,1,1] from faceColors and
+  // trailing identity [1,1,0,0,0] from faceTexTransforms; an omitted index
+  // means that default, never face 0 (whose alpha=0 on hidden nail faces
+  // otherwise hid the Bento hand/finger skin on face 5).
   const mats = meshData.faces.map((f, faceIdx) => {
     const tid = textureIds[faceIdx] || textureIds[0];
     return makePrimMaterial(tid, null, priority, 'mesh',
-                            faceColors[faceIdx] || faceColors[0],
-                            faceXf[faceIdx] || faceXf[0], targetMesh.userData._localId);
+                            faceColors[faceIdx] || null,
+                            faceXf[faceIdx] || null, targetMesh.userData._localId);
   });
   const old = targetMesh.userData._riggedMesh;
   if (old) {
@@ -6135,8 +6251,8 @@ function refreshFaceColors(mesh, msg, shape, priority) {
   } else {
     mesh.material.forEach((m, i) => {
       mesh.material[i] = makePrimMaterial(ids[i] || ids[0], null, priority, shape,
-                                          faceColors[i] || faceColors[0],
-                                          faceXf[i] || faceXf[0], msg.localId, msg.parentId);
+                                          faceColors[i] || null,
+                                          faceXf[i] || null, msg.localId, msg.parentId);
     });
   }
   return true;
@@ -6508,7 +6624,9 @@ const LL_FACE_SKIP_SHAPES = new Set(['box', 'tree', 'grass', 'rock', 'mesh', 'sc
 function needsLLFaces(vp, shape, texIds, faceColors) {
   if (!VOLUMES_ENABLED || !vp || LL_FACE_SKIP_SHAPES.has(shape)) return false;
   const tex = new Set((texIds || []).filter(Boolean));
-  const col = new Set((faceColors || []).filter(Boolean).map(c => c.join(',')));
+  const fc = faceColors || [];
+  const col = new Set(fc.filter(Boolean).map(c => c.join(',')));
+  if (fc.length > 0 && fc.length < 32) col.add('1,1,1,1');
   return tex.size > 1 || col.size > 1;
 }
 function wantsVolume(vp, shape, texIds, faceColors) {
@@ -6601,14 +6719,14 @@ function fitVolumeMaterials(mesh) {
   for (const g of groups) count = Math.max(count, g.materialIndex + 1);
   const { texIds, faceColors, faceXf, priority, shape } = info;
   const keyOf = (i) => {
-    const c = faceColors[i] || faceColors[0];
-    return `${texIds[i] || texIds[0] || ''}|${c ? c.join(',') : ''}|${JSON.stringify(faceXf[i] || faceXf[0] || null)}`;
+    const c = faceColors[i] || null;
+    return `${texIds[i] || texIds[0] || ''}|${c ? c.join(',') : ''}|${JSON.stringify(faceXf[i] || null)}`;
   };
   const first = keyOf(0);
   let uniform = true;
   for (let i = 1; i < count; i++) if (keyOf(i) !== first) { uniform = false; break; }
   const make = (i) => makePrimMaterial(texIds[i] || texIds[0], null, priority, shape,
-                                       faceColors[i] || faceColors[0], faceXf[i] || faceXf[0],
+                                       faceColors[i] || null, faceXf[i] || null,
                                        mesh.userData._localId);
   if (uniform) {
     if (Array.isArray(mesh.material)) mesh.material = make(0);
@@ -6985,15 +7103,16 @@ function upsertObject(msg) {
       const distinctTex = new Set(texIds.filter(Boolean));
       // Faces can also differ by colour alone -- same texture, one face made
       // translucent -- so that splits a box into per-face materials too.
-      const distinctCol = new Set(faceColors.filter(Boolean).map(c => c.join(',')));
-      if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1)) {
+      const distinctCol = new Set([0, 1, 2, 3, 4, 5].map(i => (faceColors[i] || [1, 1, 1, 1]).join(',')));
+      const distinctXf = new Set([0, 1, 2, 3, 4, 5].map(i => texXformKey(faceXf[i])));
+      if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1 || distinctXf.size > 1)) {
         materials = [0, 1, 2, 3, 4, 5].map(i =>
           makePrimMaterial(texIds[i] || texIds[0] || msg.textureId, null, priority, shape,
-                           faceColors[i] || faceColors[0], faceXf[i] || faceXf[0],
+                           faceColors[i] || null, faceXf[i] || null,
                            msg.localId, msg.parentId));
       } else {
         materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
-                                     faceColors[0], faceXf[0], msg.localId, msg.parentId);
+                                     faceColors[0] || null, faceXf[0] || null, msg.localId, msg.parentId);
       }
       const useVol = wantsVolume(msg.volumeParams, shape, texIds, faceColors);
       const volAsync = useVol
@@ -7134,7 +7253,7 @@ function upsertObject(msg) {
           const curTid = m && m.map && m.map.userData ? m.map.userData.texId : null;
           if (curTid === tid) return;
           nextMats[i] = makePrimMaterial(tid, null, priority, shape,
-                                         faceCols[i] || faceCols[0], faceXf2[i] || faceXf2[0],
+                                         faceCols[i] || null, faceXf2[i] || null,
                                          msg.localId, msg.parentId);
           swapped = true;
         });
@@ -9948,7 +10067,7 @@ const LANDMARKS = [
   { name: 'theron', aka: ['theron.city', 'alto giudice theron', 'giudice'], pos: [390.0, 165.0, 25.0] },
   { name: 'cassian', aka: ['cassian.city'], pos: [363.0, 162.0, 25.0] },
   { name: 'irenna', aka: ['irenna.city'], pos: [385.0, 191.0, 24.0] },
-  { name: 'city', aka: ['city.citta', 'citta'], pos: [390.0, 165.0, 25.0] },
+  { name: 'city', aka: ['city.citta', 'citta'], pos: [390.0, 165.0, 25.0], place: true },
   { name: 'elira', aka: ['elira.forest', 'forest', 'foresta'], pos: [259.0, 182.0, 23.0] },
   { name: 'erasmus', aka: ['erasmus.liminal void', 'liminal void', 'liminal', 'oblio'], pos: [2.0, 3.0, 28.0] },
   { name: 'boros', aka: ['boros.mountain', 'mountain', 'montagna'], pos: [437.0, 395.0, 61.0] },
@@ -9958,6 +10077,45 @@ const LANDMARKS = [
   { name: 'garin', aka: ['garin.village', 'village', 'villaggio', 'fabbro'], pos: [213.0, 303.0, 28.0] },
   { name: 'mara', aka: ['mara.village', 'erborista'], pos: [265.0, 294.0, 23.0] },
 ];
+
+// One TP button per story NPC (LANDMARKS minus plain places), in the toolbar's
+// NPC panel. Same path as /tp <name>: a TeleportLocal to the NPC's home spot.
+function teleportToLandmark(lm) {
+  const hx = Math.min(regionSize[0] - 0.5, Math.max(0.5, lm.pos[0]));
+  const hy = Math.min(regionSize[1] - 0.5, Math.max(0.5, lm.pos[1]));
+  send({ type: 'teleport', x: hx, y: hy, z: lm.pos[2] });
+  addChatLine('System', `Teleporting to ${lm.name} (${hx.toFixed(1)}, ${hy.toFixed(1)}, ${lm.pos[2].toFixed(1)})`);
+}
+const npcBtn = document.getElementById('npc-btn');
+const npcPanel = document.getElementById('npc-panel');
+if (npcBtn && npcPanel) {
+  const title = document.createElement('div');
+  title.className = 'npc-title';
+  title.textContent = 'Teleport to an NPC';
+  npcPanel.appendChild(title);
+  for (const lm of LANDMARKS) {
+    if (lm.place) continue;
+    const where = (lm.aka.find((a) => a.startsWith(lm.name + '.')) || '').slice(lm.name.length + 1);
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'tbtn npc-tp';
+    const nm = document.createElement('b');
+    nm.textContent = lm.name.charAt(0).toUpperCase() + lm.name.slice(1);
+    b.appendChild(nm);
+    if (where) {
+      const w = document.createElement('span');
+      w.textContent = where;
+      b.appendChild(w);
+    }
+    b.title = `TP to ${lm.name} (${lm.pos[0]}, ${lm.pos[1]}, ${lm.pos[2]})`;
+    b.addEventListener('click', () => { teleportToLandmark(lm); npcPanel.style.display = 'none'; });
+    npcPanel.appendChild(b);
+  }
+  npcBtn.addEventListener('click', () => {
+    npcPanel.style.display = npcPanel.style.display === 'block' ? 'none' : 'block';
+    if (npcPanel.style.display === 'block' && audioPanel) audioPanel.style.display = 'none';   // same corner
+  });
+}
 
 function resolveTpName(q) {
   const cands = [];
@@ -13562,6 +13720,7 @@ function animate(rafStamp, xrFrame) {
     // never read as bobbing.
     selfAvatarMesh.position.copy(selfDisplayPos);
     if (flying || moveSpeedNow > 0) {
+      // Log only on change: the per-frame stream drowned the signal.
       const ud = selfAvatarMesh.userData;
       let worn = 0, wornVis = 0;
       for (const [lid, st] of objectState) {
@@ -13570,9 +13729,27 @@ function animate(rafStamp, xrFrame) {
         const m = objectMeshes.get(lid);
         if (m && m.visible && m.parent) wornVis++;
       }
-      console.log('[draw]', Math.round(performance.now()), flying ? 'fly' : 'move',
-        'hair', ud.hairMesh?.visible, 'head', ud.headMat?.visible, 'upper', ud.upperMat?.visible, 'lower', ud.lowerMat?.visible,
-        'worn', wornVis + '/' + worn, 'y', +selfDisplayPos.y.toFixed(2));
+      let avs = 0;
+      scene.traverse(o => { if (o.userData?.isRealAvatar && o.visible) avs++; });
+      // Hair vs skinned-head gap (world Y): the video shows hair hovering over a bald head.
+      let hairDy = '-';
+      if (ud.hairMesh && ud.headMat && performance.now() - (ud._hairDyAt || 0) > 100) {
+        ud._hairDyAt = performance.now();
+        if (!ud._headSkin) selfAvatarMesh.traverse(o => { if (o.isSkinnedMesh && o.material === ud.headMat) ud._headSkin = o; });
+        if (ud._headSkin) {
+          selfAvatarMesh.updateMatrixWorld(true);
+          const box = new THREE.Box3().setFromObject(ud._headSkin, true);
+          const hb = new THREE.Box3().setFromObject(ud.hairMesh, true);
+          ud._hairDy = Math.round((hb.max.y - box.max.y) * 20) / 20;
+        }
+      }
+      if (ud._hairDy !== undefined) hairDy = ud._hairDy;
+      const sig = [flying ? 'fly' : 'move', 'hairDy', hairDy, 'hair', ud.hairMesh?.visible, 'head', ud.headMat?.visible, 'upper', ud.upperMat?.visible,
+        'lower', ud.lowerMat?.visible, 'worn', wornVis + '/' + worn, 'avatars', avs].join(' ');
+      if (sig !== window._drawSig) {
+        window._drawSig = sig;
+        console.log('[draw]', Math.round(performance.now()), sig);
+      }
     }
     if (HEIGHT_REC && HEIGHT_REC.recording) {
       HEIGHT_REC.sample([performance.now(), selfDisplayPos.y, playerPos.y, haveServerPos ? serverPlayerPos.y : null,

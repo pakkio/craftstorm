@@ -152,6 +152,11 @@
      --mic-lvl and --mic-col from updateVoiceVisualizers; survives the
      button's text being rewritten. */
   /* Sound mixer (🔊 Sound): one row per bus, desktop AudioLevel* defaults. */
+  #npc-panel { display: none; position: fixed; bottom: 64px; right: 12px; z-index: 30; width: 240px; max-height: 70vh; overflow-y: auto;
+    padding: 10px 12px; border-radius: 8px; border: 1px solid #345; background: rgba(14,20,26,.92); color: #cde; font-size: 12px; }
+  #npc-panel .npc-title { font-size: 11px; opacity: .7; margin-bottom: 6px; }
+  #npc-panel .npc-tp { display: flex; justify-content: space-between; gap: 8px; width: 100%; margin: 3px 0; text-align: left; }
+  #npc-panel .npc-tp span { opacity: .65; font-size: 11px; }
   #audio-panel { display: none; position: fixed; bottom: 64px; right: 12px; z-index: 30; width: 300px;
     padding: 10px 12px; border-radius: 8px; border: 1px solid #345; background: rgba(14,20,26,.92); color: #cde; font-size: 12px; }
   #audio-panel .audio-title { font-size: 11px; opacity: .7; margin-bottom: 6px; }
@@ -619,10 +624,12 @@
   <button class="tbtn" id="speak-btn" title="Read incoming chat aloud, NPC messages included (text-to-speech, in the browser).">🔊 Leggi: off</button>
   <button class="tbtn" id="voice-btn" disabled title="Join voice chat with people nearby (needs login; uses your microphone)">🎤 Voice</button>
   <button class="tbtn" id="mic-btn" style="display:none" title="Mute or unmute your microphone in voice chat">🎙 Mic on</button>
+  <button class="tbtn" id="npc-btn" title="Teleport to one of the story NPCs (Syra, Theron, Elira...)">📍 NPC</button>
   <button class="tbtn" id="audio-btn" title="Volume: master, object sounds, ambient wind, parcel music, voice">🔊 Sound</button>
 </div>
 <div id="voice-roster"></div>
 <div id="audio-panel"></div>
+<div id="npc-panel"></div>
 <div id="inventory" aria-label="Inventory"></div>
 <div id="editor" aria-label="Edit object"></div>
 
@@ -697,12 +704,12 @@
        every console line and stack trace, so it is what a log claims the
        build is -- and it sat at 2.0.10 while 2.0.11, 2.0.12 and 2.0.13
        shipped, which is exactly how a v2.0.13 banner came to be read off
-       lines all labelled app.js?v=2.0.10. It is also the only defence left
+       lines all labelled app.js?v=2.4.22 It is also the only defence left
        if a caching proxy is ever put in front of the bridge. -->
   <script type="module" src="ui/windows.js?v=2.4.2"></script>
   <script type="module" src="ui/inventory.js?v=2.4.2"></script>
   <script type="module" src="ui/editor.js?v=2.4.2"></script>
   <script type="module" src="ui/map.js?v=1"></script>
-  <script type="module" src="app.js?v=2.4.8"></script>
+  <script type="module" src="app.js?v=2.4.22"></script>
 </body>
 </html>

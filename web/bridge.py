@@ -656,6 +656,7 @@ MSG = {
     "TeleportLocationRequest": (FREQ_LOW, 63),
     "TeleportLocal": (FREQ_LOW, 64),
     "TeleportFailed": (FREQ_LOW, 74),
+    "MapBlockRequest": (FREQ_LOW, 407),
     "MapNameRequest": (FREQ_LOW, 408),
     "MapBlockReply": (FREQ_LOW, 409),
     "ImprovedInstantMessage": (FREQ_LOW, 254),
@@ -3204,7 +3205,22 @@ class Session:
         # filled in by the sim.
         body = agent + struct.pack("<II", 2, 0) + b"\x00"
         body += variable_field(name.encode("utf-8") + b"\x00", 1)
+        self._map_browse_until = 0.0
         await self.send("MapNameRequest", body, reliable=False)
+
+    async def send_map_browse_request(self, radius=32):
+        """Ask for every region within `radius` grid cells of this one (the
+        map window's picture list)."""
+        if not self.alive or not self.agent_id or not self.sock or not self.region_handle:
+            return
+        gx, gy = (self.region_handle >> 32) // 256, (self.region_handle & 0xFFFFFFFF) // 256
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body += struct.pack("<IIB", 2, 0, 0)  # Flags, EstateID, Godlike
+        body += struct.pack("<HHHH", max(0, gx - radius), min(65535, gx + radius),
+                            max(0, gy - radius), min(65535, gy + radius))
+        # The answer is an ordinary MapBlockReply, possibly several packets.
+        self._map_browse_until = time.monotonic() + 8.0
+        await self.send("MapBlockRequest", body, reliable=True)
 
     def _handle_map_block_reply(self, data, pos):
         pos += 16 + 4  # AgentData: AgentID, Flags
@@ -3216,11 +3232,20 @@ class Session:
             rname = data[pos:pos + nlen].rstrip(b"\x00").decode("utf-8", "replace"); pos += nlen
             access, flags = struct.unpack_from("<BI", data, pos); pos += 5
             water, agents = struct.unpack_from("<BB", data, pos); pos += 2
-            pos += 16  # MapImageID
-            regions.append({"name": rname, "x": x, "y": y, "agents": agents})
+            image = bytes_to_uuid(data[pos:pos + 16]); pos += 16  # MapImageID
+            regions.append({"name": rname, "x": x, "y": y, "agents": agents,
+                            "image": None if image == ZERO_UUID_STR else image})
         for r in regions:
             _log(f"map region '{r['name']}' at ({r['x']},{r['y']}) agents={r['agents']}")
-        asyncio.ensure_future(self.to_browser({"type": "map_blocks", "regions": regions}))
+        # Trailing Size block (OpenSim var regions): metres per side, per entry.
+        sized = data[pos] if pos < len(data) else 0
+        if sized == len(regions) and pos + 1 + 4 * sized <= len(data):
+            for i, r in enumerate(regions):
+                sx, sy = struct.unpack_from("<HH", data, pos + 1 + 4 * i)
+                if sx and sy:
+                    r["sizeX"], r["sizeY"] = sx, sy
+        browse = time.monotonic() < getattr(self, "_map_browse_until", 0.0)
+        asyncio.ensure_future(self.to_browser({"type": "map_blocks", "regions": regions, "browse": browse}))
 
     def _handle_teleport_local(self, data, pos):
         """Sim's confirmation of a same-region teleport (Info: AgentID,
@@ -8330,6 +8355,8 @@ async def dispatch(session: Session, cmd: dict):
             if text.startswith('{"build"'):
                 session._last_diag_log = now
             _log(f"[client-diag] {text}")
+    elif t == "map_browse":
+        await session.send_map_browse_request()
     elif t == "map_search":
         await session.send_map_name_request(str(cmd.get("name", ""))[:63])
     elif t == "teleport":

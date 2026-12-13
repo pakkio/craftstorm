@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.25 (2026-12-13) - login option to wear the web viewer clothes; avatars less bright';
+const APP_BUILD = 'v2.4.27 (2026-12-13) - picture map to teleport between sims; double-click teleports where you point';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -9064,6 +9064,11 @@ function handleBridgeMessage(msg) {
       break;
     }
     case 'map_blocks': {
+      // The map window's picture list: quiet, no chat lines.
+      if (msg.browse) {
+        window.dispatchEvent(new CustomEvent('craft-mapbrowse', { detail: msg.regions || [] }));   // ui/map.js
+        break;
+      }
       clearTimeout(regionSearchTimer);
       window.dispatchEvent(new CustomEvent('craft-mapblocks', { detail: msg.regions || [] }));   // ui/map.js
       // A miss comes back as a placeholder at (0,0); real regions have coordinates.
@@ -10688,16 +10693,21 @@ function computeTpTarget(aim, includeObjects, maxDist = Infinity) {
 // Double-click to teleport, as in SL's "Double-Click on land" preference.
 // Lands on whatever surface is under the cursor -- terrain or an object's
 // floor/roof (the exact intersection, see computeTpTarget).
+let freeClick = null;   // last left press made with the pointer not captured
 function tpAimFromEvent(ev) {
   // Aim with the pointer position of the click itself, not the tracked
   // mouseUV, which can lag behind or be stale. With the mouse captured there
   // is no pointer: aim at the crosshair (screen centre).
-  if (document.pointerLockElement === renderer.domElement) return new THREE.Vector2(0, 0);
+  // A double-click that started with a free pointer: its first click captured
+  // the mouse, but it still means the spot pointed at, not the crosshair.
+  const free = ev && ev.type === 'dblclick' && freeClick && performance.now() - freeClick.t < 1000 ? freeClick : null;
+  if (!free && document.pointerLockElement === renderer.domElement) return new THREE.Vector2(0, 0);
   if (ev) {
     const rect = renderer.domElement.getBoundingClientRect();
     if (rect.width && rect.height) {
-      return new THREE.Vector2(((ev.clientX - rect.left) / rect.width) * 2 - 1,
-                               -((ev.clientY - rect.top) / rect.height) * 2 + 1);
+      const { x, y } = free || { x: ev.clientX, y: ev.clientY };
+      return new THREE.Vector2(((x - rect.left) / rect.width) * 2 - 1,
+                               -((y - rect.top) / rect.height) * 2 + 1);
     }
   }
   return mouseUV;
@@ -10959,6 +10969,7 @@ renderer.domElement.addEventListener('mousedown', (e) => {
   else if (e.button === 2) { mouseState.right = true; e.preventDefault(); }
   mouseDragStartRot = { yaw: yawEuler, pitch: pitchEuler, alt: e.altKey };
   mouseDownWasLocked = document.pointerLockElement === renderer.domElement;
+  if (e.button === 0 && !mouseDownWasLocked) freeClick = { x: e.clientX, y: e.clientY, t: performance.now() };
   // Alt-drive is free camera (orbit/zoom below): it must not move the avatar,
   // touch anything, or take pointer lock. Alt+press also focuses the pointed
   // object so the drag orbits around it; empty sky = orbit the avatar.

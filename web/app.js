@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.23 (2026-12-13) - avatar no longer shakes in flight (skinned bodies were drawn one frame late every other frame)';
+const APP_BUILD = 'v2.4.24 (2026-12-13) - avatars less bright (self-light 2.2 -> 0.9, ?avfill=N)';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -2858,7 +2858,11 @@ function getDefaultAvatarTexture(type, sex = 'U') {
 // own shadow and mostly face away from the sun. Add a fraction of the albedo
 // as emission (a flat fill, following the map) to every avatar body and
 // worn-rig material.
-const AVATAR_FILL = 2.2;
+// ?avfill=N (0-3) overrides it. 2.2 glowed: avatars came out washed out.
+const AVATAR_FILL = (() => {
+  const v = parseFloat(new URLSearchParams(location.search).get('avfill'));
+  return Number.isFinite(v) && v >= 0 && v <= 3 ? v : 0.9;
+})();
 function liftAvatarMaterial(m) {
   if (!m || m.userData._avatarLift) return m;
   m.userData._avatarLift = true;

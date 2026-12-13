@@ -26,6 +26,7 @@ import { sculptGridPositions, computeIndexedNormals, boundingSphereOfPositions }
 import { buildVolumePositions, finishVolumePositions, estimateVolumeTris } from './assets/volume_build.js';
 import { bindShapeRootQuaternion } from './assets/anim_root.js';
 import { createFlySpeedEstimator, observeFlySample, resetFlySpeed } from './assets/fly_speed.js';
+import { createServerStall, stepServerStall } from './assets/server_stall.js';
 import { restFromBind } from './assets/anim_rest.js';
 import { slAffineToThree } from './assets/anim_frame.js';
 import { createStaticBatcher } from './assets/static_batch.js';
@@ -39,7 +40,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.28 (2026-12-13) - map pictures: the sims seen from above, with their objects';
+const APP_BUILD = 'v2.4.29 (2026-12-14) - stop where the sim stops you, no more bouncing back';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -1222,6 +1223,7 @@ let lastBlockLid = null, lastBlockDirX = 0, lastBlockDirZ = 0;
 // Walking/running direction this frame (xz unit vector) and its speed; 0 when
 // standing. Written by the animate loop.
 let moveDirX = 0, moveDirZ = 0, moveSpeedNow = 0, lastMoveT = 0, lastFlyVertT = 0, flyVertSpeedNow = 0;
+const serverStall = createServerStall();
 function maybeSnapToServer(serverPos) {
   const dist = playerPos.distanceTo(serverPos);
   if (dist <= SERVER_SNAP_DISTANCE) return false;
@@ -13624,6 +13626,12 @@ function animate(rafStamp, xrFrame) {
       coll = UNCOLLIDED;
     }
     playerPos.add(coll.move);
+    // The sim is holding us against something we walk through: stop here
+    // rather than walk on and be pulled back (assets/server_stall.js).
+    if (haveServerPos && !selfSitting &&
+        stepServerStall(serverStall, serverPlayerPos, playerPos, isMoving, performance.now())) {
+      send({ type: 'diag', text: JSON.stringify({ serverStall: serverPlayerPos.toArray().map(n => +n.toFixed(1)) }) });
+    }
     if (_inputLagT0 && coll.move.lengthSq() > 0) {
       const total = performance.now() - _inputLagT0;
       if (total > 150) send({ type: 'diag', text: JSON.stringify({ inputLag: { totalMs: Math.round(total), queueMs: Math.round(_inputQueueMs), frameDt: +dt.toFixed(3), shed: shedLevel, blockedRecently: performance.now() - lastCollisionBlockT < 2000 } }) });

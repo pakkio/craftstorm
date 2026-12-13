@@ -958,6 +958,22 @@ void LLObjectMediaDataClient::Handler::onSuccess(LLCore::HttpResponse * response
             return;
         }
 
+        // Craftstorm diag: what media does the sim say this object has?
+        {
+            const LLSD& md = content[LLTextureEntry::OBJECT_MEDIA_DATA_KEY];
+            std::ostringstream mdlog;
+            if (md.isArray())
+            {
+                for (LLSD::array_const_iterator it = md.beginArray(); it != md.endArray(); ++it)
+                {
+                    mdlog << " [" << (it->isMap() ? (*it)["home_url"].asString() + " cur=" + (*it)["current_url"].asString()
+                                                   + " autoplay=" + std::to_string((*it)["auto_play"].asBoolean())
+                                                   + " perms=" + std::to_string((*it)["perms_interact"].asInteger()) : std::string("-")) << "]";
+                }
+            }
+            LL_INFOS("LLMediaDataClient") << "MOAPDATA object " << object_id << " version=" << content[LLTextureEntry::MEDIA_VERSION_KEY].asString()
+                                          << " faces=" << md.size() << mdlog.str() << LL_ENDL;
+        }
         // Otherwise, update with object media data
         getRequest()->getObject()->updateObjectMediaData(content[LLTextureEntry::OBJECT_MEDIA_DATA_KEY],
             content[LLTextureEntry::MEDIA_VERSION_KEY]);

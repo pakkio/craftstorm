@@ -26,6 +26,7 @@
 
 #include "llviewerprecompiledheaders.h"
 
+#include <chrono>
 #include "llviewerregion.h"
 
 // linden libraries
@@ -844,8 +845,23 @@ void LLViewerRegion::loadObjectCache()
     {
         LLVOCache & vocache = LLVOCache::instance();
         // Without this a "corrupted" vocache persists until a cache clear or other rewrite. Mark as dirty hereif read fails to force a rewrite.
+        // Craftstorm: time the object cache load (is it worth a Goose decoder?). Look for "VOCACHETIME".
+        const auto fs_t0 = std::chrono::steady_clock::now();
         mCacheDirty = !vocache.readFromCache(mHandle, mImpl->mCacheID, mImpl->mCacheMap);
+        const auto fs_t1 = std::chrono::steady_clock::now();
         vocache.readGenericExtrasFromCache(mHandle, mImpl->mCacheID, mImpl->mGLTFOverridesLLSD, mImpl->mCacheMap);
+        const auto fs_t2 = std::chrono::steady_clock::now();
+        {
+            std::string fs_file, fs_extras;
+            vocache.getObjectCacheFilename(mHandle, fs_file);
+            fs_extras = vocache.getObjectCacheExtrasFilename(mHandle);
+            const S64 fs_size = (S64)LLAPRFile::size(fs_file), fs_extras_size = (S64)LLAPRFile::size(fs_extras);
+            LL_INFOS("VOCache") << "VOCACHETIME region " << getName()
+                << " objects: " << mImpl->mCacheMap.size() << " entries, " << fs_size << " bytes, "
+                << std::chrono::duration<double, std::milli>(fs_t1 - fs_t0).count() << " ms, ok=" << !mCacheDirty
+                << " | extras: " << mImpl->mGLTFOverridesLLSD.size() << " entries, " << fs_extras_size << " bytes, "
+                << std::chrono::duration<double, std::milli>(fs_t2 - fs_t1).count() << " ms" << LL_ENDL;
+        }
 
         if (mImpl->mCacheMap.empty())
         {

@@ -3476,20 +3476,43 @@ void LLPipeline::stateSort(LLDrawable* drawablep, LLCamera& camera)
 
     if (drawablep->isAvatar())
     { //don't draw avatars beyond render distance or if we don't have a spatial group.
-        LLVOAvatar* avatarp = (LLVOAvatar*) drawablep->getVObj().get();
-
-        // <FS> Craftstorm: never distance-cull our own avatar. mDistance is the
-        // distance to the centre of the avatar's spatial group, not to the avatar,
-        // so with a draw distance around 168m it drifts past sRenderDistance
-        // while walking and the body (but not attachments) vanishes for a few
-        // frames at a time even though the camera is right behind the avatar.
-        const bool is_self = avatarp && avatarp->isSelf();
+        // Craftstorm diag: which exit drops our own avatar from the draw list
+        {
+            LLVOAvatar* fs_av = (LLVOAvatar*) drawablep->getVObj().get();
+            if (fs_av && fs_av->isSelf() && !LLPipeline::sShadowRender && !LLPipeline::sImpostorRender && !gCubeSnapshot)
+            {
+                static std::string sLastWhy;
+                const char* why = "ok";
+                if (drawablep->getSpatialGroup() == NULL) why = "nogroup";
+                else if (drawablep->getSpatialGroup()->mDistance > LLVOAvatar::sRenderDistance) why = "distance";
+                else if (!fs_av->isVisible()) why = "notvisible";
+                else if (drawablep->isState(LLDrawable::INVISIBLE|LLDrawable::FORCE_INVISIBLE)) why = "invisiblestate";
+                else
+                {
+                    bool geo = false;
+                    for (LLFace* f : drawablep->mFaces) { if (f->hasGeometry()) { geo = true; break; } }
+                    if (!geo) why = "nogeometry";
+                }
+                if (sLastWhy != why)
+                {
+                    sLastWhy = why;
+                    LL_INFOS("Avatar") << "STATESORT self avatar: " << why << " dist="
+                        << (drawablep->getSpatialGroup() ? drawablep->getSpatialGroup()->mDistance : -1.f)
+                        << " renderDist=" << LLVOAvatar::sRenderDistance << LL_ENDL;
+                }
+            }
+        }
+        // <FS> Craftstorm: the spatial-group distance of our own avatar swings between ~90 and
+        // ~160 m even while standing next to the camera, so this check made the body vanish and
+        // reappear every ~0.5 s. Never apply the render-distance cull to ourselves.
         if ((drawablep->getSpatialGroup() == NULL) ||
-            (!is_self && drawablep->getSpatialGroup()->mDistance > LLVOAvatar::sRenderDistance))
+            (drawablep->getSpatialGroup()->mDistance > LLVOAvatar::sRenderDistance
+             && !((LLVOAvatar*) drawablep->getVObj().get())->isSelf()))
         {
             return;
         }
         // </FS>
+        LLVOAvatar* avatarp = (LLVOAvatar*) drawablep->getVObj().get();
         if (!avatarp->isVisible())
         {
             return;
@@ -3635,12 +3658,26 @@ void renderScriptedTouchBeacons(LLDrawable *drawablep)
 // CraftStorm: clickable (scripted + touch-handler) root objects get a thin blue
 // contour, drawn by LLSelectMgr's silhouette pass. This only gathers them.
 static std::vector<LLViewerObject*> sClickableRoots;
+static S32 sClickableSeen = 0; // Craftstorm diag
 void renderHighlightClickable(LLDrawable *drawablep)
 {
     LLViewerObject *vobj = drawablep->getVObj();
-    if (vobj && !vobj->isAvatar() && !vobj->getParent() && vobj->flagScripted() && vobj->flagHandleTouch())
+    // Craftstorm: also child prims (a linkset often has its touch script in a child, e.g. the teleporter); never avatar attachments
+    // A click on any prim of a linkset touches the root, so a linkset whose root has the touch handler is
+    // clickable as a whole: outline each of its prims (capped, so a huge build cannot flood the outline pass).
+    LLViewerObject* fs_root = vobj ? vobj->getRootEdit() : nullptr;
+    const bool fs_clickable = vobj && ((vobj->flagScripted() && vobj->flagHandleTouch())
+                                        || (fs_root && fs_root->flagScripted() && fs_root->flagHandleTouch()));
+    if (fs_clickable && !vobj->isAvatar() && !(fs_root && fs_root->isAttachment()) && sClickableRoots.size() < 60)
     {
-        sClickableRoots.push_back(vobj);
+        // Craftstorm: outlining every clickable object in view (mesh ones as a full wireframe, every frame)
+        // cost ~40 ms per frame once the meshes had loaded (59 -> 16 FPS). Only outline the ones within 30 m.
+        sClickableSeen++;
+        const F32 max_dist = 30.f;
+        if ((vobj->getPositionAgent() - LLViewerCamera::getInstance()->getOrigin()).magVecSquared() <= max_dist * max_dist)
+        {
+            sClickableRoots.push_back(vobj);
+        }
     }
 }
 
@@ -3951,6 +3988,16 @@ void LLPipeline::postSort(LLCamera &camera)
             if (gSavedSettings.getBOOL("CraftStormHighlightClickable") && sRenderHighlight)
             {
                 forAllVisibleDrawables(renderHighlightClickable);
+            }
+            {
+                static std::string sLastOutline;
+                const std::string cur = std::to_string(sClickableSeen) + "/" + std::to_string(sClickableRoots.size());
+                if (cur != sLastOutline)
+                {
+                    sLastOutline = cur;
+                    LL_INFOS("Pipeline") << "CLICKABLE touchable roots seen/within30m=" << cur << LL_ENDL; // Craftstorm diag
+                }
+                sClickableSeen = 0;
             }
             LLSelectMgr::getInstance()->setClickableOutlines(sClickableRoots);
         }

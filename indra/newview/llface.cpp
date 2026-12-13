@@ -641,6 +641,10 @@ void renderFace(LLDrawable* drawable, LLFace *face)
     }
 }
 
+// <FS> Craftstorm: width of the wireframe outline (5 for selections; the clickable-object contour
+// sets it lower).
+F32 gFSWireframeLineWidth = 5.f;
+
 void LLFace::renderOneWireframe(const LLColor4 &color, F32 fogCfx, bool wireframe_selection, bool bRenderHiddenSelections, bool shader)
 {
     if (bRenderHiddenSelections)
@@ -672,7 +676,7 @@ void LLFace::renderOneWireframe(const LLColor4 &color, F32 fogCfx, bool wirefram
 
         LLGLEnable offset(GL_POLYGON_OFFSET_LINE);
         glPolygonOffset(3.f, 3.f);
-        gGL.setLineWidth(5.f); // <FS> Line width OGL core profile fix by Rye Mutt
+        gGL.setLineWidth(gFSWireframeLineWidth); // <FS> Line width OGL core profile fix by Rye Mutt; <FS> Craftstorm: width is adjustable
         glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
         renderFace(mDrawablep, this);
     }

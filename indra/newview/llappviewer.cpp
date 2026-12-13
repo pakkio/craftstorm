@@ -1748,7 +1748,15 @@ bool LLAppViewer::doFrame()
                 {
                     LLPerfStats::RecordSceneTime T (LLPerfStats::StatType_t::RENDER_IDLE);
                     LL_PROFILE_ZONE_NAMED_CATEGORY_APP("df idle");
+                    // <FS> Craftstorm diagnostics: report main-thread stalls in idle().
+                    const auto fs_idle_start = std::chrono::steady_clock::now();
                     idle();
+                    const auto fs_idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fs_idle_start).count();
+                    if (fs_idle_ms > 500)
+                    {
+                        LL_INFOS("FrameStall") << "FRAMESTALL idle() took " << fs_idle_ms << " ms" << LL_ENDL;
+                    }
+                    // </FS>
                 }
 
                 {
@@ -1780,7 +1788,15 @@ bool LLAppViewer::doFrame()
                 pingMainloopTimeout("Main:Display");
                 gGLActive = true;
 
+                // <FS> Craftstorm diagnostics: report main-thread stalls in display().
+                const auto fs_disp_start = std::chrono::steady_clock::now();
                 display();
+                const auto fs_disp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fs_disp_start).count();
+                if (fs_disp_ms > 500)
+                {
+                    LL_INFOS("FrameStall") << "FRAMESTALL display() took " << fs_disp_ms << " ms" << LL_ENDL;
+                }
+                // </FS>
 
                 if (LLStartUp::getStartupState() == STATE_STARTED) // <FS:Beq/> FIRE-34590 - Bugsplat caused by updating maps before world is loaded.
                 {
@@ -3562,7 +3578,7 @@ bool LLAppViewer::initConfiguration()
     //
     // Set the name of the window
     //
-    gWindowTitle = LLVersionInfo::getInstance()->getChannelAndVersion();    // <FS:CR>
+    gWindowTitle = "CraftStorm 1.2";    // <CS:Craftstorm> was LLVersionInfo::getChannelAndVersion() (<FS:CR>)
 #if LL_DEBUG
     gWindowTitle += std::string(" [DEBUG]");
 #endif

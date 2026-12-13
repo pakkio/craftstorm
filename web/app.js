@@ -11932,7 +11932,11 @@ function clearClickableSilhouette() {
   _currentSilhouettedMesh = null;
 }
 
+// Off: the cyan rim on clickable objects is not wanted; the frame around the view stays.
+const CLICKABLE_SILHOUETTE_ENABLED = false;
+
 function updateClickableSilhouette(localId) {
+  if (!CLICKABLE_SILHOUETTE_ENABLED) { clearClickableSilhouette(); return; }
   const st = localId != null ? objectState.get(localId) : null;
   const isClickable = isClickableObject(st, localId);
   const targetMesh = (isClickable && localId != null) ? objectMeshes.get(localId) : null;
@@ -13972,12 +13976,12 @@ function animate(rafStamp, xrFrame) {
   perfStarted = performance.now();
   updatePrimLights(dt);
   if (sun.castShadow && frameCount % SHADOW_UPDATE_EVERY === 0) renderer.shadowMap.needsUpdate = true;
-  mediaLayer.update();
   // three r186 refreshes a skeleton once per info.render.frame, but bumps that number
   // between the main pass and the shadow pass: the frame after a shadow redraw skipped
   // the refresh and drew skinned bodies where they were one frame earlier. Invisible
   // walking away from the camera, a violent shake when flying up or down.
   renderer.info.render.frame++;
+  mediaLayer.update();
   renderer.render(scene, xrMode?.active ? xrMode.camera : camera);
   xrMode?.afterRender(frameGap, renderer.info.render);
   lastDrawCalls = renderer.info.render.calls;

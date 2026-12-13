@@ -30,6 +30,7 @@
 
 #include <stdio.h>
 #include <ctype.h>
+#include <map>
 #include <sstream>
 
 #include "llaudioengine.h"
@@ -3722,6 +3723,101 @@ void LLVOAvatar::idleUpdateLipSync(bool voice_enabled)
 
 void LLVOAvatar::idleUpdateLoadingEffect()
 {
+    // <FS> Craftstorm diagnostics: log the self avatar's bake/render state every time it
+    // changes (one line per change, nothing when stable), so a mid-session body vanish
+    // shows up in the log with its cause. Look for "BAKESTATE" lines. Runs every frame
+    // (idleUpdateLoadingEffect), also after the avatar is fully loaded.
+    if (isSelf())
+    {
+        extern U32 gFSSelfAvatarDrawCount;
+        extern U32 gFSSelfAvatarPassMask; extern U32 gFSPoolCalls; extern U32 gFSPoolFaces;
+        static std::string sLastBakeState;
+        std::ostringstream st;
+        for (S32 i = 0; i < getNumBakes(); ++i)
+        {
+            const ETextureIndex te = mBakedTextureDatas[i].mTextureIndex;
+            LLViewerTexture* tex = getImage(te, 0);
+            const LLAvatarAppearanceDictionary::TextureEntry* tex_dict =
+                LLAvatarAppearance::getDictionary()->getTexture(te);
+            st << " [" << (tex_dict ? tex_dict->mName : "?")
+               << " def=" << isTextureDefined(te)
+               << " gl=" << (tex && tex->hasGLTexture())
+               << " miss=" << (tex && tex->isMissingAsset())
+               << " d=" << (tex ? tex->getDiscardLevel() : -2) << "]";
+        }
+        LLViewerRegion* regionp = getRegion();
+        st << " rez=" << getRezzedStatus()
+           << " loaded=" << isFullyLoaded()
+           << " impostor=" << isImpostor()
+           << " muted=" << isVisuallyMuted()
+           << " tooComplex=" << isTooComplex()
+           << " serverBakes=" << isUsingServerBakes()
+           << " centralBake=" << (regionp ? (S32)regionp->getCentralBakeVersion() : -1)
+           << " attach=" << getAttachmentCount()
+           << " visible=" << isVisible()
+           << " renderUnloaded=" << gSavedSettings.getBOOL("RenderUnloadedAvatar");
+        const std::string state = st.str();
+        if (state != sLastBakeState)
+        {
+            sLastBakeState = state;
+            LL_INFOS("Avatar") << avString() << "BAKESTATE" << state << LL_ENDL;
+        }
+
+        // Own attachments: one line whenever any attachment's render state changes (mesh loaded,
+        // LOD, faces, drawable visible). A mesh body or tunic that vanishes shows up here.
+        static std::string sLastAttState;
+        std::ostringstream at;
+        for (attachment_map_t::const_iterator ai = mAttachmentPoints.begin(); ai != mAttachmentPoints.end(); ++ai)
+        {
+            LLViewerJointAttachment* attachment = ai->second;
+            if (!attachment) continue;
+            for (LLViewerJointAttachment::attachedobjs_vec_t::iterator oi = attachment->mAttachedObjects.begin();
+                 oi != attachment->mAttachedObjects.end(); ++oi)
+            {
+                LLViewerObject* obj = oi->get();
+                if (!obj) continue;
+                LLVolume* vol = obj->getVolume();
+                at << " [" << attachment->getName() << ":" << obj->getID().asString().substr(0, 4)
+                   << " mesh=" << (vol ? (vol->isMeshAssetLoaded() ? 1 : 0) : -1)
+                   << " faces=" << (vol ? vol->getNumVolumeFaces() : -1)
+                   << " lod=" << (obj->getPCode() == LL_PCODE_VOLUME ? (S32)((LLVOVolume*)obj)->getLOD() : -1)
+                   << " drawable=" << (obj->mDrawable.notNull() ? 1 : 0)
+                   << " vis=" << (obj->mDrawable.notNull() && obj->mDrawable->isVisible() ? 1 : 0)
+                   << " rigged=" << (obj->mDrawable.notNull() && obj->mDrawable->isState(LLDrawable::RIGGED) ? 1 : 0) << "]";
+            }
+        }
+        // Craftstorm diag: is our own avatar actually reaching the draw pass each frame?
+        {
+            static U32 sLastDraw = 0;
+            static std::string sLastDrawState;
+            const bool drawn = (gFSSelfAvatarDrawCount != sLastDraw);
+            const U32 passmask = gFSSelfAvatarPassMask; gFSSelfAvatarPassMask = 0;
+            const U32 poolcalls = gFSPoolCalls, poolfaces = gFSPoolFaces; gFSPoolCalls = 0;
+            sLastDraw = gFSSelfAvatarDrawCount;
+            std::ostringstream ds;
+            ds << " passes=0x" << std::hex << passmask << std::dec << " poolCalls=" << poolcalls << " poolFaces=" << poolfaces << " drawn=" << drawn
+               << " drawableVis=" << (mDrawable.notNull() && mDrawable->isVisible() ? 1 : 0)
+               << " appearance=" << (S32)getOverallAppearance()
+               << " faces=" << (mDrawable.notNull() ? mDrawable->getNumFaces() : -1)
+               << " fps=" << (gFrameIntervalSeconds.value() > 0.f ? (S32)(1.f / gFrameIntervalSeconds.value()) : 0);
+            const std::string dstate = ds.str();
+            // log only changes of the drawn/visible/appearance part, not fps
+            const std::string key = dstate.substr(0, dstate.find(" fps="));
+            if (key != sLastDrawState)
+            {
+                sLastDrawState = key;
+                LL_INFOS("Avatar") << avString() << "DRAWSTATE" << dstate << LL_ENDL;
+            }
+        }
+        const std::string att_state = at.str();
+        if (att_state != sLastAttState)
+        {
+            sLastAttState = att_state;
+            LL_INFOS("Avatar") << avString() << "ATTSTATE" << att_state << LL_ENDL;
+        }
+    }
+    // </FS>
+
     // update visibility when avatar is partially loaded
     if (!mFullyLoaded && updateIsFullyLoaded()) // Avoid repeat calculations by checking if mFullyLoaded is true first.
     {
@@ -11620,6 +11716,23 @@ void LLVOAvatar::onInitialBakedTextureLoaded( bool success, LLViewerFetchedTextu
 
     if (!success && selfp)
     {
+        // <FS> Craftstorm diagnostics: say which baked slot failed to load.
+        std::string slot = "?";
+        for (U32 i = 0; i < selfp->mBakedTextureDatas.size(); i++)
+        {
+            LLViewerTexture* t = selfp->getImage(selfp->mBakedTextureDatas[i].mTextureIndex, 0);
+            if (t && src_vi && t->getID() == src_vi->getID())
+            {
+                const LLAvatarAppearanceDictionary::TextureEntry* te =
+                    LLAvatarAppearance::getDictionary()->getTexture(selfp->mBakedTextureDatas[i].mTextureIndex);
+                slot = te ? te->mName : "?";
+            }
+        }
+        LL_WARNS("Avatar") << selfp->avString() << "BAKEDFAIL initial baked texture load failed: slot=" << slot
+                           << " id=" << (src_vi ? src_vi->getID().asString() : std::string("none"))
+                           << " missing=" << (src_vi && src_vi->isMissingAsset())
+                           << " discard=" << discard_level << LL_ENDL;
+        // </FS>
         selfp->removeMissingBakedTextures();
     }
     if (final || !success )
@@ -11649,6 +11762,22 @@ void LLVOAvatar::onBakedTextureLoaded(bool success,
 
     if (selfp && !success)
     {
+        // <FS> Craftstorm diagnostics: say which baked slot failed to load.
+        std::string slot = "?";
+        for (U32 i = 0; i < selfp->mBakedTextureDatas.size(); i++)
+        {
+            LLViewerTexture* t = selfp->getImage(selfp->mBakedTextureDatas[i].mTextureIndex, 0);
+            if (t && t->getID() == id)
+            {
+                const LLAvatarAppearanceDictionary::TextureEntry* te =
+                    LLAvatarAppearance::getDictionary()->getTexture(selfp->mBakedTextureDatas[i].mTextureIndex);
+                slot = te ? te->mName : "?";
+            }
+        }
+        LL_WARNS("Avatar") << selfp->avString() << "BAKEDFAIL baked texture load failed: slot=" << slot
+                           << " id=" << id << " missing=" << src_vi->isMissingAsset()
+                           << " discard=" << discard_level << " final=" << final << LL_ENDL;
+        // </FS>
         selfp->removeMissingBakedTextures();
         selfp->markBodyPartsComplexityDirty();
     }
@@ -11678,6 +11807,29 @@ void LLVOAvatar::useBakedTexture( const LLUUID& id )
             mBakedTextureDatas[i].mIsLoaded = true;
             mBakedTextureDatas[i].mLastTextureID = id;
             mBakedTextureDatas[i].mIsUsed = true;
+
+            // <FS> Craftstorm diagnostics: record each baked slot applied to the self avatar,
+            // with its size and component count (4 = has an alpha channel).
+            if (isSelf())
+            {
+                const LLAvatarAppearanceDictionary::TextureEntry* te =
+                    LLAvatarAppearance::getDictionary()->getTexture(mBakedTextureDatas[i].mTextureIndex);
+                // Only log when a slot's texture, size or alpha changes: this function runs
+                // many times per second while textures stream in.
+                static std::map<std::string, std::string> sLastUse;
+                const std::string slot_name = te ? te->mName : "?";
+                std::ostringstream sig;
+                sig << id << " " << image_baked->getWidth() << "x" << image_baked->getHeight()
+                    << " comps=" << (S32)image_baked->getComponents()
+                    << " localAppearance=" << isUsingLocalAppearance();
+                std::string& last = sLastUse[slot_name];
+                if (last != sig.str())
+                {
+                    last = sig.str();
+                    LL_INFOS("Avatar") << avString() << "BAKEDUSE slot=" << slot_name << " id=" << sig.str() << LL_ENDL;
+                }
+            }
+            // </FS>
 
             if (isUsingLocalAppearance())
             {

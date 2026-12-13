@@ -310,6 +310,12 @@ public:
     bool    exportLegacyStream(std::ostream& output_stream) const;
 
     void importLLSD(const LLSD& sd_perm);
+    // Same effect as importLLSD() for a permissions map holding only the given
+    // entries (a null pointer means that key is absent), without building an LLSD.
+    void importFields(const LLUUID* creator, const LLUUID* owner, const LLUUID* last_owner,
+                      const LLUUID* group, const PermissionMask* base, const PermissionMask* owner_mask,
+                      const PermissionMask* everyone, const PermissionMask* group_mask,
+                      const PermissionMask* next_owner);
 
     bool operator==(const LLPermissions &rhs) const;
     bool operator!=(const LLPermissions &rhs) const;

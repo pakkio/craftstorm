@@ -409,3 +409,55 @@ test('VR texture edge: capped while moving, sharper once still', () => {
   assert.equal(c.wantedTextureEdge(5), 512);                  // next band now sharp
   assert.equal(c.wantedTextureEdge(7), 256);
 });
+
+// Bridge trims trailing opaque white [1,1,1,1] from faceColors and trailing
+// identity [1,1,0,0,0] from faceTexTransforms. Omitted indices must default to
+// white/identity rather than face 0 (whose alpha=0 on hidden nail faces hid the
+// Bento hand/finger skin on face 5).
+test('trimmed faceColors and texTransforms default to opaque white/identity, never face 0', () => {
+  const seen = [];
+  const c = vm.createContext({
+    THREE,
+    VOLUMES_ENABLED: true,
+    LL_FACE_SKIP_SHAPES: new Set(['box', 'tree', 'grass', 'rock', 'mesh', 'sculpt']),
+    riggedHostFor: () => null,
+    makePrimMaterial: (tid, _def, _pri, _shape, col, xf) => {
+      const m = { tid, col, xf };
+      seen.push(m);
+      return m;
+    },
+    disposeGeometry: () => {},
+    disposePrimMaterial: () => {},
+    emptyGeometry: () => ({}),
+    requestStaticMeshGeometry: () => ({ then: () => {} }),
+  });
+  vm.runInContext(['applyMeshDataToMesh', 'needsLLFaces'].map(fn).join('\n'), c);
+
+  // Maitreya Bento Hand layout: faces 0,2,3,4 hidden nails (alpha 0), face 1
+  // active nail (alpha 1), faces 5-6 opaque white (trimmed by bridge to len 5).
+  const target = {
+    userData: {
+      _localId: 42,
+      _faceColors: [[1, 1, 1, 0], [1, 1, 1, 1], [1, 1, 1, 0], [1, 1, 1, 0], [1, 1, 1, 0]],
+      _faceTexTransforms: [[2, 2, 0, 0, 0]],
+    },
+    material: null,
+    geometry: null,
+  };
+  const meshData = { faces: Array.from({ length: 7 }, () => ({})) };
+  const texIds = ['nail', 'nail', 'nail', 'nail', 'nail', 'bom-upper', 'invisible'];
+  c.applyMeshDataToMesh(target, meshData, [1, 1, 1], texIds, 1);
+
+  assert.equal(seen.length, 7);
+  assert.deepEqual(seen[0].col, [1, 1, 1, 0]);
+  assert.deepEqual(seen[1].col, [1, 1, 1, 1]);
+  assert.equal(seen[5].col, null, 'face 5 (hand/fingers skin) must not inherit face 0 alpha=0');
+  assert.equal(seen[6].col, null, 'face 6 must not inherit face 0 alpha=0');
+  assert.deepEqual(seen[0].xf, [2, 2, 0, 0, 0]);
+  assert.equal(seen[1].xf, null, 'trimmed tex transform must default to identity, not face 0');
+
+  // needsLLFaces sees trimmed opaque-white trailing faces as distinct from a non-white face 0.
+  assert.equal(c.needsLLFaces({}, 'cylinder', ['t'], [[1, 1, 1, 0]]), true);
+  assert.equal(c.needsLLFaces({}, 'cylinder', ['t'], Array.from({ length: 32 }, () => [1, 1, 1, 0])), false);
+});
+

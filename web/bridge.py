@@ -2648,11 +2648,13 @@ class Session:
                 sim_ip = ".".join(str(b) for b in ip_raw)
             else:
                 sim_ip = str(ip_raw)
-            sim_port = int(info.get("SimPort"))
+            # Unsigned values (port, sizes) may arrive as big-endian binary,
+            # like the handle; int() on those bytes failed the whole teleport.
+            sim_port = self._llsd_handle(info.get("SimPort"))
             seed = info.get("SeedCapability")
             handle = self._llsd_handle(info.get("RegionHandle"))
-            rsx = int(info.get("RegionSizeX") or 256)
-            rsy = int(info.get("RegionSizeY") or 256)
+            rsx = self._llsd_handle(info.get("RegionSizeX")) or 256
+            rsy = self._llsd_handle(info.get("RegionSizeY")) or 256
         except Exception as e:
             _log(f"teleport finish unreadable: {e!r} {info!r}")
             await self.to_browser({"type": "teleport_result", "ok": False, "reason": "bad TeleportFinish from the sim"})

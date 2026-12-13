@@ -4246,6 +4246,21 @@ class Session:
                 kill.append(local_id)
         return kill
 
+    def _is_avatar_attachment(self, local_id):
+        """True for an avatar or anything worn on one. Worn objects are placed
+        by the lagged server avatar while the gate measures from the predicted
+        camera, so a distance kill would strip and re-stream them mid-flight."""
+        for _ in range(8):
+            obj = self.objects.get(local_id)
+            if not obj:
+                return False
+            if obj.get("isAvatar"):
+                return True
+            local_id = obj.get("parentId") or 0
+            if not local_id:
+                return False
+        return False
+
     def _release_scan(self, ref):
         """(distance, local_id) of withheld objects inside DRAW_DISTANCE.
         Withheld objects come only from cells intersecting the draw radius
@@ -4293,6 +4308,8 @@ class Session:
                     self._drop_checked_at = now
                 if run_drop_pass:
                     for local_id in self._drop_scan(ref):
+                        if self._is_avatar_attachment(local_id):
+                            continue
                         self._sent_to_browser.discard(local_id)
                         self._browser_objects.pop(local_id, None)
                         self._browser_transforms.pop(local_id, None)

@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.8 (2026-12-11) - Bakes-on-Mesh faces use the wearer bake (NPC heads no longer show your face)';
+const APP_BUILD = 'v2.4.16 (2026-12-13) - worn attachments exempt from bridge drop-scan, vertical-flight snap tolerance, hair restored on head detach';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -1221,7 +1221,7 @@ let lastBlockLid = null, lastBlockDirX = 0, lastBlockDirZ = 0;
 // back short of a reload. Both paths call this now.
 // Walking/running direction this frame (xz unit vector) and its speed; 0 when
 // standing. Written by the animate loop.
-let moveDirX = 0, moveDirZ = 0, moveSpeedNow = 0, lastMoveT = 0;
+let moveDirX = 0, moveDirZ = 0, moveSpeedNow = 0, lastMoveT = 0, lastFlyVertT = 0, flyVertSpeedNow = 0;
 function maybeSnapToServer(serverPos) {
   const dist = playerPos.distanceTo(serverPos);
   if (dist <= SERVER_SNAP_DISTANCE) return false;
@@ -1230,6 +1230,11 @@ function maybeSnapToServer(serverPos) {
   // at walk/run). Pulling us back to it on every tick was the drag felt as
   // input lag. Tolerate that along-track lag; sideways drift still snaps.
   // ...and for a moment after stopping, while the sim's copy catches up.
+  // Climbing or descending lags the same way, but moveSpeedNow only measures
+  // the horizontal part, so a pure vertical flight rubber-banded at 10Hz.
+  const vTol = SERVER_SNAP_DISTANCE + (performance.now() - lastFlyVertT < 1200 ? flyVertSpeedNow * 2.2 : 0);
+  if (flying && vTol > SERVER_SNAP_DISTANCE && Math.hypot(serverPos.x - playerPos.x, serverPos.z - playerPos.z) <= SERVER_SNAP_DISTANCE &&
+      Math.abs(serverPos.y - playerPos.y) <= vTol) return false;
   if (moveSpeedNow > 0 && performance.now() - lastMoveT < 1200) {
     const dx = serverPos.x - playerPos.x, dz = serverPos.z - playerPos.z;
     const along = dx * moveDirX + dz * moveDirZ;          // < 0: sim behind us
@@ -1238,7 +1243,7 @@ function maybeSnapToServer(serverPos) {
     // objects in view) delivers our own position ~1.5-2 s late, and every tick
     // past the window was a pull-back felt as a stutter.
     if (along < 0 && -along <= moveSpeedNow * 2.2 + 1 && lateral <= SERVER_SNAP_DISTANCE &&
-        Math.abs(serverPos.y - playerPos.y) <= SERVER_SNAP_DISTANCE) return false;
+        Math.abs(serverPos.y - playerPos.y) <= vTol) return false;
   }
   // Pushing into a wall: local collision stopped us but the sim kept its own
   // differently-slid copy -- snapping would yank the avatar back through the
@@ -5980,6 +5985,19 @@ function hideAvatarSystemParts(avatarMesh, worn) {
   }
 }
 
+// Hair hidden because a head attachment was worn comes back once the last one is gone.
+function restoreHairIfNoHeadWear(avatarLid) {
+  const hair = avatarMeshForLocalId(avatarLid)?.userData?.hairMesh;
+  if (!hair || hair.visible) return;
+  for (const o of objectState.values()) {
+    if (o.parentId !== avatarLid) continue;
+    const info = ATTACHMENT_POINTS[o.attachPoint];
+    if (info && HEAD_JOINTS.has(info.joint)) return;
+  }
+  hair.visible = true;
+  hideSystemPartsForBom();
+}
+
 function refreshBomMaterials() {
   hideSystemPartsForBom();
   for (const [placeholder, slot] of BOM_PLACEHOLDERS) {
@@ -7198,6 +7216,8 @@ function upsertObject(msg) {
   // which case rehomeAttachments moves it once they do.
   if (parentMeshNow && !isAvatar && isAvatarLocalId(msg.parentId)) {
     attachToAvatar(msg.localId, mesh, msg.parentId, parentMeshNow, msg.attachPoint || 0);
+    // A re-streamed worn body must hide the system body now, not at the next 1.5s sweep.
+    if (performance.now() - _bomCheckAt > 100) hideSystemPartsForBom();
   } else {
     const desiredParent = (!isAvatar && parentMeshNow) || scene;
     if (mesh.parent !== desiredParent) desiredParent.add(mesh);
@@ -7460,6 +7480,7 @@ function killObject(localId) {
   const ns = avatarNameSprites.get(localId);
   if (ns) { scene.remove(ns.sprite); ns.sprite.material.map.dispose(); ns.sprite.material.dispose(); avatarNameSprites.delete(localId); }
   objectState.delete(localId);
+  if (st?.attachPoint && isAvatarLocalId(st.parentId)) restoreHairIfNoHeadWear(st.parentId);
   pendingChildren.delete(localId);
   for (const kids of pendingChildren.values()) kids.delete(localId);
   const ps = particleSystems.get(localId);
@@ -13488,6 +13509,7 @@ function animate(rafStamp, xrFrame) {
       verticalVel = 0;
       if (keyHeld('space')) { playerPos.y += flySpeed.vertical * dt; flyHeldV = true; }
       if (keyHeld('shift')) { playerPos.y -= flySpeed.vertical * dt; flyHeldV = true; }
+      if (flyHeldV) { flyVertSpeedNow = flySpeed.vertical; lastFlyVertT = performance.now(); }
     } else {
       if (coll.hitCeiling && verticalVel > 0) {
         verticalVel = 0;

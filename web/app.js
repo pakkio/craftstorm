@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.16 (2026-12-13) - worn attachments exempt from bridge drop-scan, vertical-flight snap tolerance, hair restored on head detach';
+const APP_BUILD = 'v2.4.17 (2026-12-13) - [hair] debug log; worn attachments exempt from bridge drop-scan, vertical-flight snap tolerance, hair restored on head detach';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -2588,7 +2588,7 @@ function attachToAvatar(childId, childMesh, avatarLocalId, avatarMesh, attachPoi
   const target = pivot || avatarMesh;
   if (childMesh.parent !== target) target.add(childMesh);
   const info = ATTACHMENT_POINTS[attachPoint];
-  if (info && HEAD_JOINTS.has(info.joint) && avatarMesh.userData.hairMesh) avatarMesh.userData.hairMesh.visible = false;
+  if (info && HEAD_JOINTS.has(info.joint) && avatarMesh.userData.hairMesh) { logHair('attach head #' + childId, avatarLocalId, avatarMesh.userData.hairMesh, false); avatarMesh.userData.hairMesh.visible = false; }
   childMesh.userData._hud = attachPoint >= HUD_ATTACH_MIN && attachPoint <= HUD_ATTACH_MAX;
   if (childMesh.userData._hud) childMesh.visible = false;
   return target;
@@ -5953,6 +5953,10 @@ function selfWearsPlaceholder(placeholder) {
   return !!selfLocalId && !!wornBomPlaceholders().get(selfLocalId)?.has(placeholder);
 }
 let _bomCheckAt = 0;
+function logHair(why, avatarLid, hair, to) {
+  if (!hair || hair.visible === to) return;
+  console.log('[hair]', why, 'avatar', avatarLid, hair.visible, '->', to, 'flying', typeof flying !== 'undefined' && flying, 't', Math.round(performance.now()));
+}
 function hideSystemPartsForBom() {
   _bomCheckAt = performance.now();
   const worn = wornBomPlaceholders();
@@ -5975,11 +5979,11 @@ function hideAvatarSystemParts(avatarMesh, worn) {
   // undo what this function did (a worn head attachment hides the hair too).
   if (ud.headMat) {
     if (!ud.headMat.visible) {
-      if (ud.hairMesh && ud.hairMesh.visible) { ud.hairMesh.visible = false; ud._bomHidHair = true; }
+      if (ud.hairMesh && ud.hairMesh.visible) { logHair('bom head hidden', '?', ud.hairMesh, false); ud.hairMesh.visible = false; ud._bomHidHair = true; }
       for (const m of ud.eyeMats || []) m.visible = false;
     } else if (ud._bomHidHair) {
       ud._bomHidHair = false;
-      if (ud.hairMesh) ud.hairMesh.visible = true;
+      if (ud.hairMesh) { logHair('bom head shown', '?', ud.hairMesh, true); ud.hairMesh.visible = true; }
       for (const m of ud.eyeMats || []) m.visible = true;
     }
   }
@@ -5994,6 +5998,7 @@ function restoreHairIfNoHeadWear(avatarLid) {
     const info = ATTACHMENT_POINTS[o.attachPoint];
     if (info && HEAD_JOINTS.has(info.joint)) return;
   }
+  logHair('restore after detach', avatarLid, hair, true);
   hair.visible = true;
   hideSystemPartsForBom();
 }
@@ -7479,6 +7484,7 @@ function killObject(localId) {
   }
   const ns = avatarNameSprites.get(localId);
   if (ns) { scene.remove(ns.sprite); ns.sprite.material.map.dispose(); ns.sprite.material.dispose(); avatarNameSprites.delete(localId); }
+  if (st?.attachPoint && isAvatarLocalId(st.parentId)) console.log('[hair] kill worn #' + localId, 'point', st.attachPoint, 'avatar', st.parentId, 'flying', flying, 't', Math.round(performance.now()));
   objectState.delete(localId);
   if (st?.attachPoint && isAvatarLocalId(st.parentId)) restoreHairIfNoHeadWear(st.parentId);
   pendingChildren.delete(localId);

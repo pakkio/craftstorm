@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.24 (2026-12-13) - avatars less bright (self-light 2.2 -> 0.9, ?avfill=N)';
+const APP_BUILD = 'v2.4.25 (2026-12-13) - login option to wear the web viewer clothes; avatars less bright';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -3270,6 +3270,16 @@ function getSelectedSex() {
 }
 let selectedSex = localStorage.getItem('craftstorm_sex') || 'U';
 const sexEl = document.getElementById('sex');
+// Opt-in: keep this viewer's own male/female clothes on your avatar instead of
+// the outfit the sim bakes. Local only -- other viewers still see the grid one.
+const webClothesEl = document.getElementById('web-clothes');
+if (webClothesEl) {
+  webClothesEl.checked = localStorage.getItem('craftstorm_web_clothes') === '1';
+  webClothesEl.addEventListener('change', () => {
+    localStorage.setItem('craftstorm_web_clothes', webClothesEl.checked ? '1' : '0');
+    rebuildSelfAvatar(selectedSex, true);
+  });
+}
 // The sim's localId for the player's own avatar, learned from its first
 // ObjectUpdate (see upsertObject); 0 until then. Attachments name their
 // wearer by this id.
@@ -3319,7 +3329,7 @@ function rebuildSelfAvatar(sex, preserveServerBake = false) {
     refreshRiggedMesh(m);   // its skeleton pointed at the bones just thrown away
   }
   // re-apply baked textures if we had them (self avatar) ONLY if explicitly requested
-  if (preserveServerBake) {
+  if (preserveServerBake && !webClothesEl?.checked) {
     const cached = avatarTexByFullId.get('self');
     if (cached) applyBakedTextures(selfAvatarMesh, cached);
   }
@@ -7529,7 +7539,7 @@ function applyAvatarTextures(msg) {
     if (msg.isSelf) refreshBomMaterials();
     return;
   }
-  applyBakedTextures(mesh, msg);
+  if (!(msg.isSelf && webClothesEl?.checked)) applyBakedTextures(mesh, msg);
   if (msg.isSelf) refreshBomMaterials();
 }
 

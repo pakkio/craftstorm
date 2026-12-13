@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.22 (2026-12-13) - Bento-hands trim + [hair] debug log; worn attachments exempt from bridge drop-scan, vertical-flight snap tolerance, hair restored on head detach';
+const APP_BUILD = 'v2.4.23 (2026-12-13) - avatar no longer shakes in flight (skinned bodies were drawn one frame late every other frame)';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -13973,6 +13973,11 @@ function animate(rafStamp, xrFrame) {
   updatePrimLights(dt);
   if (sun.castShadow && frameCount % SHADOW_UPDATE_EVERY === 0) renderer.shadowMap.needsUpdate = true;
   mediaLayer.update();
+  // three r186 refreshes a skeleton once per info.render.frame, but bumps that number
+  // between the main pass and the shadow pass: the frame after a shadow redraw skipped
+  // the refresh and drew skinned bodies where they were one frame earlier. Invisible
+  // walking away from the camera, a violent shake when flying up or down.
+  renderer.info.render.frame++;
   renderer.render(scene, xrMode?.active ? xrMode.camera : camera);
   xrMode?.afterRender(frameGap, renderer.info.render);
   lastDrawCalls = renderer.info.render.calls;

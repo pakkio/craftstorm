@@ -39,7 +39,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.27 (2026-12-13) - picture map to teleport between sims; double-click teleports where you point';
+const APP_BUILD = 'v2.4.28 (2026-12-13) - map pictures: the sims seen from above, with their objects';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin

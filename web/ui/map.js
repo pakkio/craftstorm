@@ -45,7 +45,7 @@ function card(r) {
   const c = el('div', 'map-card');
   c.style.cssText = 'display:flex;flex-direction:column;overflow:hidden;' +
     'background:#0a1014;color:#eee;border:1px solid #354;border-radius:8px;font:13px sans-serif;';
-  const pic = el('div', null, 'no picture');
+  const pic = el('div');
   pic.style.cssText = `position:relative;width:100%;aspect-ratio:${sx}/${sy};display:flex;align-items:center;` +
     'justify-content:center;color:#567;background:#12202a;cursor:crosshair;overflow:hidden;';
   // Map pictures are north-up: sim Y grows towards the top.
@@ -68,19 +68,22 @@ function card(r) {
   });
   pic.addEventListener('mouseleave', () => { mark.style.display = 'none'; });
   pic.addEventListener('click', (e) => jump(r, spot(e)));
-  if (r.image) {
-    const img = el('img');
-    img.alt = r.name;
-    img.loading = 'lazy';
-    img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;';
-    let tries = 0;
-    // The bridge may still be fetching the tile: ask again a couple of times.
-    img.addEventListener('error', () => {
-      if (++tries > 3) { img.remove(); return; }
-      setTimeout(() => { img.src = `/texture/${r.image}?cb=${Date.now()}`; }, 1500 * tries);
-    });
-    img.src = `/texture/${r.image}`;
-    pic.appendChild(img);
+  // The grid's map service draws each 256 m cell from above, objects and all:
+  // a large region is several of those side by side, north row first.
+  const nx = Math.min(16, Math.max(1, Math.round(sx / 256))), ny = Math.min(16, Math.max(1, Math.round(sy / 256)));
+  const note = el('span', null, 'no picture');
+  pic.appendChild(note);
+  for (let row = 0; row < ny; row++) {
+    for (let col = 0; col < nx; col++) {
+      const img = el('img');
+      img.alt = '';
+      img.loading = 'lazy';
+      img.style.cssText = `position:absolute;left:${col * 100 / nx}%;top:${row * 100 / ny}%;width:${100 / nx}%;height:${100 / ny}%;`;
+      img.addEventListener('load', () => note.remove());
+      img.addEventListener('error', () => img.remove());
+      img.src = `/maptile/${r.x + col}/${r.y + ny - 1 - row}?grid=${encodeURIComponent(loginGrid())}`;
+      pic.appendChild(img);
+    }
   }
   const name = el('button', 'tbtn map-name', r.agents ? `${r.name}  (${r.agents} here)` : r.name);
   name.title = `Teleport to ${r.name} (${sx} x ${sy} m, grid ${r.x},${r.y})`;

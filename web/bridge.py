@@ -1358,6 +1358,7 @@ class Session:
             self.inventory_root = roots[0].get("folder_id") if roots else None
         except Exception:
             self.inventory_root = None
+        _map_grids.add(_map_grid_key(login_uri))
         self.circuit_code = int(result["circuit_code"])
         sim_ip = result["sim_ip"]
         sim_port = int(result["sim_port"])
@@ -8144,6 +8145,49 @@ async def serve_upload_document(reader, headers, writer, path):
     await _send("200 OK", {"ok": True, "message": "Uploaded", **result})
 
 
+# Grids someone has logged in to: the only hosts /maptile will fetch from.
+_map_grids = set()
+MAP_TILE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _map_grid_key(uri):
+    """'http://Host:9203/' and 'host:9203' -> 'host:9203'."""
+    uri = (uri or "").strip().lower()
+    if "://" not in uri:
+        uri = "http://" + uri
+    return urllib.parse.urlsplit(uri).netloc
+
+
+def _fetch_map_tile(grid, x, y):
+    """The grid map service's top-down picture of one 256 m cell, or None."""
+    try:
+        with urllib.request.urlopen(f"http://{grid}/map-1-{x}-{y}-objects.jpg", timeout=8) as r:
+            data = r.read(MAP_TILE_MAX_BYTES + 1)
+    except Exception:
+        return None
+    if len(data) > MAP_TILE_MAX_BYTES or not data.startswith(b"\xff\xd8\xff"):
+        return None
+    return data
+
+
+async def serve_map_tile(writer, path):
+    """GET /maptile/<x>/<y>?grid=host:port. Proxied because the page is https
+    and the grid's map service usually is not."""
+    parsed = urllib.parse.urlsplit(path)
+    grid = _map_grid_key(urllib.parse.parse_qs(parsed.query).get("grid", [""])[0])
+    m = re.fullmatch(r"/maptile/(\d{1,5})/(\d{1,5})", parsed.path)
+    data = None
+    if m and grid in _map_grids:
+        data = await asyncio.get_event_loop().run_in_executor(
+            None, _fetch_map_tile, grid, int(m.group(1)), int(m.group(2)))
+    if data is None:
+        writer.write(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    else:
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: max-age=300\r\n"
+                     + f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
+    await writer.drain()
+
+
 async def handle_conn(reader, writer):
     try:
         req = await read_http_request(reader)
@@ -8163,6 +8207,8 @@ async def handle_conn(reader, writer):
                     await serve_upload_document(reader, headers, writer, path)
                 elif method == "GET" and clean_path.rstrip("/") == "/inv_document":
                     await serve_inv_document(writer, path)
+                elif method == "GET" and clean_path.startswith("/maptile/"):
+                    await serve_map_tile(writer, path)
                 elif clean_path.startswith("/texture/"):
                     texture_id = clean_path[len("/texture/"):]
                     try:

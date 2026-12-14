@@ -1187,6 +1187,7 @@ class Session:
         # Media on a prim (web pages on faces): ObjectMedia cap, last media
         # version seen per localId, and the viewer page's host (for framing checks).
         self.object_media_url = None
+        self.physics_data_url = None
         self._media_versions = {}
         self._media_sem = asyncio.Semaphore(2)
         self.page_host = ""
@@ -1447,7 +1448,9 @@ class Session:
                    # the browser as a `sim_features` message.
                    "SimulatorFeatures",
                    # Media on a prim: per-face web page URLs (GET verb).
-                   "ObjectMedia")
+                   "ObjectMedia",
+                   # Physics shape type of one object: "None" is walk-through.
+                   "GetObjectPhysicsData")
 
     def _negotiate_caps_blocking(self, seed_cap):
         names = "".join(f"<string>{n}</string>" for n in self.CAPS_WANTED)
@@ -1593,6 +1596,7 @@ class Session:
                 self.event_queue_url = found.get("EventQueueGet")
                 self.sim_features_url = found.get("SimulatorFeatures")
                 self.object_media_url = found.get("ObjectMedia")
+                self.physics_data_url = found.get("GetObjectPhysicsData")
                 if self.object_media_url:
                     # Objects that announced media before the caps arrived.
                     for o in list(self.objects.values()):
@@ -1753,6 +1757,29 @@ class Session:
         status = resp.status
         conn.close()
         return status, payload
+
+    async def send_physics_shape(self, full_id):
+        """Tell the browser one object's physics shape type (0 prim, 1 none,
+        2 convex hull). One id per request: OpenSim's handler writes broken
+        XML for a longer list."""
+        if not self.physics_data_url:
+            return
+        try:
+            full_id = str(uuidlib.UUID(str(full_id)))
+            body = llsd.format_xml({"object_ids": [uuidlib.UUID(full_id)]})
+            status, raw = await asyncio.get_event_loop().run_in_executor(
+                None, self._cap_post_blocking, self.physics_data_url, body)
+            if status != 200:
+                raise RuntimeError(f"HTTP {status}")
+            entry = next(iter(llsd.parse(raw).values()), None)
+            if entry is None:
+                return
+            shape = int(entry["PhysicsShapeType"])
+        except Exception as e:
+            _log(f"physics shape {str(full_id)[:8]} failed: {e}")
+            return
+        _log(f"physics shape {full_id[:8]} = {shape}")
+        await self.to_browser({"type": "physics_shape", "fullId": full_id, "shape": shape})
 
     async def voice_cap(self, req_id, cap, body):
         # Browser -> sim voice capability proxy for WebRTC voice. The browser
@@ -8425,6 +8452,10 @@ async def dispatch(session: Session, cmd: dict):
     elif t == "stand":
         _log("dispatch stand")
         await session.send_stand()
+    elif t == "physics_shape":
+        task = asyncio.ensure_future(session.send_physics_shape(cmd.get("fullId", "")))
+        session._background_tasks.add(task)
+        task.add_done_callback(session._background_tasks.discard)
     elif t == "diag":
         # Client-side scene snapshot (see app.js sendSceneDiag). Rendering
         # faults are invisible from here -- this log only ever saw what was

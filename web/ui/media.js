@@ -130,6 +130,37 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     lightbox.el.remove();
     lightbox = null;
   }
+  // Rotate / flip buttons for a texture shown full screen. They only turn the
+  // picture on screen; the object in the world is not touched.
+  function textureTools(img) {
+    let turn = 0, flipX = 1, flipY = 1;
+    const apply = () => {
+      // Flip is written first, so it mirrors what is on screen after turning.
+      img.style.transform = `scale(${flipX}, ${flipY}) rotate(${turn}deg)`;
+      const sideways = turn % 180 !== 0;
+      img.style.maxWidth = sideways ? '100vh' : '100vw';
+      img.style.maxHeight = sideways ? '100vw' : '100vh';
+    };
+    const bar = document.createElement('div');
+    Object.assign(bar.style, { position: 'absolute', bottom: '16px', left: '50%', transform: 'translateX(-50%)',
+      display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center', width: 'max-content', maxWidth: '96vw', cursor: 'default' });
+    bar.addEventListener('click', (e) => e.stopPropagation());   // the margin closes the view
+    const button = (label, action) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      Object.assign(b.style, { padding: '8px 14px', borderRadius: '6px', border: '1px solid rgba(150,195,235,.35)',
+        background: 'rgba(20,24,32,0.9)', color: '#eee', font: '14px system-ui, sans-serif', cursor: 'pointer' });
+      b.addEventListener('click', () => { action(); apply(); });
+      bar.append(b);
+    };
+    button('\u27f2 Rotate left', () => { turn -= 90; });
+    button('\u27f3 Rotate right', () => { turn += 90; });
+    button('\u2194 Flip', () => { flipX = -flipX; });
+    button('\u2195 Flip', () => { flipY = -flipY; });
+    button('180\u00b0', () => { turn += 180; });
+    button('Flip + 180\u00b0', () => { flipX = -flipX; turn += 180; });
+    return bar;
+  }
   function showFull(src, pageUrl, onClick) {
     closeLightbox();
     const armedAt = Date.now() + 400;
@@ -159,6 +190,7 @@ export function createMediaLayer({ THREE, camera, renderer, container, objectMes
     const onKey = (e) => { if (e.key === 'Escape' || e.code === 'Escape') { e.stopPropagation(); e.preventDefault(); closeLightbox(); } };
     window.addEventListener('keydown', onKey, true);
     if (pageUrl) el.append(img, link); else el.append(img);
+    if (typeof src !== 'string') el.append(textureTools(img));
     // With the mouse captured (look mode) the browser eats the first Escape to release
     // it, so Escape would never reach us: release it ourselves.
     try { document.exitPointerLock && document.exitPointerLock(); } catch {}

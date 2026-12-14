@@ -40,7 +40,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.32 (2026-12-14) - region ground textures and heights read correctly';
+const APP_BUILD = 'v2.4.38 (2026-12-14) - 180 and flip+180 buttons in the texture view';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -1242,6 +1242,33 @@ let lastBlockLid = null, lastBlockDirX = 0, lastBlockDirZ = 0;
 // standing. Written by the animate loop.
 let moveDirX = 0, moveDirZ = 0, moveSpeedNow = 0, lastMoveT = 0, lastFlyVertT = 0, flyVertSpeedNow = 0;
 const serverStall = createServerStall();
+// Objects the sim does not collide with (physics shape "None") must not stop us
+// here either. Asked once per object, only for one that has just blocked us.
+const physicsShapeAsked = new Map();   // fullId -> localId
+function askPhysicsShape(lid) {
+  const fullId = lid != null && objectState.get(lid)?.fullId;
+  if (!fullId || physicsShapeAsked.has(fullId)) return;
+  physicsShapeAsked.set(fullId, lid);
+  send({ type: 'physics_shape', fullId });
+}
+// Every backwards jump of our own avatar, whatever corrected it, goes to the
+// bridge log with what was in the way, so pushbacks can be traced to objects.
+const pushbackLast = new THREE.Vector3();
+let pushbackLogT = 0;
+function logPushback(now) {
+  const dx = playerPos.x - pushbackLast.x, dz = playerPos.z - pushbackLast.z;
+  pushbackLast.copy(playerPos);
+  const back = -(dx * moveDirX + dz * moveDirZ);
+  if (!(moveSpeedNow > 0) || back < 0.15 || back > SERVER_SNAP_TELEPORT_DISTANCE || now - pushbackLogT < 500) return;
+  pushbackLogT = now;
+  const st = now - lastCollisionBlockT < 3000 ? objectState.get(lastBlockLid) : null;
+  send({ type: 'diag', text: JSON.stringify({ pushback: {
+    at: [+playerPos.x.toFixed(1), +(-playerPos.z).toFixed(1), +playerPos.y.toFixed(1)],
+    back: +back.toFixed(2), drift: +playerPos.distanceTo(serverPlayerPos).toFixed(2),
+    blocker: st ? (st.name || st.fullId) : null, frameMs: Math.round(now - pushbackFrameT) } }) });
+}
+let pushbackFrameT = 0;
+
 function maybeSnapToServer(serverPos) {
   const dist = playerPos.distanceTo(serverPos);
   if (dist <= SERVER_SNAP_DISTANCE) return false;
@@ -3586,6 +3613,69 @@ function touchObject(localId) {
   send({ type: 'touch', localId });
   reportTouchedObject(localId);
 }
+
+// The click menu. It waits a moment so that a double click (touch / teleport)
+// never opens it.
+const OBJECT_MENU_DELAY_MS = 250;
+let objectMenu = null, objectMenuTimer = null;
+function hideObjectMenu() {
+  if (objectMenuTimer) { clearTimeout(objectMenuTimer); objectMenuTimer = null; }
+  if (objectMenu) { objectMenu.remove(); objectMenu = null; }
+}
+function offerObjectMenu(e) {
+  hideObjectMenu();
+  const locked = mouseDownWasLocked;
+  const r = renderer.domElement.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  raycaster.setFromCamera(locked ? mouseUV
+    : { x: ((e.clientX - r.left) / r.width) * 2 - 1, y: -((e.clientY - r.top) / r.height) * 2 + 1 }, camera);
+  raycaster.far = 60;
+  for (const hit of raycaster.intersectObjects(pickRoots, true)) {
+    let root = hit.object;
+    while (root && !pickLocalId.has(root)) root = root.parent;
+    if (!root || root.visible === false || isGhostObject(root)) continue;
+    const lid = pickLocalId.get(root);
+    const st = objectState.get(lid);
+    if (!st || st.isAvatar) return;
+    const mats = hit.object.userData._realMaterial || hit.object.material;
+    const mat = Array.isArray(mats) ? mats[hit.face ? hit.face.materialIndex : 0] : mats;
+    const x = locked ? r.left + r.width / 2 : e.clientX;
+    const y = locked ? r.top + r.height / 2 : e.clientY;
+    objectMenuTimer = setTimeout(() => showObjectMenu(lid, st.name, mat && mat.map, x, y), OBJECT_MENU_DELAY_MS);
+    return;
+  }
+}
+function showObjectMenu(lid, name, map, x, y) {
+  objectMenuTimer = null;
+  if (document.pointerLockElement) document.exitPointerLock();
+  const menu = document.createElement('div');
+  menu.id = 'object-menu';
+  menu.style.cssText = 'position:fixed;z-index:10000;min-width:150px;padding:6px;border-radius:8px;' +
+    'background:rgba(20,30,45,.94);border:1px solid rgba(150,195,235,.3);color:#eee;font:13px system-ui,sans-serif';
+  const title = document.createElement('div');
+  title.textContent = name || 'Object';
+  title.style.cssText = 'padding:2px 8px 6px;opacity:.7;max-width:220px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis';
+  menu.appendChild(title);
+  const item = (label, enabled, action) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.disabled = !enabled;
+    b.style.cssText = 'display:block;width:100%;text-align:left;padding:7px 8px;margin:0;border:0;border-radius:5px;' +
+      'background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:' + (enabled ? '1' : '.4');
+    b.addEventListener('click', () => { hideObjectMenu(); action(); });
+    menu.appendChild(b);
+  };
+  item('Touch', true, () => touchObject(lid));
+  item('See texture', !!map, () => {
+    if (!mediaLayer.viewTexture(map)) flashNotice('This texture is not loaded yet');
+  });
+  item('Cancel', true, () => {});
+  document.body.appendChild(menu);
+  menu.style.left = Math.max(4, Math.min(x, window.innerWidth - menu.offsetWidth - 4)) + 'px';
+  menu.style.top = Math.max(4, Math.min(y, window.innerHeight - menu.offsetHeight - 4)) + 'px';
+  objectMenu = menu;
+}
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideObjectMenu(); });
 
 // Temporary companion to sendSceneDiag: touching a prim also reports what the
 // browser thinks that prim *is*. "The poster is rotated 180 degrees" can mean
@@ -8871,6 +8961,9 @@ function handleBridgeMessage(msg) {
       onLoggedIn(msg);
       maybeAutoStartVoice();
       break;
+    case 'physics_shape':
+      if (msg.shape === 1) markNonSolid(physicsShapeAsked.get(msg.fullId));
+      break;
     case 'object_media':
       mediaLayer.setFaces(msg.localId, msg.faces);
       break;
@@ -9499,7 +9592,7 @@ function onLoggedIn(msg) {
     waterUniforms.uRegionSize.value.set(regionSize[0], regionSize[1]);
     if (waterHeightmapArmed) refreshWaterHeightmap();
   }
-  addChatLine('System', `Logged in as ${msg.firstName} ${msg.lastName}. Click the 3D view to look around. Double-click or T to touch, G to sit.`);
+  addChatLine('System', `Logged in as ${msg.firstName} ${msg.lastName}. Click the 3D view to look around. Click an object to touch it, double-click to teleport, G to sit.`);
   if (!window._diagTimer) window._diagTimer = setInterval(sendSceneDiag, 3000);
 }
 
@@ -10901,24 +10994,13 @@ function setTpHint(on) {
 }
 
 renderer.domElement.addEventListener('dblclick', (e) => {
-  if (e.shiftKey && loggedIn) {
-    // Shift+double-click: teleport onto any surface, objects included.
-    teleportToCursor(true, e);
-    e.preventDefault();
-  } else if (selectedLocalId != null && isClickableObject(objectState.get(selectedLocalId), selectedLocalId)) {
-    // Touch/sit/buy/open objects (the ones with the cyan outline) keep
-    // double-click = touch; Shift+double-click teleports onto them instead.
-    // Say so: a teleport that silently became a touch read as "TP is broken".
-    touchObject(selectedLocalId);
-    const nm = objectState.get(selectedLocalId)?.name;
-    flashNotice(`Touched ${nm ? `"${nm}"` : 'object'} — Shift+double-click to teleport onto it`);
-    e.preventDefault();
-  } else if (loggedIn && !clickTeleport) {
-    // Bare ground or a plain object (wall, floor, bridge): teleport onto the
-    // surface under the cursor.
-    teleportToCursor(true, e);
-    e.preventDefault();
-  }
+  hideObjectMenu();
+  if (!loggedIn) return;
+  // Always teleport: touching is in the click menu (and on the right button).
+  // Single-click teleport (/click on) has already moved us, except onto objects.
+  const sent = clickTeleport && selectedLocalId == null && !e.shiftKey ? null : teleportToCursor(true, e);
+  send({ type: 'diag', text: JSON.stringify({ dblclick: { sent, locked: document.pointerLockElement === renderer.domElement, selected: selectedLocalId } }) });
+  e.preventDefault();
 });
 // While playing (pointer locked) the right mouse button drives backward
 // walk instead of touching, so suppress both the touch-on-right-click and
@@ -10985,6 +11067,7 @@ function pickFocusPoint() {
   return null;
 }
 renderer.domElement.addEventListener('mousedown', (e) => {
+  hideObjectMenu();
   if (e.button === 0) { mouseState.left = true; e.preventDefault(); }
   else if (e.button === 2) { mouseState.right = true; e.preventDefault(); }
   mouseDragStartRot = { yaw: yawEuler, pitch: pitchEuler, alt: e.altKey };
@@ -11028,34 +11111,14 @@ window.addEventListener('mouseup', (e) => {
       if (!solid || ph.distance <= solid.distance + 0.5) pictureOpened = mediaLayer.openPicture(ph.lid);
     }
   }
-  // Flat panels (posters, signs, screens): a click also shows the texture full screen.
+  // Left click on an object: ask what to do with it.
   if (!pictureOpened && e.button === 0 && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && loggedIn) {
     try {
-      const r = renderer.domElement.getBoundingClientRect();
-      if (r.width && r.height) {
-        raycaster.setFromCamera(mouseDownWasLocked ? mouseUV
-          : { x: ((e.clientX - r.left) / r.width) * 2 - 1, y: -((e.clientY - r.top) / r.height) * 2 + 1 }, camera);
-        raycaster.far = 60;
-        const hit = raycaster.intersectObjects(pickRoots, true)[0];
-        const o = hit && hit.object;
-        const sc = o && o.userData && o.userData._scale;
-        if (hit && sc && sc.length === 3) {
-          const d = [...sc].map(Math.abs).sort((x, y) => x - y);
-          const mats = o.userData._realMaterial || o.material;
-          const mat = Array.isArray(mats) ? mats[hit.face ? hit.face.materialIndex : 0] : mats;
-          if (d[0] <= 0.4 && d[1] >= 0.7 && mat && mat.map) {
-            const panelLid = o.userData._localId;
-            // The view does not replace the in-world click: touch the panel too, so its script runs
-            // (once -- a click in the view only closes it).
-            pictureOpened = mediaLayer.viewTexture(mat.map);
-            if (pictureOpened && panelLid != null) touchObject(panelLid);
-          }
-        }
-      }
-    } catch (err) { console.warn('[media] panel view failed', err); }
+      if (selectedLocalId != null && mediaLayer.openPicture(selectedLocalId)) pictureOpened = true;
+      else offerObjectMenu(e);
+    } catch (err) { console.warn('[menu] object menu failed', err); }
   }
-  if (!pictureOpened && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
-    if (e.button === 0) mediaLayer.openPicture(selectedLocalId);
+  if (!pictureOpened && e.button !== 0 && !altDrive && rotDist < 0.02 && e.target === renderer.domElement && selectedLocalId != null && loggedIn) {
     raycaster.setFromCamera(mouseUV, camera);
     raycaster.far = TOUCH_RANGE;
     const hits = raycaster.intersectObjects(pickRoots, true);
@@ -11387,7 +11450,7 @@ if (!touchBtn) {
   touchBtn.id = 'touch-btn';
   touchBtn.className = 'tbtn';
   touchBtn.textContent = 'Touch';
-  touchBtn.title = 'Touch the object you are aiming at (same as T, E or double-click): triggers its script, e.g. opens a menu or a door';
+  touchBtn.title = 'Touch the object you are aiming at (same as T or E): triggers its script, e.g. opens a menu or a door';
   touchBtn.addEventListener('click', () => { if (selectedLocalId!=null) touchObject(selectedLocalId); });
   document.getElementById('toolbar').prepend(touchBtn);
 }
@@ -13666,6 +13729,7 @@ function animate(rafStamp, xrFrame) {
       if (want > 1e-4 && got < want * 0.35) {
         lastCollisionBlockT = performance.now();
         lastBlockLid = coll.blockerLid ?? null;
+        askPhysicsShape(lastBlockLid);
         lastBlockDirX = move.x / want; lastBlockDirZ = move.z / want;
       }
     }
@@ -13703,6 +13767,13 @@ function animate(rafStamp, xrFrame) {
     if (haveServerPos && !isMoving && !flying && !selfSitting && performance.now() - lastMoveT > 1500) {
       const ex = serverPlayerPos.x - playerPos.x, ez = serverPlayerPos.z - playerPos.z;
       if (ex * ex + ez * ez > 0.09) {
+        if (ex * ex + ez * ez > 0.25 && performance.now() - pushbackLogT > 1500) {
+          pushbackLogT = performance.now();
+          send({ type: 'diag', text: JSON.stringify({ pushback: {
+            kind: 'glide-after-stop', back: +Math.hypot(ex, ez).toFixed(2),
+            at: [+playerPos.x.toFixed(1), +(-playerPos.z).toFixed(1), +playerPos.y.toFixed(1)],
+            sim: [+serverPlayerPos.x.toFixed(1), +(-serverPlayerPos.z).toFixed(1)] } }) });
+        }
         const k = Math.min(1, dt * 5);
         playerPos.x += ex * k;
         playerPos.z += ez * k;
@@ -13840,6 +13911,8 @@ function animate(rafStamp, xrFrame) {
     // hung from: deliberate moves track with ~100ms lag, 5-10Hz jitter never
     // reaches the eye. Teleports (>5m jump) snap, never glide. Gameplay
     // (playerPos itself) untouched.
+    logPushback(performance.now());
+    pushbackFrameT = performance.now();
     if (!smoothLookInit || lookTarget.distanceToSquared(smoothLook) > 25) {
       smoothLook.copy(lookTarget);
       smoothLookInit = true;

@@ -14,7 +14,7 @@
 <style>
   html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: system-ui, sans-serif; overflow: hidden; }
   #canvas-wrap { position: absolute; inset: 0; }
-  #red-frame { position: fixed; inset: 0; border: 10px solid #e00; box-sizing: border-box; pointer-events: none; z-index: 9999; }
+  #red-frame { position: fixed; inset: 0; border: 1px solid #e00; box-sizing: border-box; pointer-events: none; z-index: 9999; }
   canvas { display: block; width: 100%; height: 100%; }
 
   /* A frame around the 3D view. Overlay only, never a layout box: the
@@ -709,12 +709,12 @@
        every console line and stack trace, so it is what a log claims the
        build is -- and it sat at 2.0.10 while 2.0.11, 2.0.12 and 2.0.13
        shipped, which is exactly how a v2.0.13 banner came to be read off
-       lines all labelled app.js?v=2.4.31 It is also the only defence left
+       lines all labelled app.js?v=2.4.32 It is also the only defence left
        if a caching proxy is ever put in front of the bridge. -->
   <script type="module" src="ui/windows.js?v=2.4.2"></script>
   <script type="module" src="ui/inventory.js?v=2.4.2"></script>
   <script type="module" src="ui/editor.js?v=2.4.2"></script>
   <script type="module" src="ui/map.js?v=5"></script>
-  <script type="module" src="app.js?v=2.4.31"></script>
+  <script type="module" src="app.js?v=2.4.32"></script>
 </body>
 </html>

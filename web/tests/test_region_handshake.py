@@ -16,10 +16,11 @@ import bridge
 
 def terrain_tail(detail_ids, start_height, height_range, *, truncate_to=None):
     """Build the RegionInfo tail parse_region_handshake_terrain expects,
-    starting right after WaterHeight: BillableFactor, CacheID, then the 4
-    detail UUIDs, then start-height and height-range floats."""
+    starting right after WaterHeight: BillableFactor, CacheID, the 4 unused
+    TerrainBase UUIDs, the 4 detail UUIDs, then start-height and height-range floats."""
     body = struct.pack("<f", 0.0)                      # BillableFactor
     body += uuid.uuid4().bytes                          # CacheID
+    body += bytes(64)                                   # TerrainBase0-3, zeros as OpenSim sends
     for d in detail_ids:
         body += uuid.UUID(d).bytes
     body += struct.pack("<ffff", *start_height)
@@ -62,7 +63,7 @@ class ParseRegionHandshakeTerrain(unittest.TestCase):
 
     def test_truncated_packet_reports_error_not_exception(self):
         ids = [str(uuid.uuid4()) for _ in range(4)]
-        data = terrain_tail(ids, [0, 10, 20, 30], [5, 5, 5, 5], truncate_to=40)
+        data = terrain_tail(ids, [0, 10, 20, 30], [5, 5, 5, 5], truncate_to=100)
         terrain, err = bridge.parse_region_handshake_terrain(data, 0)
         self.assertIsNone(terrain)
         self.assertIsNotNone(err)

@@ -7149,7 +7149,7 @@ def parse_region_handshake_terrain(data, pos):
     Picks up exactly where _handle_region_handshake's own parsing (RegionFlags
     through WaterHeight) leaves off. Field order follows LLViewerRegion::
     unpackRegionHandshake() (indra/newview/llviewerregion.cpp): BillableFactor,
-    CacheID, then TerrainDetail0-3 (UUID x4), TerrainStartHeight00/01/10/11
+    CacheID, TerrainBase0-3 (UUID x4, unused), TerrainDetail0-3 (UUID x4), TerrainStartHeight00/01/10/11
     (F32 x4), TerrainHeightRange00/01/10/11 (F32 x4). LLVLComposition's corner
     enum maps SOUTHWEST=0 (wire "00"), SOUTHEAST=1 ("01"), NORTHWEST=2 ("10"),
     NORTHEAST=3 ("11"), so the returned start/range arrays are [SW, SE, NW, NE].
@@ -7172,6 +7172,7 @@ def parse_region_handshake_terrain(data, pos):
     try:
         pos += 4    # BillableFactor
         pos += 16   # CacheID
+        pos += 64   # TerrainBase0-3 (obsolete, sent as zeros)
         detail_ids = []
         for _ in range(4):
             detail_ids.append(bytes_to_uuid(data[pos:pos + 16])); pos += 16

@@ -40,7 +40,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.42 (2026-12-14) - particle sprites kept loaded; no uphill snap-back';
+const APP_BUILD = "v2.4.43 (2026-12-14) - far in-use textures shrink when over budget";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -2135,7 +2135,86 @@ function enforceTextureBudget(budgetMs = 4) {
     }
   }
   if (cursor.i >= cursor.keys.length) textureBudgetCursor = null;
-  if (cacheStats.texBytes > TEX_BUDGET_BYTES) cacheStats.texFailedEvict++;
+  if (cacheStats.texBytes > TEX_BUDGET_BYTES) {
+    cacheStats.texFailedEvict++;
+    try { downgradeFarTextures(); } catch {}
+  }
+}
+
+// Eviction only frees textures nothing uses, and with a wide draw distance nearly
+// everything is in use -- while upgrades only ever sharpen: every surface walked
+// past stayed at the 512 edge for good, and the cache grew to GBs against a 256MiB
+// budget. Over budget, in-use textures that are sharper than their nearest user now
+// wants are scaled down in place (no refetch; the next close-up upgrades them
+// again), the most bytes saved first. At most once per DOWNGRADE_INTERVAL_MS.
+const DOWNGRADE_INTERVAL_MS = 2000;
+const DOWNGRADE_MAX_INFLIGHT = 32;
+let downgradeLastAt = 0, downgradesInFlight = 0;
+const texDowngrades = { done: 0, savedBytes: 0 };
+function downgradeFarTextures() {
+  const now = performance.now();
+  if (now - downgradeLastAt < DOWNGRADE_INTERVAL_MS || downgradesInFlight) return;
+  downgradeLastAt = now;
+  if (typeof createImageBitmap !== 'function') return;
+  // Nearest (lowest) priority per texture over every prim using it; a texture
+  // with no known prim user (avatars, terrain, HUD) is left alone.
+  const prioById = new Map();
+  const ids = new Set();
+  for (const [, mesh] of objectMeshes) {
+    if (!mesh) continue;
+    ids.clear();
+    try { mesh.traverse((o) => collectObjectTexIds(o, ids)); } catch { continue; }
+    if (!ids.size) continue;
+    const prio = meshTexturePriority(mesh);
+    for (const id of ids) {
+      const cur = prioById.get(id);
+      if (cur === undefined || prio < cur) prioById.set(id, prio);
+    }
+  }
+  const cands = [];
+  for (const [id, prio] of prioById) {
+    const tex = textureCache.get(id);
+    const ud = tex && tex.userData;
+    if (!ud || !ud.ready || ud.upgrading || ud.failed) continue;
+    const img = tex.image;
+    if (!img || typeof ImageBitmap === 'undefined' || !(img instanceof ImageBitmap)) continue;
+    const want = wantedTextureEdge(prio);
+    const big = Math.max(img.width, img.height);
+    if (!(big > want)) continue;
+    const k = want / big;
+    const w = Math.max(1, Math.round(img.width * k)), h = Math.max(1, Math.round(img.height * k));
+    cands.push({ tex, want, w, h, saved: (img.width * img.height - w * h) * 4 * 1.33 });
+  }
+  cands.sort((a, b) => b.saved - a.saved);
+  let excess = cacheStats.texBytes - TEX_BUDGET_BYTES;
+  for (const c of cands) {
+    if (excess <= 0 || downgradesInFlight >= DOWNGRADE_MAX_INFLIGHT) break;
+    excess -= c.saved;
+    const { tex, want } = c;
+    const src = tex.image;
+    // upgrading blocks a concurrent sharpen or eviction from racing this swap;
+    // whichever finishes, the texture never loses its pixels.
+    tex.userData.upgrading = true;
+    downgradesInFlight++;
+    // The source is already flipped for WebGL: resize only, no second flip.
+    createImageBitmap(src, { resizeWidth: c.w, resizeHeight: c.h, resizeQuality: 'medium' }).then((bm) => {
+      downgradesInFlight--;
+      if (textureCache.get(tex.userData.texId) !== tex || tex.image !== src) {
+        tex.userData.upgrading = false;
+        try { bm.close(); } catch {}
+        return;
+      }
+      texDowngrades.done++;
+      texDowngrades.savedBytes += c.saved;
+      // applyTextureUpload counts a settle; count the matching issue so the
+      // HUD's settled/issued stays paired.
+      texIssued++;
+      stageTextureUpload(tex, bm, want);
+    }).catch(() => {
+      downgradesInFlight--;
+      tex.userData.upgrading = false;
+    });
+  }
 }
 
 // Sculpt geometry budget: same LRU shape, keyed on estimated attribute bytes.
@@ -4433,7 +4512,7 @@ function updateHudStats() {
         hitch: { peak: +peakMs.toFixed(0), avg: +avgMs.toFixed(1), shed: shedLevel,
                  q: msgQueue.length, objs: objectMeshes.size, w: workerPctSnapshot(),
                  texBytes: Math.round(cacheStats.texBytes), texEvict: cacheStats.texEvict,
-                 texFailedEvict: cacheStats.texFailedEvict, geoBytes: Math.round(cacheStats.geoBytes),
+                 texFailedEvict: cacheStats.texFailedEvict, texDown: texDowngrades.done, texDownMB: Math.round(texDowngrades.savedBytes / 1048576), geoBytes: Math.round(cacheStats.geoBytes),
                  geoEvict: cacheStats.geoEvict, mem,
                  draws: renderer.info.render.calls, tris: renderer.info.render.triangles,
                  pixelRatio: +renderPixelRatio.toFixed(2),

@@ -40,7 +40,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.41 (2026-12-14) - soft sprite instead of white squares until a particle texture loads';
+const APP_BUILD = 'v2.4.42 (2026-12-14) - particle sprites kept loaded; no uphill snap-back';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -1289,8 +1289,10 @@ function maybeSnapToServer(serverPos) {
     // 1.2 s of lag was enough on CraftSim; a busy stock sim (SynthSim, 3000+
     // objects in view) delivers our own position ~1.5-2 s late, and every tick
     // past the window was a pull-back felt as a stutter.
+    // On a slope the lagging copy is also lower or higher than us, by up to the lag
+    // itself on a 45-degree climb: a fixed 2m vertical limit snapped every uphill walk.
     if (along < 0 && -along <= moveSpeedNow * 2.2 + 1 && lateral <= SERVER_SNAP_DISTANCE &&
-        Math.abs(serverPos.y - playerPos.y) <= vTol) return false;
+        Math.abs(serverPos.y - playerPos.y) <= vTol - along) return false;
   }
   // Pushing into a wall: local collision stopped us but the sim kept its own
   // differently-slid copy -- snapping would yank the avatar back through the
@@ -2037,8 +2039,11 @@ function collectMaterialTexIds(m, used) {
   // Generic backstop: any texture-valued uniform on a compiled custom shader,
   // so the next onBeforeCompile material does not have to remember the line
   // above to keep its pixels.
-  const uniforms = ud.shader && ud.shader.uniforms;
-  if (uniforms) {
+  // A plain ShaderMaterial (particles) holds its textures in its own .uniforms, not in
+  // .map or an onBeforeCompile shader: missing them got a particle sprite evicted to the
+  // 1x1 white pixel while still marked ready, so every particle drew a white square.
+  for (const uniforms of [ud.shader && ud.shader.uniforms, m.uniforms]) {
+    if (!uniforms) continue;
     for (const name of Object.keys(uniforms)) {
       const v = uniforms[name] && uniforms[name].value;
       if (v && v.isTexture && v.userData && v.userData.texId) used.add(v.userData.texId);

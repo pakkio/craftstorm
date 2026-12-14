@@ -40,7 +40,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.40 (2026-12-14) - TP here in the object click menu';
+const APP_BUILD = 'v2.4.41 (2026-12-14) - soft sprite instead of white squares until a particle texture loads';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -7973,6 +7973,7 @@ class SimpleParticles {
       blending: useAdditive ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
     this.mat = mat;
+    this.partTex = tex || null;
     this.points = new THREE.Points(geo, mat);
     this.points.frustumCulled = false;
     // Sim-frame accel (z-up) from the wire; converted per-frame below.
@@ -8022,6 +8023,11 @@ class SimpleParticles {
     this.glowAttr[i] = lerp(this.startGlow, this.endGlow);
   }
   update(dt) {
+    // Until the sprite texture has really arrived (or if it never does) loadTexture hands
+    // out a 1x1 white placeholder, which draws as opaque white squares. Show the soft
+    // round fallback sprite meanwhile.
+    const pt = this.partTex;
+    this.mat.uniforms.map.value = (pt && pt.userData && pt.userData.ready && !pt.userData.failed) ? pt : getParticleFallbackTexture();
     if (this.mat.uniforms.uPixelScale) this.mat.uniforms.uPixelScale.value = particlePixelScale();
     // Wire accel is sim-frame z-up; convert once per frame.
     const acc = simDirToLocal(this.accelSim);

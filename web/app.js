@@ -40,7 +40,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.39 (2026-12-14) - skin tone instead of white when a bake is missing, optional asset fallback';
+const APP_BUILD = 'v2.4.40 (2026-12-14) - TP here in the object click menu';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -3632,7 +3632,16 @@ function offerObjectMenu(e) {
   raycaster.setFromCamera(locked ? mouseUV
     : { x: ((e.clientX - r.left) / r.width) * 2 - 1, y: -((e.clientY - r.top) / r.height) * 2 + 1 }, camera);
   raycaster.far = 60;
+  const x = locked ? r.left + r.width / 2 : e.clientX;
+  const y = locked ? r.top + r.height / 2 : e.clientY;
+  // Land and sea only offer TP. Terrain or water in front of the first object hit wins.
+  let groundDist = Infinity, groundName = 'Ground', groundPoint = null;
+  const gt = raycaster.intersectObjects(terrainGroup.children, false)[0];
+  if (gt) { groundDist = gt.distance; groundPoint = gt.point.clone(); }
+  const gw = raycaster.intersectObject(water, false)[0];
+  if (gw && gw.distance < groundDist) { groundDist = gw.distance; groundName = 'Water'; groundPoint = gw.point.clone(); }
   for (const hit of raycaster.intersectObjects(pickRoots, true)) {
+    if (hit.distance > groundDist) break;
     let root = hit.object;
     while (root && !pickLocalId.has(root)) root = root.parent;
     if (!root || root.visible === false || isGhostObject(root)) continue;
@@ -3641,13 +3650,15 @@ function offerObjectMenu(e) {
     if (!st || st.isAvatar) return;
     const mats = hit.object.userData._realMaterial || hit.object.material;
     const mat = Array.isArray(mats) ? mats[hit.face ? hit.face.materialIndex : 0] : mats;
-    const x = locked ? r.left + r.width / 2 : e.clientX;
-    const y = locked ? r.top + r.height / 2 : e.clientY;
-    objectMenuTimer = setTimeout(() => showObjectMenu(lid, st.name, mat && mat.map, x, y), OBJECT_MENU_DELAY_MS);
+    const point = hit.point.clone();
+    objectMenuTimer = setTimeout(() => showObjectMenu(lid, st.name, mat && mat.map, x, y, point), OBJECT_MENU_DELAY_MS);
     return;
   }
+  if (groundPoint) {
+    objectMenuTimer = setTimeout(() => showObjectMenu(null, groundName, null, x, y, groundPoint), OBJECT_MENU_DELAY_MS);
+  }
 }
-function showObjectMenu(lid, name, map, x, y) {
+function showObjectMenu(lid, name, map, x, y, point) {
   objectMenuTimer = null;
   if (document.pointerLockElement) document.exitPointerLock();
   const menu = document.createElement('div');
@@ -3667,9 +3678,17 @@ function showObjectMenu(lid, name, map, x, y) {
     b.addEventListener('click', () => { hideObjectMenu(); action(); });
     menu.appendChild(b);
   };
-  item('Touch', true, () => touchObject(lid));
-  item('See texture', !!map, () => {
-    if (!mediaLayer.viewTexture(map)) flashNotice('This texture is not loaded yet');
+  if (lid != null) {
+    item('Touch', true, () => touchObject(lid));
+    item('See texture', !!map, () => {
+      if (!mediaLayer.viewTexture(map)) flashNotice('This texture is not loaded yet');
+    });
+  }
+  item('TP here', !!point, () => {
+    // Same landing as teleportToCursor: the sim moves us, with clearance so we stand on the surface.
+    send({ type: 'teleport', x: point.x, y: -point.z, z: point.y + 0.5 });
+    addChatLine('System', `Teleporting to (${point.x.toFixed(1)}, ${(-point.z).toFixed(1)}, ${point.y.toFixed(1)}) ${lid != null ? ' on an object' : ''}`);
+    worldAudio.uiSound('send');
   });
   item('Cancel', true, () => {});
   document.body.appendChild(menu);

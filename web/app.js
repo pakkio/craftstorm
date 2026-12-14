@@ -40,7 +40,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.29 (2026-12-14) - stop where the sim stops you, no more bouncing back';
+const APP_BUILD = 'v2.4.30 (2026-12-14) - terrain textures appear even when the first download is slow';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -905,17 +905,36 @@ function watchTerrainTextureLoads(mat, textures, attemptsLeft = 12) {
     setTimeout(() => watchTerrainTextureLoads(mat, textures, attemptsLeft - 1), 250);
     return;
   }
-  if (!goodTex) {
-    // Every slot failed (or is still stuck after ~3s, treated the same way):
-    // the blend has nothing real to show. Fall back to the plain procedural
-    // ground instead of leaving the fancy shader painting flat white -- the
-    // failure mode this function exists to avoid.
-    if (terrainMaterial === mat) {
+  const standIn = mat.userData.standIn;
+  // Replaced by another region's ground while we were waiting: stop.
+  if (terrainMaterial !== (standIn || mat)) return;
+  if (!goodTex || (standIn && anyPending)) {
+    // Nothing real to show yet (or every slot failed): use the plain
+    // procedural ground instead of letting the blend paint flat white.
+    if (!standIn) {
       const fallback = new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.FrontSide });
+      // Keeps the texture budget from evicting the slots we are waiting for.
+      fallback.userData.extraTextures = textures;
+      mat.userData.standIn = fallback;
       terrainMaterial = fallback;
       for (const m of terrainMeshes.values()) { if (m.material === mat) m.material = fallback; }
     }
+    // Slow is not failed: on a first visit the grid textures can take well over
+    // 3s. Keep waiting, and re-request any the loader dropped meanwhile.
+    if (anyPending) {
+      for (const t of textures) {
+        if (t && !t.userData.ready && !t.userData.failed) loadTexture(t.userData.texId, null, 1);
+      }
+      setTimeout(() => watchTerrainTextureLoads(mat, textures, 0), 1000);
+    }
     return;
+  }
+  if (standIn) {
+    mat.userData.standIn = null;
+    terrainMaterial = mat;
+    for (const m of terrainMeshes.values()) { if (m.material === standIn) m.material = mat; }
+    standIn.map.dispose();
+    standIn.dispose();
   }
   // At least one slot loaded: repoint any failed slot's sampler at it so a
   // missing texture borrows a real one's color instead of contributing white.

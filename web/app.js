@@ -40,7 +40,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.38 (2026-12-14) - 180 and flip+180 buttons in the texture view';
+const APP_BUILD = 'v2.4.39 (2026-12-14) - skin tone instead of white when a bake is missing, optional asset fallback';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -2279,6 +2279,8 @@ function fetchTextureNetwork(textureId, tex, attempt, edge, format, isUpgrade, u
       tex.userData.failed = true;
       try { tex.userData.reqState = 'failed'; } catch {}
       texSettled++;
+      // Let a Bakes-on-Mesh face give up its blank placeholder (see makePrimMaterial).
+      try { const cbs = tex.userData.failCbs; tex.userData.failCbs = null; if (cbs) for (const cb of cbs) cb(); } catch {}
     } else if (attempt < 10) {
       const delay = Math.min(500 * 1.6 ** attempt, 8000);
       try { if (!isUpgrade) tex.userData.reqState = 'queued'; } catch {}
@@ -6306,6 +6308,17 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
       mat.needsUpdate = true;
     }, priority);
     if (t && !mat.map) { mat.map = t; mat.needsUpdate = true; }
+    // An NPC's bake can be missing on the grid (404): the blank placeholder
+    // would stay on screen as a white body. Fall back to skin tone instead.
+    if (bomSlot && t && !t.userData.ready) {
+      const skinFallback = () => {
+        if (mat.map !== t) return;
+        mat.map = null; mat.color.set(0xdfbfa6); mat.userData.bomFallback = true; mat.needsUpdate = true;
+        dbg(`[craftstorm] BoM bake ${loadId.slice(0, 8)} missing on grid, using skin tone`);
+      };
+      if (t.userData.failed) queueMicrotask(skinFallback);
+      else (t.userData.failCbs ||= []).push(skinFallback);
+    }
   } else if (bomSlot) {
     // Bake not known yet: skin tone until refreshBomMaterials() swaps it in.
     mat.color.set(0xdfbfa6);

@@ -5759,6 +5759,17 @@ def _fetch_and_decode_texture(get_texture_url, texture_id, max_edge=MAX_TEXTURE_
     return _decode_texture_raw(raw, texture_id, max_edge, format)
 
 
+ASSET_FALLBACK_URL = os.environ.get("CRAFTSTORM_ASSET_FALLBACK_URL", "").rstrip("/")
+
+
+def _fetch_asset_fallback(asset_id):
+    """Raw asset data straight from the grid asset service (thread)."""
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", asset_id):
+        return 400, b""
+    with urllib.request.urlopen(f"{ASSET_FALLBACK_URL}/assets/{asset_id}/data", timeout=10) as r:
+        return r.status, r.read()
+
+
 def _fetch_texture_raw(get_texture_url, texture_id, viewer_asset_url=None):
     """Network half of the texture path (thread). Returns the JPEG2000 bytes."""
     status, raw = _fetch_texture_bytes(get_texture_url, texture_id)
@@ -5770,9 +5781,21 @@ def _fetch_texture_raw(get_texture_url, texture_id, viewer_asset_url=None):
         va_status, va_raw = _fetch_texture_bytes(viewer_asset_url, texture_id)
         if va_status == 200 and va_raw:
             status, raw = va_status, va_raw
+    fb_status = None
+    if (status != 200 or not raw) and ASSET_FALLBACK_URL:
+        # The sim 404s some assets Robust holds (NPC bakes). Same-host deploys can
+        # set CRAFTSTORM_ASSET_FALLBACK_URL=http://localhost:<Robust private port>.
+        try:
+            fb_status, fb_raw = _fetch_asset_fallback(texture_id)
+        except Exception:
+            fb_status, fb_raw = None, b""
+        if fb_status == 200 and fb_raw:
+            _log(f"texture {texture_id[:8]} served from asset fallback (caps: {status}/{va_status})")
+            status, raw = fb_status, fb_raw
     if status != 200:
         raise RuntimeError(f"GetTexture returned {status}"
-                           + (f", ViewerAsset returned {va_status}" if va_status is not None else ", no ViewerAsset cap"))
+                           + (f", ViewerAsset returned {va_status}" if va_status is not None else ", no ViewerAsset cap")
+                           + (f", asset fallback returned {fb_status}" if fb_status is not None else ""))
     return raw
 
 

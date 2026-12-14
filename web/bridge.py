@@ -495,7 +495,7 @@ TEXTURE_FETCH_TIMEOUT = 25
 # thread (it needs the Session and its caps), the decode of the fetched bytes
 # runs in the pool. CRAFTSTORM_DECODE_WORKERS=0 keeps the old in-thread path.
 # --------------------------------------------------------------------------
-DECODE_WORKERS = int(os.environ.get("CRAFTSTORM_DECODE_WORKERS", str(max(1, min(4, (os.cpu_count() or 2) - 1)))))
+DECODE_WORKERS = int(os.environ.get("CRAFTSTORM_DECODE_WORKERS", str(max(1, min(12, (os.cpu_count() or 2) - 1)))))
 _DECODE_POOL = None
 
 
@@ -8190,92 +8190,127 @@ async def serve_map_tile(writer, path):
     await writer.drain()
 
 
+# How long an idle keep-alive connection waits for the next request.
+KEEPALIVE_IDLE_SECONDS = 15
+
+
+class _KeepAliveWriter:
+    """Turns a route's "Connection: close" into keep-alive when the response
+    says where it ends (Content-Length, or a 204). Without it every texture and
+    mesh paid a new TCP + TLS handshake."""
+
+    def __init__(self, writer):
+        self._writer = writer
+        self._head_sent = False
+        self.reusable = False
+
+    def write(self, data):
+        if not self._head_sent:
+            self._head_sent = True
+            head, sep, body = data.partition(b"\r\n\r\n")
+            delimited = b"\r\nContent-Length: " in head or head.startswith(b"HTTP/1.1 204 ")
+            if sep and delimited and b"\r\nConnection: close" in head:
+                head = head.replace(b"\r\nConnection: close", b"\r\nConnection: keep-alive")
+                data = head + sep + body
+                self.reusable = True
+        self._writer.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self._writer, name)
+
+
+async def _serve_http(method, path, headers, reader, writer):
+    clean_path = path.split("?", 1)[0]
+    if method == "POST" and clean_path.rstrip("/") == "/mcp":
+        await serve_mcp(reader, headers, writer)
+    elif method == "POST" and clean_path.rstrip("/") == "/upload_document":
+        await serve_upload_document(reader, headers, writer, path)
+    elif method == "GET" and clean_path.rstrip("/") == "/inv_document":
+        await serve_inv_document(writer, path)
+    elif method == "GET" and clean_path.startswith("/maptile/"):
+        await serve_map_tile(writer, path)
+    elif clean_path.startswith("/texture/"):
+        texture_id = clean_path[len("/texture/"):]
+        try:
+            texture_id = str(uuidlib.UUID(texture_id))
+        except ValueError:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        else:
+            # Distance-graded textures (?edge=) + format negotiation
+            # (?format=webp). Missing/invalid params mean full auto.
+            # ?agent_id= routes multi-user bridges to the right caps.
+            edge, fmt = parse_texture_params(path)
+            await serve_texture(texture_id, writer, edge, fmt, _query_param(path, "agent_id"))
+    elif clean_path.startswith("/anim/"):
+        anim_id = clean_path[len("/anim/"):]
+        try:
+            anim_id = str(uuidlib.UUID(anim_id))
+        except ValueError:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        else:
+            await serve_anim(anim_id, writer, _query_param(path, "agent_id"))
+    elif clean_path.startswith("/media-snapshot/"):
+        await serve_media_snapshot(clean_path[len("/media-snapshot/"):], writer)
+    elif clean_path == "/music":
+        await serve_music(_query_param(path, "url") or "", writer, _query_param(path, "agent_id"))
+    elif clean_path.startswith("/sound/"):
+        sound_id = clean_path[len("/sound/"):]
+        try:
+            sound_id = str(uuidlib.UUID(sound_id))
+        except ValueError:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        else:
+            await serve_sound(sound_id, writer, _query_param(path, "agent_id"))
+    elif clean_path.startswith("/mesh/"):
+        mesh_id = clean_path[len("/mesh/"):]
+        try:
+            mesh_id = str(uuidlib.UUID(mesh_id))
+        except ValueError:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        else:
+            await serve_mesh(mesh_id, writer, _query_param(path, "agent_id"),
+                             _query_param(path, "lod") or "high",
+                             "gzip" in headers.get("accept-encoding", "").lower())
+    else:
+        await serve_static(path, writer)
+
+
 async def handle_conn(reader, writer):
     try:
         req = await read_http_request(reader)
-        if req is None:
+        while req is not None:
+            method, path, headers = req
+            if headers.get("upgrade", "").lower() == "websocket":
+                break
+            # Only a plain GET is safe to follow with another request: any other
+            # may leave an unread body in the stream.
+            plain_get = (method == "GET" and "content-length" not in headers
+                         and "transfer-encoding" not in headers
+                         and headers.get("connection", "").lower() != "close")
+            out = _KeepAliveWriter(writer) if plain_get else writer
+            await _serve_http(method, path, headers, reader, out)
+            if not plain_get or not out.reusable:
+                req = None
+                break
             try:
-                writer.close()
-            except Exception:
-                pass
+                req = await asyncio.wait_for(read_http_request(reader), KEEPALIVE_IDLE_SECONDS)
+            except asyncio.TimeoutError:
+                req = None
+        if req is not None and await ws_handshake(req[2], writer):
+            await handle_ws_client(reader, writer)
             return
-        method, path, headers = req
-        if headers.get("upgrade", "").lower() != "websocket":
-            try:
-                clean_path = path.split("?", 1)[0]
-                if method == "POST" and clean_path.rstrip("/") == "/mcp":
-                    await serve_mcp(reader, headers, writer)
-                elif method == "POST" and clean_path.rstrip("/") == "/upload_document":
-                    await serve_upload_document(reader, headers, writer, path)
-                elif method == "GET" and clean_path.rstrip("/") == "/inv_document":
-                    await serve_inv_document(writer, path)
-                elif method == "GET" and clean_path.startswith("/maptile/"):
-                    await serve_map_tile(writer, path)
-                elif clean_path.startswith("/texture/"):
-                    texture_id = clean_path[len("/texture/"):]
-                    try:
-                        texture_id = str(uuidlib.UUID(texture_id))
-                    except ValueError:
-                        writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        await writer.drain()
-                    else:
-                        # Distance-graded textures (?edge=) + format negotiation
-                        # (?format=webp). Missing/invalid params mean full auto.
-                        # ?agent_id= routes multi-user bridges to the right caps.
-                        edge, fmt = parse_texture_params(path)
-                        await serve_texture(texture_id, writer, edge, fmt, _query_param(path, "agent_id"))
-                elif clean_path.startswith("/anim/"):
-                    anim_id = clean_path[len("/anim/"):]
-                    try:
-                        anim_id = str(uuidlib.UUID(anim_id))
-                    except ValueError:
-                        writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        await writer.drain()
-                    else:
-                        await serve_anim(anim_id, writer, _query_param(path, "agent_id"))
-                elif clean_path.startswith("/media-snapshot/"):
-                    await serve_media_snapshot(clean_path[len("/media-snapshot/"):], writer)
-                elif clean_path == "/music":
-                    await serve_music(_query_param(path, "url") or "", writer, _query_param(path, "agent_id"))
-                elif clean_path.startswith("/sound/"):
-                    sound_id = clean_path[len("/sound/"):]
-                    try:
-                        sound_id = str(uuidlib.UUID(sound_id))
-                    except ValueError:
-                        writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        await writer.drain()
-                    else:
-                        await serve_sound(sound_id, writer, _query_param(path, "agent_id"))
-                elif clean_path.startswith("/mesh/"):
-                    mesh_id = clean_path[len("/mesh/"):]
-                    try:
-                        mesh_id = str(uuidlib.UUID(mesh_id))
-                    except ValueError:
-                        writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        await writer.drain()
-                    else:
-                        await serve_mesh(mesh_id, writer, _query_param(path, "agent_id"),
-                                         _query_param(path, "lod") or "high",
-                                         "gzip" in headers.get("accept-encoding", "").lower())
-                else:
-                    await serve_static(path, writer)
-            finally:
-                try:
-                    writer.close()
-                except Exception:
-                    pass
-            return
-        if not await ws_handshake(headers, writer):
-            try:
-                writer.close()
-            except Exception:
-                pass
-            return
-        await handle_ws_client(reader, writer)
     except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
         pass
     except Exception as e:
         _log(f"handle_conn unhandled error: {e}")
+    try:
+        writer.close()
+    except Exception:
+        pass
 
 
 async def handle_ws_client(reader, writer):

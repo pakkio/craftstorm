@@ -40,7 +40,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = 'v2.4.30 (2026-12-14) - terrain textures appear even when the first download is slow';
+const APP_BUILD = 'v2.4.31 (2026-12-14) - no more washed-out ground, 128m default draw distance';
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -895,21 +895,21 @@ float terrainNoise(vec2 p) {
 function watchTerrainTextureLoads(mat, textures, attemptsLeft = 12) {
   const shader = mat.userData.shader;
   if (!shader) { setTimeout(() => watchTerrainTextureLoads(mat, textures, attemptsLeft), 250); return; }
+  const standIn = mat.userData.standIn;
   let goodTex = null;
   let anyPending = false;
   for (const t of textures) {
     if (t && t.userData.ready) goodTex = goodTex || t;
     else if (t && !t.userData.failed) anyPending = true;
   }
-  if (!goodTex && anyPending && attemptsLeft > 0) {
+  if (!standIn && anyPending && attemptsLeft > 0) {
     setTimeout(() => watchTerrainTextureLoads(mat, textures, attemptsLeft - 1), 250);
     return;
   }
-  const standIn = mat.userData.standIn;
   // Replaced by another region's ground while we were waiting: stop.
   if (terrainMaterial !== (standIn || mat)) return;
-  if (!goodTex || (standIn && anyPending)) {
-    // Nothing real to show yet (or every slot failed): use the plain
+  if (!goodTex || anyPending) {
+    // A slot is still loading (or every slot failed): use the plain
     // procedural ground instead of letting the blend paint flat white.
     if (!standIn) {
       const fallback = new THREE.MeshStandardMaterial({ map: makeGroundTexture(), roughness: 0.95, metalness: 0.0, side: THREE.FrontSide });
@@ -942,7 +942,6 @@ function watchTerrainTextureLoads(mat, textures, attemptsLeft = 12) {
     const t = textures[i];
     if (!t || t.userData.failed) shader.uniforms[`tTerrain${i}`].value = goodTex;
   }
-  if (anyPending && attemptsLeft > 0) setTimeout(() => watchTerrainTextureLoads(mat, textures, attemptsLeft - 1), 250);
 }
 
 function applyRealTerrainTextures(terrain) {
@@ -11357,7 +11356,7 @@ document.getElementById('clear-cache-btn').addEventListener('click', async () =>
 }
 // Esc: one key back to a known-good state, whatever was fiddled with.
 const RESET_RESOLUTION = '1';
-const RESET_DRAW_DISTANCE = 70;
+const RESET_DRAW_DISTANCE = 128;
 function resetToDefaults() {
   // a) camera: rear boom behind the avatar, default distance, slight upward
   // tilt; also drop any held on-screen camera buttons.
@@ -11370,7 +11369,7 @@ function resetToDefaults() {
   const resSel = document.getElementById('res-select');
   if (resSel) resSel.value = resolutionChoice;
   applyResolutionChoice();
-  // c) draw distance 70m, pushed to the bridge like a slider release.
+  // c) draw distance 128m, pushed to the bridge like a slider release.
   drawDistanceInput.value = String(RESET_DRAW_DISTANCE);
   sendDrawDistance();
   // d) other view toggles back to normal.
@@ -12367,7 +12366,7 @@ let moveHoldStart = 0;
 // already here. Now the slider drives both: local visibility applies on the
 // next cull pass (~0.25s, no restream, no round trip), the bridge message
 // follows on release to trim streaming too.
-let DRAW_DISTANCE = Number(drawDistanceInput?.value) || 20;
+let DRAW_DISTANCE = Number(drawDistanceInput?.value) || 128;
 // Beyond this, avatars still render (bone pose is a one-time-per-update cost,
 // not worth hiding someone over) but stop re-posing every single frame --
 // the walk-cycle refresh rate drops instead of the geometry itself, since

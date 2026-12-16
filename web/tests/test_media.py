@@ -69,7 +69,7 @@ class DiskCacheMediaTests(unittest.TestCase):
     def announce(self, disk_objects):
         session = types.SimpleNamespace(
             PACKET_YIELD_EVERY=100, CACHE_MISS_RETRY=30.0,
-            objects={}, object_crcs={}, disk_objects=disk_objects,
+            objects={}, object_crcs={}, pbr_overrides={}, disk_objects=disk_objects,
             _cache_miss_sent={}, _cache_miss_queue=[], _cache_miss_task=None,
             _cache_dirty=False, _visibility_cells_dirty=False)
         noted = []

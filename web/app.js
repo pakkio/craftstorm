@@ -29,6 +29,8 @@ import { createFlySpeedEstimator, observeFlySample, resetFlySpeed } from './asse
 import { createServerStall, stepServerStall } from './assets/server_stall.js';
 import { restFromBind } from './assets/anim_rest.js';
 import { slAffineToThree } from './assets/anim_frame.js';
+import { pbrFaces, pbrSignature, resolvePbr, isIdentityTransform, khrUvMatrix, fillSkyEquirect,
+         TEX_BASE, TEX_NORMAL, TEX_ORM, TEX_EMISSIVE, ALPHA_OPAQUE, ALPHA_BLEND, ALPHA_MASK } from './assets/pbr_material.js';
 import { createStaticBatcher } from './assets/static_batch.js';
 import { createHeightRecorder } from './assets/height_recorder.js';
 import { createMediaLayer } from './ui/media.js';
@@ -40,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.4.43 (2026-12-14) - far in-use textures shrink when over budget";
+const APP_BUILD = "v2.5.0 (2026-12-15) - PBR (glTF) materials";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -506,6 +508,7 @@ scene.add(skyDome);
 // Until the first one arrives, the fixed colors/lights set up above are
 // left exactly as they were -- there is no "night" default to fall into.
 // --------------------------------------------------------------------
+let pbrEnv = null;      // see pbrEnvironment; up here because the theme code runs during load
 let sunDirThree = null; // three.js space, unit-ish vector toward the sun
 let lastSunPhase = null; // radians, straight off the wire; see formatSimClock
 const DAY_SKY = new THREE.Color(0x87b9e8), DAY_FOG = new THREE.Color(0x9fc7e8);
@@ -605,6 +608,7 @@ function updateDayNightTheme() {
   waterUniforms.uSunLight.value.copy(sun.color).multiplyScalar(sun.intensity);
 
   updateSkyBodyPositions();
+  refreshPbrEnvironment();
 }
 
 function applySunUpdate(msg) {
@@ -1605,7 +1609,8 @@ function loadTexture(textureId, onReady, priority = 9) {
   }
   if (!tex) {
     tex = new THREE.Texture();
-    tex.colorSpace = THREE.SRGBColorSpace;
+    // '#lin' ids are PBR data maps (see texture_format.js): numbers, not colours.
+    tex.colorSpace = textureId.endsWith('#lin') ? THREE.NoColorSpace : THREE.SRGBColorSpace;
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
     tex.anisotropy = appliedAnisotropy;
     // The image is an ImageBitmap, and WebGL ignores UNPACK_FLIP_Y for those
@@ -1720,7 +1725,14 @@ function pokeMeshTextureUpgrades(mesh) {
   const mats = mesh.material ? (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) : null;
   if (!mats) return;
   const prio = meshTexturePriority(mesh);
-  for (const mt of mats) {
+  for (let i = 0; i < mats.length; i++) {
+    const mt = mats[i];
+    if (mt && mt.userData && mt.userData.pbr) {
+      // An animated face owns a clone; the maps arrive on the shared original.
+      const rec = mesh.userData._animFaces && mesh.userData._animFaces[i];
+      applyPbrMaps(rec ? rec.sharedMat : mt, prio);
+      continue;
+    }
     const mp = mt && mt.map;
     const tid = mp && mp.userData && mp.userData.texId;
     if (tid) loadTexture(tid, null, prio);
@@ -1996,6 +2008,8 @@ function applyTextureUpload(tex, bitmap, edge) {
 // Time-boxed with exact resume (see the 50ms rule below): over budget with
 // thousands of entries the scan itself must not become the hitch.
 let textureBudgetCursor = null;
+// Every material slot that can hold a streamed texture.
+const PBR_SLOTS = ['map', 'normalMap', 'roughnessMap', 'emissiveMap'];
 // Walks the scene graph, not objectMeshes. Two whole categories of live
 // surface are invisible from that map, and both were being evicted out from
 // under themselves -- the flat purple/red slabs on a worn avatar:
@@ -2025,8 +2039,10 @@ let textureBudgetCursor = null;
 function collectMaterialTexIds(m, used) {
   if (!m) return;
   if (Array.isArray(m)) { for (const one of m) collectMaterialTexIds(one, used); return; }
-  const mp = m.map;
-  if (mp && mp.userData && mp.userData.texId) used.add(mp.userData.texId);
+  for (const slot of PBR_SLOTS) {
+    const mp = m[slot];
+    if (mp && mp.userData && mp.userData.texId) used.add(mp.userData.texId);
+  }
   const ud = m.userData;
   if (!ud) return;
   // Slots the material declared for itself. Recorded at build time, so this
@@ -5758,7 +5774,8 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
     const tid = textureIds[faceIdx] || textureIds[0];
     return makePrimMaterial(tid, null, priority, 'mesh',
                             faceColors[faceIdx] || null,
-                            faceXf[faceIdx] || null, targetMesh.userData._localId);
+                            faceXf[faceIdx] || null, targetMesh.userData._localId, undefined,
+                            (targetMesh.userData._pbrFaces || [])[faceIdx]);
   });
   const old = targetMesh.userData._riggedMesh;
   if (old) {
@@ -6368,9 +6385,181 @@ function refreshBomMaterials() {
   }
 }
 
+// --------------------------------------------------------------------
+// PBR (glTF) materials
+//
+// A face with a material id ignores its TextureEntry altogether, as in the
+// desktop viewer: the material's own textures, factors and transforms decide.
+// The TextureEntry is only the fallback when the material cannot be loaded.
+// Materials are shared and cached like the ordinary ones.
+//
+// Up to four textures per face instead of one, so the normal and
+// occlusion/roughness/metallic maps are only fetched close by and never in VR;
+// without the latter a face is drawn plain, because its metallic factor (1 by
+// default) means nothing without the map that modulates it.
+// ?nopbr draws the TextureEntry instead, as before.
+// --------------------------------------------------------------------
+const PBR_ENABLED = !/[?&]nopbr\b/.test(location.search);
+const PBR_DETAIL_PRIORITY = 4;   // see textureDistancePriority
+const pbrAssets = new Map();     // material id -> Promise<asset | null>
+
+function loadPbrAsset(id) {
+  let p = pbrAssets.get(id);
+  if (p) return p;
+  const attempt = (n) => fetch(`/material/${id}`).then((resp) => {
+    if (resp.ok) return resp.json();
+    if (resp.status === 404) return null;
+    throw new Error(`HTTP ${resp.status}`);
+  }).catch((err) => {
+    // 503: the bridge has no capabilities yet, normal right after login.
+    if (n >= 6) { pbrAssets.delete(id); dbg('[pbr] material', id, 'failed:', err.message); return null; }
+    return new Promise((r) => setTimeout(r, 1000 * 2 ** n)).then(() => attempt(n + 1));
+  });
+  p = attempt(0);
+  pbrAssets.set(id, p);
+  return p;
+}
+
+function makePbrMaterial(pbr, tid, priority, shape, faceColor, texXform) {
+  const key = `p:${pbr.key}|${tid || ''}|${faceColor ? faceColor.join(',') : ''}${texXformKey(texXform)}`;
+  const cached = primMaterialCache.get(key);
+  if (cached) { applyPbrMaps(cached, priority); return cached; }
+  const mat = new THREE.MeshStandardMaterial({ color: 0xb8b8b8, roughness: 0.85, metalness: 0, side: THREE.DoubleSide });
+  mat.envMap = pbrEnvironment();
+  mat.envMapIntensity = PBR_ENV_INTENSITY;
+  mat.userData.shared = true;
+  mat.userData.pbr = { id: pbr.id, spec: null, slots: {}, priority };
+  primMaterialCache.set(key, mat);
+  mat.userData.pbrKey = key;
+  loadPbrAsset(pbr.id).then((asset) => {
+    if (!asset) { dressWithTextureEntry(mat, key, tid, priority, shape, faceColor, texXform); return; }
+    const ud = mat.userData.pbr;
+    ud.spec = resolvePbr(asset, pbr.ov);
+    applyPbrFactors(mat);
+    applyPbrMaps(mat, ud.priority);
+  });
+  return mat;
+}
+
+function dressWithTextureEntry(mat, key, tid, priority, shape, faceColor, texXform) {
+  const alpha = faceColor ? faceColor[3] : 1;
+  mat.color.set(tid ? 0xffffff : untexturedPrimColor(shape));
+  if (faceColor) mat.color.setRGB(faceColor[0], faceColor[1], faceColor[2]);
+  mat.opacity = alpha;
+  mat.transparent = alpha < 1;
+  mat.depthWrite = alpha >= 1;
+  mat.envMap = null;
+  mat.needsUpdate = true;
+  if (!tid || BOM_PLACEHOLDERS.has(tid)) return;
+  linkMaterialToTexture(key, tid);
+  loadTexture(tid, (ready) => {
+    applyTextureAlpha(mat, ready, alpha);
+    mat.map = texXformKey(texXform) ? cloneWithTexXform(ready, texXform) : ready;
+    mat.needsUpdate = true;
+  }, priority);
+}
+
+function linkMaterialToTexture(key, tid) {
+  let keys = primMaterialKeysByTex.get(tid);
+  if (!keys) primMaterialKeysByTex.set(tid, keys = new Set());
+  keys.add(key);
+}
+
+// Factors depend on which maps have arrived: see the header.
+function applyPbrFactors(mat) {
+  const { spec } = mat.userData.pbr;
+  const orm = !spec.tex[TEX_ORM] || !!mat.roughnessMap;
+  const glow = !spec.tex[TEX_EMISSIVE] || !!mat.emissiveMap;
+  mat.color.setRGB(spec.bc[0], spec.bc[1], spec.bc[2]);
+  mat.metalness = orm ? spec.mf : 0;
+  mat.roughness = orm ? spec.rf : 0.8;
+  if (glow) mat.emissive.setRGB(spec.ec[0], spec.ec[1], spec.ec[2]);
+  else mat.emissive.setRGB(0, 0, 0);
+  const blend = spec.am === ALPHA_BLEND;
+  mat.transparent = blend;
+  mat.depthWrite = !blend;
+  mat.opacity = spec.am === ALPHA_OPAQUE ? 1 : spec.bc[3];
+  mat.alphaTest = spec.am === ALPHA_MASK ? Math.max(spec.ac, 1e-4) : 0;
+  mat.visible = !(blend && spec.bc[3] <= 0);
+  mat.needsUpdate = true;
+}
+
+// Requests the maps wanted at this distance and installs each as it arrives.
+// Called again on every cull pass, which both sharpens what is there and adds
+// the detail maps once someone walks up.
+function applyPbrMaps(mat, priority) {
+  const ud = mat.userData.pbr;
+  if (!ud) return;
+  if (!ud.spec) { ud.priority = Math.min(ud.priority, priority); return; }
+  const { spec, slots } = ud;
+  const want = (slot, index, suffix, install) => {
+    if (!spec.tex[index]) return;
+    const id = spec.tex[index] + suffix;
+    if (slots[slot]) { loadTexture(id, null, priority); return; }
+    slots[slot] = true;
+    linkMaterialToTexture(mat.userData.pbrKey, id);
+    loadTexture(id, (ready) => {
+      install(isIdentityTransform(spec.ti[index]) ? ready : cloneWithUvMatrix(ready, khrUvMatrix(spec.ti[index])));
+      applyPbrFactors(mat);
+    }, priority);
+  };
+  // An opaque material ignores its base colour's alpha, so it takes the copy without one.
+  want('base', TEX_BASE, spec.am === ALPHA_OPAQUE ? '#rgb' : '', (t) => { mat.map = t; });
+  want('emissive', TEX_EMISSIVE, '#rgb', (t) => { mat.emissiveMap = t; });
+  if (priority > PBR_DETAIL_PRIORITY || (xrMode?.active && !XR_FULL)) return;
+  want('normal', TEX_NORMAL, '#lin', (t) => { mat.normalMap = t; });
+  want('orm', TEX_ORM, '#lin', (t) => { mat.aoMap = mat.roughnessMap = mat.metalnessMap = t; });
+}
+
+function cloneWithUvMatrix(sharedTex, m) {
+  const t = sharedTex.clone();
+  t.matrixAutoUpdate = false;
+  t.matrix.set(...m);
+  t.userData = sharedTex.userData;
+  t.needsUpdate = true;
+  registerTextureClone(sharedTex, t);
+  return t;
+}
+
+// What PBR surfaces reflect: a small sky in the scene's current colours. Set
+// on those materials only -- as scene.environment it would brighten every
+// ordinary prim too. Always rendered into the same target, so the materials
+// holding its texture never need touching.
+const PBR_ENV_INTENSITY = 0.6;
+const PBR_ENV_W = 256, PBR_ENV_H = 128;
+function pbrEnvironment() {
+  if (!pbrEnv) {
+    const tex = new THREE.DataTexture(new Uint16Array(PBR_ENV_W * PBR_ENV_H * 4), PBR_ENV_W, PBR_ENV_H,
+                                      THREE.RGBAFormat, THREE.HalfFloatType, THREE.EquirectangularReflectionMapping);
+    tex.magFilter = tex.minFilter = THREE.LinearFilter;
+    pbrEnv = { tex, floats: new Float32Array(PBR_ENV_W * PBR_ENV_H * 4), target: null, drawnDir: null,
+               pmrem: new THREE.PMREMGenerator(renderer) };
+    refreshPbrEnvironment();
+  }
+  return pbrEnv.target.texture;
+}
+function refreshPbrEnvironment() {
+  if (!pbrEnv) return;   // nothing in this region is PBR
+  const sunDir = sunDirThree || sun.position.clone().normalize();   // no sun message yet, or ever
+  if (pbrEnv.drawnDir && (renderer.xr.isPresenting || pbrEnv.drawnDir.angleTo(sunDir) < 0.03)) return;
+  pbrEnv.drawnDir = sunDir.clone();
+  const sky = scene.background, haze = scene.fog.color, floor = hemiLight.groundColor;
+  fillSkyEquirect(pbrEnv.floats, PBR_ENV_W, PBR_ENV_H, {
+    zenith: [sky.r, sky.g, sky.b], horizon: [haze.r, haze.g, haze.b],
+    ground: [floor.r, floor.g, floor.b].map((v) => v * hemiLight.intensity),
+    glow: [sun.color.r, sun.color.g, sun.color.b].map((v) => v * sun.intensity * 0.8),
+    sunDir: sunDir.toArray(),
+  });
+  const half = pbrEnv.tex.image.data;
+  for (let i = 0; i < half.length; i++) half[i] = THREE.DataUtils.toHalfFloat(pbrEnv.floats[i]);
+  pbrEnv.tex.needsUpdate = true;
+  pbrEnv.target = pbrEnv.pmrem.fromEquirectangular(pbrEnv.tex, pbrEnv.target);
+}
+
 function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, faceColor, texXform,
-                          ownerLid, ownerParentId) {
+                          ownerLid, ownerParentId, pbr = null) {
   const tid = faceTextureId || defaultTextureId;
+  if (pbr && PBR_ENABLED) return makePbrMaterial(pbr, tid, priority, shape, faceColor, texXform);
   // The texture actually fetched: the wearer's bake for a Bakes-on-Mesh face.
   const bomSlot = tid ? BOM_PLACEHOLDERS.get(tid) : null;
   const bomWearer = bomSlot ? bomWearerOf(ownerLid, ownerParentId) : null;
@@ -6456,6 +6645,7 @@ function makePrimMaterial(faceTextureId, defaultTextureId, priority, shape, face
 // visibly behind them.
 function isGhostObject(o) {
   const key = o && o.userData ? o.userData._colorKey : '';
+  if (o && o.userData && (o.userData._pbrSig || o.userData._pbrFaces?.length)) return false;   // ignores that colour
   if (!key) return false;
   const faces = key.split(';').filter(Boolean);
   return faces.length > 0 && faces.every(f => Number(f.split(',')[3]) === 0);
@@ -6485,14 +6675,15 @@ function refreshFaceColors(mesh, msg, shape, priority) {
   const ids = msg.textureIds && msg.textureIds.length ? msg.textureIds
             : (msg.textureId ? [msg.textureId] : []);
   const faceXf = msg.faceTexTransforms || [];
+  const pbr = pbrFaces(msg);
   if (!Array.isArray(mesh.material)) {
     mesh.material = makePrimMaterial(ids[0] || msg.textureId, null, priority, shape,
-                                     faceColors[0], faceXf[0], msg.localId, msg.parentId);
+                                     faceColors[0], faceXf[0], msg.localId, msg.parentId, pbr[0]);
   } else {
     mesh.material.forEach((m, i) => {
       mesh.material[i] = makePrimMaterial(ids[i] || ids[0], null, priority, shape,
                                           faceColors[i] || null,
-                                          faceXf[i] || null, msg.localId, msg.parentId);
+                                          faceXf[i] || null, msg.localId, msg.parentId, pbr[i]);
     });
   }
   return true;
@@ -6607,6 +6798,7 @@ function instanceKeyFor(msg, shape, material) {
   if (msg.light || msg.text || msg.flexible || msg.particle) return null;
   if (msg.textureAnim && isTexAnimActive(msg.textureAnim)) return null; // own UV scroll
   if (Array.isArray(material)) return null;               // per-face textures
+  if (material.userData.pbr) return null;                 // its maps follow the distance of each prim
   const pos = msg.pos || [0, 0, 0];
   const cx = Math.floor(pos[0] / INSTANCE_CELL_SIZE);
   const cy = Math.floor(pos[1] / INSTANCE_CELL_SIZE);
@@ -6861,16 +7053,17 @@ function hasVolumeFeatures(vp, shape) {
 // groups + LLVolumeFace UVs). Uniform prims keep the cheap instanced path.
 // Boxes have their own LL-correct six-face geometry (makeSLBoxGeometry).
 const LL_FACE_SKIP_SHAPES = new Set(['box', 'tree', 'grass', 'rock', 'mesh', 'sculpt']);
-function needsLLFaces(vp, shape, texIds, faceColors) {
+function needsLLFaces(vp, shape, texIds, faceColors, pbr) {
   if (!VOLUMES_ENABLED || !vp || LL_FACE_SKIP_SHAPES.has(shape)) return false;
   const tex = new Set((texIds || []).filter(Boolean));
   const fc = faceColors || [];
   const col = new Set(fc.filter(Boolean).map(c => c.join(',')));
   if (fc.length > 0 && fc.length < 32) col.add('1,1,1,1');
+  if (pbr && pbr.length) return true;   // PBR is per face, and needs LL's UVs
   return tex.size > 1 || col.size > 1;
 }
-function wantsVolume(vp, shape, texIds, faceColors) {
-  return hasVolumeFeatures(vp, shape) || needsLLFaces(vp, shape, texIds, faceColors);
+function wantsVolume(vp, shape, texIds, faceColors, pbr) {
+  return hasVolumeFeatures(vp, shape) || needsLLFaces(vp, shape, texIds, faceColors, pbr);
 }
 
 // (hollowProfileFor/buildPath moved to assets/volume_build.js -- imported above.)
@@ -6957,17 +7150,17 @@ function fitVolumeMaterials(mesh) {
   if (mesh.userData._animFaces && Object.keys(mesh.userData._animFaces).length) return;
   let count = 0;
   for (const g of groups) count = Math.max(count, g.materialIndex + 1);
-  const { texIds, faceColors, faceXf, priority, shape } = info;
+  const { texIds, faceColors, faceXf, priority, shape, pbr = [] } = info;
   const keyOf = (i) => {
     const c = faceColors[i] || null;
-    return `${texIds[i] || texIds[0] || ''}|${c ? c.join(',') : ''}|${JSON.stringify(faceXf[i] || null)}`;
+    return `${texIds[i] || texIds[0] || ''}|${c ? c.join(',') : ''}|${JSON.stringify(faceXf[i] || null)}|${pbr[i] ? pbr[i].key : ''}`;
   };
   const first = keyOf(0);
   let uniform = true;
   for (let i = 1; i < count; i++) if (keyOf(i) !== first) { uniform = false; break; }
   const make = (i) => makePrimMaterial(texIds[i] || texIds[0], null, priority, shape,
                                        faceColors[i] || null, faceXf[i] || null,
-                                       mesh.userData._localId);
+                                       mesh.userData._localId, undefined, pbr[i]);
   if (uniform) {
     if (Array.isArray(mesh.material)) mesh.material = make(0);
   } else {
@@ -7119,6 +7312,10 @@ function unregisterTextureClone(sharedTex, clone) {
 
 function disposeTexAnimRec(rec) {
   if (!rec) return;
+  for (const m of rec.pbrMaps || []) {
+    unregisterTextureClone(m.shared, m.tex);
+    m.tex.dispose();
+  }
   try {
     if (rec.sharedMat && rec.tex) unregisterTextureClone(rec.sharedMat.map || rec.sharedMat, rec.tex);
   } catch {}
@@ -7127,6 +7324,43 @@ function disposeTexAnimRec(rec) {
   try { if (rec.tex) { disposeRegisteredClones(rec.tex); } } catch {}
   try { if (rec.tex && rec.tex.dispose) rec.tex.dispose(); } catch {}
   try { if (rec.mat && rec.mat.dispose) rec.mat.dispose(); } catch {}
+}
+
+// PBR face: every map scrolls together, and the animation applies before the
+// material's own transform, so it goes in as a matrix product.
+function pbrMapSignature(mat) {
+  return PBR_SLOTS.map((s) => (mat[s] ? mat[s].uuid : '')).join();
+}
+function animatePbrMaterial(sharedMat) {
+  const byShared = new Map();
+  for (const slot of PBR_SLOTS) {
+    const shared = sharedMat[slot];
+    if (!shared || byShared.has(shared)) continue;
+    const tex = shared.clone();
+    tex.matrixAutoUpdate = false;
+    tex.needsUpdate = true;
+    registerTextureClone(shared, tex);
+    byShared.set(shared, { shared, tex, base: shared.matrix.clone() });
+  }
+  if (!byShared.size) return null;
+  const mat = sharedMat.clone();
+  mat.userData.shared = false;
+  mat.userData._texAnimOwn = true;
+  for (const slot of [...PBR_SLOTS, 'metalnessMap', 'aoMap']) {
+    if (mat[slot]) mat[slot] = byShared.get(sharedMat[slot]).tex;
+  }
+  return { mat, sharedMat, pbrMaps: [...byShared.values()], pbrSig: pbrMapSignature(sharedMat) };
+}
+const _texAnimScratch = new THREE.Texture();
+_texAnimScratch.center.set(0.5, 0.5);
+function stepPbrTextureAnim(rec, frame) {
+  const a = _texAnimScratch;
+  a.repeat.set(1, 1); a.offset.set(0, 0); a.rotation = 0;
+  if (frame.kind === 'rotate') a.rotation = -frame.rot;
+  else if (frame.kind === 'scale') a.repeat.set(frame.scale, frame.scale);
+  else { a.repeat.set(frame.scaleS, frame.scaleT); a.offset.set(frame.offS, frame.offT); }
+  a.updateMatrix();
+  for (const m of rec.pbrMaps) m.tex.matrix.multiplyMatrices(m.base, a.matrix);
 }
 
 function ensureTexAnimMaterials(mesh, msg, anim) {
@@ -7168,6 +7402,15 @@ function ensureTexAnimMaterials(mesh, msg, anim) {
     // Face material was rebuilt underneath (or a stale rec survived): drop
     // the orphaned owned material/texture before cloning again.
     if (rec) disposeTexAnimRec(rec);
+    if (cur && cur.userData.pbr && cur.userData.pbr.spec) {
+      const anim = animatePbrMaterial(cur);
+      if (!anim) continue;                  // no map in hand yet: retried next ensure
+      if (Array.isArray(mesh.material)) mesh.material[f] = anim.mat;
+      else mesh.material = anim.mat;
+      if (isWireframe()) setWireframe(anim.mat, true);
+      fresh[f] = anim;
+      continue;
+    }
     const tid = texIds[f] || texIds[0];
     const sharedMap = cur ? cur.map : null;
     if (!cur || !sharedMap) {
@@ -7235,6 +7478,13 @@ function stepTextureAnims(t) {
         ensureTexAnimMaterials(mesh, st, anim);
         break;
       }
+      if (rec.pbrMaps) {
+        if (rec.pbrSig === pbrMapSignature(rec.sharedMat)) { stepPbrTextureAnim(rec, frame); continue; }
+        // Another map arrived: hand the face back and clone afresh.
+        ensureTexAnimMaterials(mesh, st, null);
+        ensureTexAnimMaterials(mesh, st, anim);
+        break;
+      }
       // Late static transform / image arrival on the shared material.
       const sharedMap = rec.sharedMat.map;
       if (sharedMap && sharedMap !== rec.lastSharedMap) {
@@ -7274,6 +7524,30 @@ function stepTextureAnims(t) {
       }
     }
   }
+}
+
+// A prim's material, or one per face for a box whose faces differ.
+function primMaterialsFor(msg, shape, priority, pbr) {
+  const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
+  // A box only needs the six-material array when its faces genuinely
+  // differ. The sim sends a full per-face TextureEntry even when every
+  // face carries the same id, and branching on length alone gave all 282
+  // boxes here six materials -- which disqualified every one of them from
+  // instancing for no reason.
+  const faceColors = msg.faceColors || [];
+  const faceXf = msg.faceTexTransforms || [];
+  const distinctTex = new Set(texIds.filter(Boolean));
+  // Faces can also differ by colour alone -- same texture, one face made
+  // translucent -- so that splits a box into per-face materials too.
+  const faces = [0, 1, 2, 3, 4, 5];
+  const distinctCol = new Set(faces.map(i => (faceColors[i] || [1, 1, 1, 1]).join(',')));
+  const distinctXf = new Set(faces.map(i => texXformKey(faceXf[i])));
+  const distinctPbr = new Set(faces.map(i => (pbr[i] ? pbr[i].key : '')));
+  const make = (i) => makePrimMaterial(texIds[i] || texIds[0] || msg.textureId, null, priority, shape,
+                                       faceColors[i] || null, faceXf[i] || null,
+                                       msg.localId, msg.parentId, pbr[i]);
+  return shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1 || distinctXf.size > 1 || distinctPbr.size > 1)
+    ? faces.map(make) : make(0);
 }
 
 function upsertObject(msg) {
@@ -7332,29 +7606,11 @@ function upsertObject(msg) {
       const scale = msg.scale || [1,1,1];
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
       const priority = textureDistancePriority(simToThree(msg.pos));
-      let materials;
-      // A box only needs the six-material array when its faces genuinely
-      // differ. The sim sends a full per-face TextureEntry even when every
-      // face carries the same id, and branching on length alone gave all 282
-      // boxes here six materials -- which disqualified every one of them from
-      // instancing for no reason.
       const faceColors = msg.faceColors || [];
       const faceXf = msg.faceTexTransforms || [];
-      const distinctTex = new Set(texIds.filter(Boolean));
-      // Faces can also differ by colour alone -- same texture, one face made
-      // translucent -- so that splits a box into per-face materials too.
-      const distinctCol = new Set([0, 1, 2, 3, 4, 5].map(i => (faceColors[i] || [1, 1, 1, 1]).join(',')));
-      const distinctXf = new Set([0, 1, 2, 3, 4, 5].map(i => texXformKey(faceXf[i])));
-      if (shape === 'box' && (distinctTex.size > 1 || distinctCol.size > 1 || distinctXf.size > 1)) {
-        materials = [0, 1, 2, 3, 4, 5].map(i =>
-          makePrimMaterial(texIds[i] || texIds[0] || msg.textureId, null, priority, shape,
-                           faceColors[i] || null, faceXf[i] || null,
-                           msg.localId, msg.parentId));
-      } else {
-        materials = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
-                                     faceColors[0] || null, faceXf[0] || null, msg.localId, msg.parentId);
-      }
-      const useVol = wantsVolume(msg.volumeParams, shape, texIds, faceColors);
+      const pbr = pbrFaces(msg);
+      const materials = primMaterialsFor(msg, shape, priority, pbr);
+      const useVol = wantsVolume(msg.volumeParams, shape, texIds, faceColors, pbr);
       const volAsync = useVol
         && geoWorkerAvail() && estimateVolumeTris(msg.volumeParams, 'high') >= VOLUME_WORKER_MIN_TRIS;
       const volGeo = (!volAsync && useVol)
@@ -7379,7 +7635,8 @@ function upsertObject(msg) {
       }
       mesh.userData._shape = shape;
       mesh.userData._scale = scale;
-      mesh.userData._primTex = { texIds, faceColors, faceXf, priority, shape };
+      mesh.userData._primTex = { texIds, faceColors, faceXf, priority, shape, pbr };
+      mesh.userData._pbrSig = pbrSignature(pbr);
       if (volGeo) fitVolumeMaterials(mesh);
       mesh.userData._vp = msg.volumeParams || null;   // kept for craftInspect()
       mesh.userData._localId = msg.localId;
@@ -7430,7 +7687,7 @@ function upsertObject(msg) {
         applyMeshAssetToMesh(mesh, mesh.userData._meshId, msg.scale, mesh.userData._textureIds);
       } else if (!mesh.userData._isMeshAsset) {
         const pt = mesh.userData._primTex || {};
-        const wantVol = wantsVolume(msg.volumeParams, shape, pt.texIds, pt.faceColors);
+        const wantVol = wantsVolume(msg.volumeParams, shape, pt.texIds, pt.faceColors, pbrFaces(msg));
         const volAsync = wantVol && geoWorkerAvail()
           && estimateVolumeTris(msg.volumeParams, detail) >= VOLUME_WORKER_MIN_TRIS;
         const rebuilt = (!volAsync && wantVol)
@@ -7453,22 +7710,33 @@ function upsertObject(msg) {
       const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
       const priority = textureDistancePriority(mesh.position);
       const prevTex = mesh.userData._primTex || {};
+      const pbr = pbrFaces(msg);
       mesh.userData._primTex = {
         texIds: texIds.length ? texIds : (prevTex.texIds || []),
         faceColors: msg.faceColors || prevTex.faceColors || [],
         faceXf: msg.faceTexTransforms || prevTex.faceXf || [],
-        priority, shape,
+        priority, shape, pbr,
       };
+      const pbrSig = pbrSignature(pbr);
+      const pbrChanged = !mesh.userData._meshId && pbrSig !== (mesh.userData._pbrSig || '');
+      if (pbrChanged) {
+        // Material added, removed or adjusted: rebuild every face at once.
+        mesh.userData._pbrSig = pbrSig;
+        mesh.userData._colorKey = faceColorKey(msg.faceColors);
+        unInstance(msg.localId, mesh);
+        ensureTexAnimMaterials(mesh, msg, null);   // gives animated faces back first
+        mesh.material = primMaterialsFor(msg, shape, priority, pbr);
+      }
       // Colour-only updates (llSetColor) rebuild via the shared cache; the
       // legacy map refresh below is skipped then so it can't clobber the
       // coherent material (colour + transform) just installed.
-      const colorChanged = refreshFaceColors(mesh, msg, shape, priority);
+      const colorChanged = pbrChanged || refreshFaceColors(mesh, msg, shape, priority);
       if (mesh.userData._instanceKey) {
         // Materials are shared and immutable now, so a texture change means
         // moving to the group that already owns that material.
         const mat = makePrimMaterial(texIds[0] || msg.textureId, null, priority, shape,
                                      (msg.faceColors || [])[0], (msg.faceTexTransforms || [])[0],
-                                     msg.localId, msg.parentId);
+                                     msg.localId, msg.parentId, pbr[0]);
         const nextKey = instanceKeyFor(msg, shape, mat);
         if (nextKey && nextKey !== mesh.userData._instanceKey) {
           assignInstance(msg.localId, nextKey, shape, mat);
@@ -7488,6 +7756,7 @@ function upsertObject(msg) {
           // Animated faces own a dedicated texture clone: pointing them at
           // the shared texture would animate every user of that texture.
           if (mesh.userData._animFaces && mesh.userData._animFaces[i]) return;
+          if (pbr[i]) return;   // the texture is the material's (see pbrChanged)
           const tid = texIds[i] || texIds[0];
           if (!tid) return;
           const curTid = m && m.map && m.map.userData ? m.map.userData.texId : null;
@@ -7499,7 +7768,7 @@ function upsertObject(msg) {
         });
         if (swapped) mesh.material = nextMats;
       } else if (texIds[0]) {
-        if (!(mesh.userData._animFaces && mesh.userData._animFaces[0])) {
+        if (!(mesh.userData._animFaces && mesh.userData._animFaces[0]) && !pbr[0]) {
           const tid = texIds[0];
           const curTid = mesh.material && mesh.material.map && mesh.material.map.userData
             ? mesh.material.map.userData.texId : null;
@@ -7513,7 +7782,7 @@ function upsertObject(msg) {
       // A plain prim whose faces have just become distinct (textures often
       // arrive after the shape): switch it to the LL-faced sweep.
       if (!mesh.userData._volume && !mesh.userData._isMeshAsset && !mesh.userData._sculptId
-          && needsLLFaces(mesh.userData._vp, shape, mesh.userData._primTex.texIds, mesh.userData._primTex.faceColors)) {
+          && needsLLFaces(mesh.userData._vp, shape, mesh.userData._primTex.texIds, mesh.userData._primTex.faceColors, mesh.userData._primTex.pbr)) {
         const g = buildVolumeGeometry(mesh.userData._vp, mesh.userData._scale || [1, 1, 1], mesh.userData._detail || 'high');
         if (g) {
           if (mesh.userData._instanceKey) unInstance(msg.localId, mesh);
@@ -7537,6 +7806,7 @@ function upsertObject(msg) {
     mesh.userData._textureIds = msg.textureIds || (msg.textureId ? [msg.textureId] : []);
     mesh.userData._faceColors = msg.faceColors || [];
     mesh.userData._faceTexTransforms = msg.faceTexTransforms || [];
+    mesh.userData._pbrFaces = pbrFaces(msg);
     applyMeshAssetToMesh(mesh, msg.sculptId, msg.scale || [1,1,1], mesh.userData._textureIds,
                          simToThree(msg.pos), !msg.parentId);
   }
@@ -7660,6 +7930,8 @@ function upsertObject(msg) {
     textureId: msg.textureId,
     textureIds: msg.textureIds,
     faceTexTransforms: msg.faceTexTransforms || prev?.faceTexTransforms,
+    pbr: msg.pbr,
+    pbrOv: msg.pbrOv,
     shape: msg.shape,
     particle: msg.particle,
     sculptId: msg.sculptId,

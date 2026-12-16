@@ -151,11 +151,12 @@ ANIM_CACHE_VERSION = "v1"      # bump whenever _decode_anim_asset's output chang
 TEXTURE_CACHE_DIR = os.path.join(CACHE_DIR, "textures", TEXTURE_CACHE_VERSION)
 MESH_CACHE_DIR = os.path.join(CACHE_DIR, "meshes", MESH_CACHE_VERSION)
 ANIM_CACHE_DIR = os.path.join(CACHE_DIR, "anims", ANIM_CACHE_VERSION)
+MATERIAL_CACHE_DIR = os.path.join(CACHE_DIR, "materials", "v1")   # decoded glTF materials, served at /material/<id>
 SOUND_CACHE_DIR = os.path.join(CACHE_DIR, "sounds")   # raw Ogg assets, served at /sound/<id>
 # Bump when the decoding of anything stored in an object entry changes: cached
 # entries are replayed verbatim and are never re-parsed, so a decoder fix would
 # otherwise keep serving values produced by the old, wrong parser.
-OBJECT_CACHE_VERSION = "v7"     # v3: animated (animesh) flag; v4: attached sound; v5: animesh flag also from compressed updates; v6: media on a prim (mediaUrl); v7: textureAnim from compressed updates
+OBJECT_CACHE_VERSION = "v8"     # v3: animated (animesh) flag; v4: attached sound; v5: animesh flag also from compressed updates; v6: media on a prim (mediaUrl); v7: textureAnim from compressed updates; v8: PBR materials (pbr, pbrOv)
 OBJECT_CACHE_DIR = os.path.join(CACHE_DIR, "objects", OBJECT_CACHE_VERSION)
 OBJECT_CACHE_SAVE_INTERVAL = 60.0
 CACHE_MAX_AGE_DAYS = float(os.environ.get("CRAFTSTORM_CACHE_MAX_AGE_DAYS", "7"))
@@ -187,7 +188,7 @@ def _cache_sweep():
         return 0, 0
     cutoff = time.time() - CACHE_MAX_AGE_DAYS * 86400
     removed = freed = 0
-    for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR, SOUND_CACHE_DIR,
+    for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR, SOUND_CACHE_DIR, MATERIAL_CACHE_DIR,
                  MEDIA_SNAPSHOT_DIR):
         for dirpath, _dirnames, filenames in os.walk(root):
             for name in filenames:
@@ -667,6 +668,7 @@ MSG = {
     "AttachedSoundGainChange": (FREQ_MEDIUM, 14),
     "PreloadSound": (FREQ_MEDIUM, 15),
     "ObjectAnimation": (FREQ_HIGH, 30),
+    "GenericStreamingMessage": (FREQ_HIGH, 31),   # PBR (glTF) material overrides
     "SimulatorViewerTimeMessage": (FREQ_LOW, 150),
     "RezObject": (FREQ_LOW, 293),
     "RezSingleAttachmentFromInv": (FREQ_LOW, 395),
@@ -736,6 +738,24 @@ CHAT_TYPE_NORMAL = 1
 
 ZERO_UUID = b"\x00" * 16
 ZERO_UUID_STR = "00000000-0000-0000-0000-000000000000"
+
+# PBR (glTF) materials. Method id: LLGenericStreamingMessage, METHOD_GLTF_MATERIAL_OVERRIDE.
+GENERIC_STREAMING_GLTF_OVERRIDE = 16757
+PBR_MAX_FACES = 45   # LLGLTFMaterialList::applyOverrideMessage
+
+
+def _parse_render_materials(buf):
+    """LLRenderMaterialParams: U8 count, then (U8 face, UUID) each ->
+    [[face, id], ...] without null ids, or None."""
+    if len(buf) < 18 or len(buf) < 1 + 17 * buf[0]:
+        return None
+    out = []
+    for i in range(buf[0]):
+        at = 1 + 17 * i
+        mid = bytes_to_uuid(buf[at + 1:at + 17])
+        if mid != ZERO_UUID_STR and buf[at] < PBR_MAX_FACES:
+            out.append([buf[at], mid])
+    return out or None
 
 # The four grid-standard terrain textures every viewer already ships with,
 # used to pre-populate LLVLComposition before any RegionHandshake arrives
@@ -1131,6 +1151,7 @@ class Session:
         # _handle_object_update_cached.
         self.object_crcs = {}        # local_id -> CRC of the data we asked for
         self._cache_miss_queue = []  # local ids waiting to be requested
+        self.pbr_overrides = {}      # local_id -> {"ov": {face: override}, "fullId"}
         self._cache_miss_sent = {}   # local_id -> monotonic time of last request
         self._cache_miss_task = None
         # Objects known to the bridge but withheld from the browser because
@@ -1385,6 +1406,7 @@ class Session:
         # Queue clearing alone leaves already-rendered meshes on screen.
         self.objects = {}
         self.object_crcs = {}
+        self.pbr_overrides = {}
         self._cache_miss_queue = []
         self._cache_miss_sent = {}
         self._sent_to_browser = set()
@@ -1431,6 +1453,9 @@ class Session:
                    # cycler in the region (tavern cats, horses, ...) fired for
                    # hours with zero packets until this string was added.
                    "ObjectAnimation",
+                   # Same trick: asking for this one sets CapsFlags.PBR, without
+                   # which the sim never sends the per-face PBR overrides.
+                   "ModifyMaterialParams",
                    # Inventory window (Ctrl+I): folder listing.
                    "FetchInventoryDescendents2",
                    # Appearance: which of these the grid offers decides how a
@@ -2713,6 +2738,7 @@ class Session:
         self.region_key = None
         self.objects = {}
         self.object_crcs = {}
+        self.pbr_overrides = {}
         self._cache_miss_queue = []
         self._cache_miss_sent = {}
         self._sent_to_browser = set()
@@ -2952,6 +2978,8 @@ class Session:
                 self._handle_sound(name, data, pos)
             elif name == "ObjectAnimation":
                 self._handle_object_animation(data, pos)
+            elif name == "GenericStreamingMessage":
+                self._handle_generic_streaming(data, pos)
             elif name == "ImprovedInstantMessage":
                 self._handle_im(data, pos)
             elif name == "ObjectUpdateCompressed":
@@ -3943,6 +3971,7 @@ class Session:
                 obj["isTemporary"] = bool(update_flags & FLAGS_TEMPORARY_ON_REZ)
                 obj["handleTouch"] = bool(update_flags & FLAGS_HANDLE_TOUCH)
                 obj["isScripted"] = bool(update_flags & FLAGS_SCRIPTED)
+                self._attach_pbr_override(obj)
                 self.objects[obj["localId"]] = obj
                 self._publish_object(obj)
 
@@ -3996,6 +4025,9 @@ class Session:
             cached = self.disk_objects.get(local_id)
             if cached and cached.get("crc") == crc:
                 self.objects[local_id] = cached["obj"]
+                # The sim repeats no overrides for an object we say we hold.
+                self.pbr_overrides.setdefault(local_id, {
+                    "ov": cached["obj"].get("pbrOv") or {}, "fullId": cached["obj"].get("fullId")})
                 self.object_crcs[local_id] = crc
                 from_disk += 1
                 # The sim sends no update for this object, so nothing else will
@@ -4472,6 +4504,8 @@ class Session:
                 obj["faceColors"] = extras["faceColors"]
             if extras.get("faceTexTransforms"):
                 obj["faceTexTransforms"] = extras["faceTexTransforms"]
+            if extras.get("pbr"):
+                obj["pbr"] = extras["pbr"]
             if extras.get("mediaUrl"):
                 obj["mediaUrl"] = extras["mediaUrl"]
             if extras.get("textureAnim") is not None:
@@ -4574,6 +4608,7 @@ class Session:
             animated = False
             light = None
             flexible = None
+            pbr = None
             if p >= len(b):
                 return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
             num_params = b[p]; p += 1
@@ -4606,6 +4641,8 @@ class Session:
                         lcut = struct.unpack_from("<f", b, p + 8)[0]
                         lfall = struct.unpack_from("<f", b, p + 12)[0]
                         light = {"color": [lr / 255.0, lg / 255.0, lb / 255.0], "intensity": la / 255.0, "radius": lrad, "cutoff": lcut, "falloff": lfall}
+                    elif param_type == 0x80:  # PARAMS_RENDER_MATERIAL
+                        pbr = _parse_render_materials(b[p:p + n])
                     elif param_type == 0x10 and n >= 4:  # PARAMS_FLEXIBLE
                         ftens = (b[p] & 0x7F) / 10.0
                         fdrag = (b[p + 1] & 0x7F) / 10.0
@@ -4731,6 +4768,7 @@ class Session:
                 "sound": sound,
                 "faceColors": face_colors,
                 "faceTexTransforms": face_tex,
+                "pbr": pbr,
                 "firstName": first_name, "lastName": last_name, "name": obj_name, "title": obj_title, "text": text,
                 "mediaUrl": media_url,
             }
@@ -4826,6 +4864,7 @@ class Session:
             animated = False
             light = None
             flexible = None
+            pbr = None
             if _ep:
                 try:
                     ep_p = 0
@@ -4858,6 +4897,8 @@ class Session:
                             lcut = struct.unpack_from("<f", _ep, ep_p + 8)[0]
                             lfall = struct.unpack_from("<f", _ep, ep_p + 12)[0]
                             light = {"color": [lr / 255.0, lg / 255.0, lb / 255.0], "intensity": la / 255.0, "radius": lrad, "cutoff": lcut, "falloff": lfall}
+                        elif ptype == 0x80:
+                            pbr = _parse_render_materials(_ep[ep_p:ep_p + sz])
                         elif ptype == 0x10 and sz >= 4:
                             ftens = (_ep[ep_p] & 0x7F) / 10.0
                             fdrag = (_ep[ep_p + 1] & 0x7F) / 10.0
@@ -4930,6 +4971,8 @@ class Session:
                 "flexible": flexible,
                 "volumeParams": volume_params,
             }
+            if pbr:
+                obj["pbr"] = pbr
             if omega is not None:
                 # Authoritative spin state (zeros = stopped), like compressed.
                 obj["omega"] = omega
@@ -4988,8 +5031,51 @@ class Session:
                     particle = {"hasParticles": True, "rawLen": len(_ps)}
                 if particle:
                     obj["particle"] = particle
+            self._attach_pbr_override(obj)
             self.objects[local_id] = obj
             self._publish_object(obj)
+
+    def _attach_pbr_override(self, obj):
+        """Object updates carry the material ids but never the overrides (those
+        come once, in their own message), so each rebuilt dict gets them back."""
+        rec = self.pbr_overrides.get(obj["localId"])
+        if rec is None:
+            return
+        if rec["fullId"] is None:
+            rec["fullId"] = obj["fullId"]       # the message beat the object
+        elif rec["fullId"] != obj["fullId"]:
+            del self.pbr_overrides[obj["localId"]]   # local id reused
+            return
+        if rec["ov"] and obj.get("pbr"):
+            obj["pbrOv"] = rec["ov"]
+
+    def _handle_generic_streaming(self, data, pos):
+        """GenericStreamingMessage: Method(U16) + Data(Variable 2). The only
+        method in use is the glTF material override, LLSD notation
+        {'id':local id,'te':[faces],'od':[override per face]}. The lists replace
+        everything known for the object; empty ones clear it."""
+        method = struct.unpack_from("<H", data, pos)[0]
+        payload, _ = self._read_variable(data, pos + 2, 2)
+        if method != GENERIC_STREAMING_GLTF_OVERRIDE:
+            return
+        msg = llsd.parse(payload)
+        if not isinstance(msg, dict) or not isinstance(msg.get("te"), list):
+            return
+        local_id = int(msg["id"]) & 0xFFFFFFFF
+        ov = {}
+        for te, od in zip(msg["te"], msg.get("od") or []):
+            if isinstance(od, dict) and od and 0 <= int(te) < PBR_MAX_FACES:
+                ov[str(int(te))] = _llsd_to_jsonable(od)
+        obj = self.objects.get(local_id)
+        self.pbr_overrides[local_id] = {"ov": ov, "fullId": obj.get("fullId") if obj else None}
+        if obj is None or (obj.get("pbrOv") or {}) == ov:
+            return
+        obj.pop("pbrOv", None)
+        if ov and obj.get("pbr"):
+            obj["pbrOv"] = ov
+        self._cache_dirty = True
+        if local_id in self._sent_to_browser:
+            self._queue_browser_object(obj)
 
     async def _handle_terse_update(self, data, pos):
         pos += 8 + 2
@@ -6000,6 +6086,12 @@ def _encode_for_browser(im, max_edge=MAX_TEXTURE_EDGE, format="auto"):
         # wherever alpha is 0, collapsing the whole prim to a point. Strip
         # it here so what the browser sees is exactly the RGB the map holds.
         im.convert("RGB").save(out, format="PNG", optimize=True)
+    elif format == "data":
+        # A PBR map (normal, occlusion/roughness/metallic, or the colour of an
+        # opaque material): the channels are numbers and the alpha means nothing.
+        # An alpha channel kept here would zero the RGB under it when the browser
+        # premultiplies, and chroma subsampling would smear normals.
+        im.convert("RGB").save(out, format="JPEG", quality=92, subsampling=0, optimize=True)
     elif alpha is not None and alpha.getextrema()[0] < 255:
         info = None
         if is_mask:
@@ -6704,6 +6796,126 @@ def _parse_sound_fields(b, p):
     return {"id": sid, "gain": round(gain, 3), "flags": flags, "radius": round(radius, 2)}
 
 
+# --------------------------------------------------------------------------
+# PBR (glTF) materials
+# --------------------------------------------------------------------------
+MATERIAL_MEM_CACHE = OrderedDict()
+MATERIAL_MEM_MAX = 1024
+IN_FLIGHT_MATERIALS = {}
+MATERIAL_ASSET_MAX = 256 * 1024
+
+
+def _gltf_num(v, default):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else default
+
+
+def _gltf_vec(v, default):
+    if not isinstance(v, list) or len(v) < len(default):
+        return list(default)
+    return [_gltf_num(v[i], d) for i, d in enumerate(default)]
+
+
+def _decode_material_asset(raw):
+    """Material asset -> the flat form the browser uses, with the same keys as
+    an override (LLGLTFMaterial::applyOverrideLLSD). The asset is LLSD
+    {version, type: "GLTF 2.0", data: "<glTF JSON>"} whose image uris are
+    texture UUIDs. Raises ValueError when it is not one."""
+    if len(raw) > MATERIAL_ASSET_MAX:
+        raise ValueError("material asset too large")
+    try:
+        asset = llsd.parse(raw)
+        if asset.get("type") != "GLTF 2.0" or asset.get("version") not in ("1.0", "1.1"):
+            raise ValueError("not a glTF material asset")
+        doc = json.loads(asset["data"])
+        mat = doc["materials"][0]
+        pbr = mat.get("pbrMetallicRoughness") or {}
+        images, textures = doc.get("images") or [], doc.get("textures") or []
+
+        def slot(info):
+            info = info if isinstance(info, dict) else {}
+            tid = None
+            try:
+                tid = str(uuidlib.UUID(images[textures[info["index"]]["source"]]["uri"]))
+            except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+                pass
+            xf = (info.get("extensions") or {}).get("KHR_texture_transform") or {}
+            return (None if tid == ZERO_UUID_STR else tid,
+                    {"o": _gltf_vec(xf.get("offset"), (0.0, 0.0)), "s": _gltf_vec(xf.get("scale"), (1.0, 1.0)),
+                     "r": _gltf_num(xf.get("rotation"), 0.0)})
+
+        # Order of LLGLTFMaterial::TextureInfo
+        slots = [slot(pbr.get("baseColorTexture")), slot(mat.get("normalTexture")),
+                 slot(pbr.get("metallicRoughnessTexture")), slot(mat.get("emissiveTexture"))]
+        return {
+            "tex": [t for t, _ in slots], "ti": [x for _, x in slots],
+            "bc": _gltf_vec(pbr.get("baseColorFactor"), (1.0, 1.0, 1.0, 1.0)),
+            "ec": _gltf_vec(mat.get("emissiveFactor"), (0.0, 0.0, 0.0)),
+            "mf": _gltf_num(pbr.get("metallicFactor"), 1.0), "rf": _gltf_num(pbr.get("roughnessFactor"), 1.0),
+            "am": {"BLEND": 1, "MASK": 2}.get(mat.get("alphaMode"), 0),
+            "ac": _gltf_num(mat.get("alphaCutoff"), 0.5), "ds": bool(mat.get("doubleSided", False)),
+        }
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"bad material asset: {e}") from e
+
+
+def _fetch_material(session, material_id):
+    """Blocking: disk cache, then the grid. Returns JSON bytes."""
+    path = os.path.join(MATERIAL_CACHE_DIR, material_id[:2], f"{material_id}.json")
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        _cache_touch(path)
+        return data
+    except OSError:
+        pass
+    raw, why = b"", "no ViewerAsset cap"
+    if getattr(session, "viewer_asset_url", None):
+        status, raw = session._viewer_asset_get_blocking("material_id", material_id)
+        if status != 200:
+            raw, why = b"", f"ViewerAsset returned {status}"
+    if not raw and ASSET_FALLBACK_URL:
+        _status, raw = _fetch_asset_fallback(material_id)
+    if not raw:
+        raise RuntimeError(why)
+    data = json.dumps(_decode_material_asset(raw), separators=(",", ":")).encode()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = _tmp_path(path)
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError as e:
+        _log(f"material cache write failed for {material_id[:8]}: {e}")
+    return data
+
+
+async def serve_material(material_id, writer, agent_id=None):
+    data = _mem_cache_get(MATERIAL_MEM_CACHE, material_id, MATERIAL_MEM_MAX)
+    if data is None:
+        session = _active_session(agent_id)
+        if not session or not session.alive or not (getattr(session, "viewer_asset_url", None) or ASSET_FALLBACK_URL):
+            await _asset_error(writer, AssetHTTPError(503))   # caps not negotiated yet: the client retries
+            return
+        fut = IN_FLIGHT_MATERIALS.get(material_id)
+        if fut is None:
+            fut = asyncio.get_event_loop().run_in_executor(MESH_EXECUTOR, _fetch_material, session, material_id)
+            IN_FLIGHT_MATERIALS[material_id] = fut
+        try:
+            data = await fut
+        except Exception as e:
+            _log(f"material {material_id[:8]}: {e}")
+            await _asset_error(writer, AssetHTTPError(404))
+            return
+        finally:
+            IN_FLIGHT_MATERIALS.pop(material_id, None)
+        _mem_cache_put(MATERIAL_MEM_CACHE, material_id, data, MATERIAL_MEM_MAX)
+    writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                  f"Cache-Control: {ASSET_CACHE_CONTROL}\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode() + data)
+    await writer.drain()
+
+
 SOUND_MEM_CACHE = OrderedDict()
 SOUND_MEM_MAX = 64
 IN_FLIGHT_SOUNDS = {}
@@ -7129,7 +7341,7 @@ def parse_texture_params(path, default_edge=MAX_TEXTURE_EDGE):
             except ValueError:
                 edge = default_edge
         elif part.startswith("format="):
-            if part[7:].lower() in ("webp", "sculpt"):
+            if part[7:].lower() in ("webp", "sculpt", "data"):
                 fmt = part[7:].lower()
     return edge, fmt
 
@@ -7275,7 +7487,7 @@ async def _get_texture(texture_id, edge=MAX_TEXTURE_EDGE, format="auto", agent_i
     # Snap up to a power of two so the memory and disk caches hold a handful
     # of sizes per texture, not one per distinct ?edge= a client might send.
     edge = max(128, min(MAX_TEXTURE_EDGE, 1 << (max(edge, 1) - 1).bit_length()))
-    if format not in ("webp", "sculpt"):
+    if format not in ("webp", "sculpt", "data"):
         format = "auto"
     cache_key = (texture_id, edge, format)
     png = _mem_cache_get(TEXTURE_PNG_CACHE, cache_key, TEXTURE_CACHE_MAX_ENTRIES)
@@ -7766,7 +7978,7 @@ async def _mcp_call_tool(name, args):
         try:
             import shutil
             import os
-            for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR, MEDIA_SNAPSHOT_DIR):
+            for root in (TEXTURE_CACHE_DIR, MESH_CACHE_DIR, OBJECT_CACHE_DIR, ANIM_CACHE_DIR, MATERIAL_CACHE_DIR, MEDIA_SNAPSHOT_DIR):
                 if os.path.exists(root):
                     shutil.rmtree(root)
             TEXTURE_PNG_CACHE.clear()
@@ -8306,6 +8518,14 @@ async def _serve_http(method, path, headers, reader, writer):
         await serve_media_snapshot(clean_path[len("/media-snapshot/"):], writer)
     elif clean_path == "/music":
         await serve_music(_query_param(path, "url") or "", writer, _query_param(path, "agent_id"))
+    elif clean_path.startswith("/material/"):
+        try:
+            material_id = str(uuidlib.UUID(clean_path[len("/material/"):]))
+        except ValueError:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store, no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        else:
+            await serve_material(material_id, writer, _query_param(path, "agent_id"))
     elif clean_path.startswith("/sound/"):
         sound_id = clean_path[len("/sound/"):]
         try:

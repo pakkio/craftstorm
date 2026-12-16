@@ -223,6 +223,7 @@ function texWithId(id) {
 test('terrain blend slots survive the texture budget sweep', () => {
   const scene = new THREE.Scene();
   const c = vm.createContext({ THREE, scene, objectMeshes: new Map() });
+  c.PBR_SLOTS = ['map', 'normalMap', 'roughnessMap', 'emissiveMap'];
   vm.runInContext(['collectMaterialTexIds', 'collectObjectTexIds', 'liveTextureIds'].map(fn).join('\n'), c);
 
   // Shaped like buildTerrainBlendMaterial's output: slot 0 is also mat.map,
@@ -250,6 +251,7 @@ test('a custom shader uniform alone keeps a texture live', () => {
   // onBeforeCompile, with no map and no recorded slot list.
   const scene = new THREE.Scene();
   const c = vm.createContext({ THREE, scene, objectMeshes: new Map() });
+  c.PBR_SLOTS = ['map', 'normalMap', 'roughnessMap', 'emissiveMap'];
   vm.runInContext(['collectMaterialTexIds', 'collectObjectTexIds', 'liveTextureIds'].map(fn).join('\n'), c);
   const mat = new THREE.MeshStandardMaterial();
   mat.userData.shader = { uniforms: { tCustom: { value: texWithId('custom') } } };
@@ -262,6 +264,7 @@ test('an unreferenced texture is still evictable', () => {
   // does not reference a texture keeps it out of the live set.
   const scene = new THREE.Scene();
   const c = vm.createContext({ THREE, scene, objectMeshes: new Map() });
+  c.PBR_SLOTS = ['map', 'normalMap', 'roughnessMap', 'emissiveMap'];
   vm.runInContext(['collectMaterialTexIds', 'collectObjectTexIds', 'liveTextureIds'].map(fn).join('\n'), c);
   scene.add(new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
     new THREE.MeshStandardMaterial({ map: texWithId('kept') })));

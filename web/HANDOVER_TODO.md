@@ -330,3 +330,13 @@ Open:
 - No preview of Word, Excel, PowerPoint or OpenDocument files in the native viewer (a system program opens them). A real renderer would need an embedded library.
 - A document inside an object's contents opens in the native viewer by double-click; the web viewer's object-contents window still shows it as notecard text.
 - The old binary formats `doc`, `xls`, `ppt` are neither previewed nor opened.
+
+## PBR (glTF) materials (added 2026-12-15, v2.5.0)
+
+- `bridge.py` reads material ids from extra param 0x80 and per-face overrides from `GenericStreamingMessage` (sent only because
+  we request the `ModifyMaterialParams` capability), forwards them as `pbr` / `pbrOv`, and serves assets at `/material/<uuid>`.
+- `assets/pbr_material.js` holds the pure parts (override merge, UV matrix, sky); `makePbrMaterial()` in `app.js` the rest.
+- Texture ids with `#rgb` / `#lin` are the same asset without alpha, for colour and data maps, capped at 1024.
+- Normal and ORM maps load only close by and never in VR (unless `?xrfull=1`). `?nopbr` turns PBR off.
+- Not done: `doubleSided` is ignored (everything is drawn double-sided, as for ordinary prims); no reflection probes, surfaces
+  reflect a small generated sky.

@@ -4468,6 +4468,8 @@ class Session:
                 obj["animated"] = True
             if extras.get("volumeParams"):
                 obj["volumeParams"] = extras["volumeParams"]
+            if extras.get("renderMaterials"):
+                obj["renderMaterials"] = extras["renderMaterials"]
             if extras.get("faceColors"):
                 obj["faceColors"] = extras["faceColors"]
             if extras.get("faceTexTransforms"):
@@ -4574,6 +4576,7 @@ class Session:
             animated = False
             light = None
             flexible = None
+            render_materials = None
             if p >= len(b):
                 return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": particle, "shape": shape, "text": text}
             num_params = b[p]; p += 1
@@ -4606,6 +4609,11 @@ class Session:
                         lcut = struct.unpack_from("<f", b, p + 8)[0]
                         lfall = struct.unpack_from("<f", b, p + 12)[0]
                         light = {"color": [lr / 255.0, lg / 255.0, lb / 255.0], "intensity": la / 255.0, "radius": lrad, "cutoff": lcut, "falloff": lfall}
+                    elif param_type == 0x84 and n >= 1:  # PARAMS_RENDER_MATERIAL: u8 count, then (u8 face, uuid)*
+                        render_materials = []
+                        for k in range(min(b[p], (n - 1) // 17)):
+                            q = p + 1 + k * 17
+                            render_materials.append({"face": b[q], "id": bytes_to_uuid(b[q + 1 : q + 17])})
                     elif param_type == 0x10 and n >= 4:  # PARAMS_FLEXIBLE
                         ftens = (b[p] & 0x7F) / 10.0
                         fdrag = (b[p + 1] & 0x7F) / 10.0
@@ -4728,6 +4736,7 @@ class Session:
                 "particle": particle, "shape": shape,
                 "sculptId": sculpt_id, "sculptType": sculpt_type, "sculptFlags": sculpt_flags,
                 "isMesh": is_mesh, "animated": animated, "light": light, "flexible": flexible, "volumeParams": volume_params,
+                "renderMaterials": render_materials,
                 "sound": sound,
                 "faceColors": face_colors,
                 "faceTexTransforms": face_tex,
@@ -4826,6 +4835,7 @@ class Session:
             animated = False
             light = None
             flexible = None
+            render_materials = None
             if _ep:
                 try:
                     ep_p = 0
@@ -4852,6 +4862,11 @@ class Session:
                                 shape = "prism"
                             elif sculpt_type == 1:
                                 shape = "sphere"
+                        elif ptype == 0x84 and sz >= 1:
+                            render_materials = []
+                            for k in range(min(_ep[ep_p], (sz - 1) // 17)):
+                                q = ep_p + 1 + k * 17
+                                render_materials.append({"face": _ep[q], "id": bytes_to_uuid(_ep[q + 1 : q + 17])})
                         elif ptype == 0x20 and sz >= 16:
                             lr, lg, lb, la = _ep[ep_p], _ep[ep_p+1], _ep[ep_p+2], _ep[ep_p+3]
                             lrad = struct.unpack_from("<f", _ep, ep_p + 4)[0]
@@ -4924,6 +4939,7 @@ class Session:
                 "sculptId": sculpt_id,
                 "sculptType": sculpt_type,
                 "sculptFlags": sculpt_flags,
+                "renderMaterials": render_materials,
                 "isMesh": is_mesh,
                 "animated": animated,
                 "light": light,
@@ -6880,6 +6896,120 @@ def _query_param(path, name):
     return None
 
 
+MATERIAL_CACHE = {}
+
+
+def _decode_llsd_any(raw):
+    """XML, notation or binary LLSD -> python value (best effort)."""
+    import xml.etree.ElementTree as ET
+    head = raw.lstrip()[:5]
+    if head.startswith(b"<?xml") or head.startswith(b"<llsd"):
+        def conv(e):
+            t = e.tag
+            if t == "map":
+                kids = list(e)
+                return {kids[i].text or "": conv(kids[i + 1]) for i in range(0, len(kids) - 1, 2)}
+            if t == "array":
+                return [conv(c) for c in e]
+            return e.text or ""
+        return conv(ET.fromstring(raw).find("*"))
+    if raw.startswith(b"<? LLSD/Binary"):
+        raw = raw[raw.index(b"\n") + 1:]
+    # binary LLSD
+    pos = 0
+    def rd():
+        nonlocal pos
+        t = raw[pos:pos + 1]; pos += 1
+        if t == b"{":
+            n = struct.unpack_from(">I", raw, pos)[0]; pos += 4
+            d = {}
+            for _ in range(n):
+                pos += 1  # 'k'
+                kl = struct.unpack_from(">I", raw, pos)[0]; pos += 4
+                k = raw[pos:pos + kl].decode(); pos += kl
+                d[k] = rd()
+            pos += 1  # '}'
+            return d
+        if t == b"[":
+            n = struct.unpack_from(">I", raw, pos)[0]; pos += 4
+            a = [rd() for _ in range(n)]
+            pos += 1
+            return a
+        if t in (b"s", b"l"):
+            n = struct.unpack_from(">I", raw, pos)[0]; pos += 4
+            v = raw[pos:pos + n].decode("utf-8", "replace"); pos += n
+            return v
+        if t == b"i": pos += 4; return 0
+        if t == b"r": pos += 8; return 0
+        if t == b"u": pos += 16; return ""
+        if t in (b"1", b"0", b"!"): return ""
+        if t == b"b":
+            n = struct.unpack_from(">I", raw, pos)[0]; pos += 4 + n; return ""
+        if t == b"d": pos += 8; return ""
+        return ""
+    return rd()
+
+
+def _material_summary(gltf):
+    """Reduce a glTF material asset to what the browser's MeshStandardMaterial needs."""
+    imgs = [i.get("uri") for i in gltf.get("images", [])]
+    texs = [t.get("source") for t in gltf.get("textures", [])]
+    def tex(ref):
+        if not isinstance(ref, dict): return None
+        i = ref.get("index")
+        if i is None or i >= len(texs) or texs[i] is None or texs[i] >= len(imgs): return None
+        return imgs[texs[i]]
+    m = (gltf.get("materials") or [{}])[0]
+    pbr = m.get("pbrMetallicRoughness", {})
+    return {
+        "baseColorFactor": pbr.get("baseColorFactor", [1, 1, 1, 1]),
+        "baseColorTexture": tex(pbr.get("baseColorTexture")),
+        "metallicFactor": pbr.get("metallicFactor", 1.0),
+        "roughnessFactor": pbr.get("roughnessFactor", 1.0),
+        "ormTexture": tex(pbr.get("metallicRoughnessTexture")) or tex(m.get("occlusionTexture")),
+        "normalTexture": tex(m.get("normalTexture")),
+        "emissiveTexture": tex(m.get("emissiveTexture")),
+        "emissiveFactor": m.get("emissiveFactor", [0, 0, 0]),
+        "alphaMode": m.get("alphaMode", "OPAQUE"),
+        "alphaCutoff": m.get("alphaCutoff", 0.5),
+        "doubleSided": bool(m.get("doubleSided", False)),
+    }
+
+
+async def serve_material(mat_id, writer, agent_id=None):
+    def reply(status, body=b"", ctype="application/json"):
+        writer.write((f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nCache-Control: no-store\r\n"
+                      f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
+    summary = MATERIAL_CACHE.get(mat_id)
+    if summary is None:
+        session = _active_session(agent_id)
+        if not session or not session.alive:
+            reply("503 Service Unavailable"); await writer.drain(); return
+        def fetch():
+            sentinel = object()
+            for base_url, param in _anim_cap_combos(session) + [(getattr(session, "viewer_asset_url", None), "material_id")]:
+                if not base_url: continue
+                try:
+                    parsed = urllib.parse.urlsplit(base_url)
+                    conn = _make_cap_conn(parsed)
+                    conn.request("GET", _cap_path(parsed, f"{param}={mat_id}"))
+                    resp = conn.getresponse(); raw = resp.read(); conn.close()
+                    if resp.status != 200 or not raw: continue
+                    env = _decode_llsd_any(raw)
+                    data = env.get("data") if isinstance(env, dict) else None
+                    if not data: continue
+                    return _material_summary(json.loads(data))
+                except Exception as e:
+                    _log(f"material fetch {mat_id[:8]} via {param}: {e}")
+            return None
+        summary = await asyncio.get_event_loop().run_in_executor(MESH_EXECUTOR, fetch)
+        if summary is None:
+            reply("404 Not Found"); await writer.drain(); return
+        MATERIAL_CACHE[mat_id] = summary
+    reply("200 OK", json.dumps(summary, separators=(",", ":")).encode())
+    await writer.drain()
+
+
 async def serve_anim(anim_id, writer, agent_id=None):
     clip = _mem_cache_get(ANIM_CLIP_CACHE, anim_id, ANIM_CACHE_MAX_ENTRIES)
     if clip is None:
@@ -8315,6 +8445,14 @@ async def _serve_http(method, path, headers, reader, writer):
             await writer.drain()
         else:
             await serve_sound(sound_id, writer, _query_param(path, "agent_id"))
+    elif clean_path.startswith("/material/"):
+        try:
+            mat_id = str(uuidlib.UUID(clean_path[len("/material/"):]))
+        except ValueError:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        else:
+            await serve_material(mat_id, writer, _query_param(path, "agent_id"))
     elif clean_path.startswith("/mesh/"):
         mesh_id = clean_path[len("/mesh/"):]
         try:

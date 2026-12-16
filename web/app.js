@@ -5744,6 +5744,81 @@ function emptyGeometry() {
   return g;
 }
 
+// ---- glTF PBR materials (RenderMaterial extra parameter) ----
+// The bridge serves /material/<id> as a flat summary of the glTF material; the
+// textures go through loadTexture like any other. Colour maps stay sRGB, data
+// maps (normal, occlusion/roughness/metal) are linear clones of the same image.
+const pbrSummaryCache = new Map();   // material id -> Promise<summary|null>
+const pbrMaterialCache = new Map();  // material id -> THREE.MeshStandardMaterial
+
+function pbrSummary(id) {
+  let p = pbrSummaryCache.get(id);
+  if (!p) {
+    p = fetch(`/material/${id}`).then(r => r.ok ? r.json() : null).catch(() => null);
+    pbrSummaryCache.set(id, p);
+    p.then(v => { if (!v) setTimeout(() => pbrSummaryCache.delete(id), 15000); });
+  }
+  return p;
+}
+
+function pbrLinearMap(mat, slot, texId) {
+  loadTexture(texId, (ready) => {
+    const t = ready.clone();
+    t.colorSpace = THREE.NoColorSpace;
+    t.needsUpdate = true;
+    mat[slot] = t;
+    if (slot === 'aoMap') { mat.roughnessMap = t; mat.metalnessMap = t; }
+    mat.needsUpdate = true;
+  }, 3);
+}
+
+function buildPbrMaterial(id, s) {
+  let mat = pbrMaterialCache.get(id);
+  if (mat) return mat;
+  const f = s.baseColorFactor || [1, 1, 1, 1];
+  mat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color().setRGB(f[0], f[1], f[2], THREE.SRGBColorSpace),
+    roughness: s.roughnessFactor ?? 1, metalness: s.metallicFactor ?? 1,
+    side: s.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+  });
+  if (s.alphaMode === 'BLEND') { mat.transparent = true; mat.opacity = f[3]; mat.depthWrite = false; }
+  else if (s.alphaMode === 'MASK') mat.alphaTest = s.alphaCutoff ?? 0.5;
+  if (s.emissiveTexture || (s.emissiveFactor || []).some(v => v > 0)) {
+    mat.emissive = new THREE.Color().setRGB(...(s.emissiveFactor || [1, 1, 1]), THREE.SRGBColorSpace);
+  }
+  if (s.baseColorTexture) loadTexture(s.baseColorTexture, (ready) => {
+    mat.map = ready;
+    if (s.alphaMode !== 'OPAQUE') mat.needsUpdate = true;
+    mat.needsUpdate = true;
+  }, 3);
+  if (s.emissiveTexture) loadTexture(s.emissiveTexture, (ready) => { mat.emissiveMap = ready; mat.needsUpdate = true; }, 3);
+  if (s.normalTexture) pbrLinearMap(mat, 'normalMap', s.normalTexture);
+  if (s.ormTexture) pbrLinearMap(mat, 'aoMap', s.ormTexture);
+  mat.userData.shared = true;
+  pbrMaterialCache.set(id, mat);
+  return mat;
+}
+
+function applyPbrToMesh(mesh) {
+  const list = mesh.userData._renderMaterials;
+  if (!list || !list.length) return;
+  for (const { face, id } of list) {
+    pbrSummary(id).then((s) => {
+      if (!s || mesh.userData._renderMaterials !== list) return;
+      const pm = buildPbrMaterial(id, s);
+      if (Array.isArray(mesh.material)) {
+        if (face < mesh.material.length) {
+          const arr = mesh.material.slice();
+          arr[face] = pm;
+          mesh.material = arr;
+        }
+      } else if (face === 0) {
+        mesh.material = pm;
+      }
+    });
+  }
+}
+
 function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) {
   const host = meshData.skin ? riggedHostFor(targetMesh.userData._localId) : null;
   // Mesh faces honour the TextureEntry tint/transform like prim faces do --
@@ -5795,6 +5870,7 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
     registerJointOverrides(host, sm);
   } else {
     targetMesh.material = mats.length === 1 ? mats[0] : mats;
+    applyPbrToMesh(targetMesh);
     const buildToken = Symbol('mesh-build');
     targetMesh.userData._meshBuildToken = buildToken;
     targetMesh.geometry = emptyGeometry();
@@ -7553,6 +7629,8 @@ function upsertObject(msg) {
 
   // Lights & Flexibles
   if (!isAvatar) {
+    mesh.userData._renderMaterials = (msg.renderMaterials && msg.renderMaterials.length) ? msg.renderMaterials : null;
+    applyPbrToMesh(mesh);
     if (msg.light) applyLightToMesh(mesh, msg.light);
     if (msg.flexible) { mesh.userData._flexible = msg.flexible; mesh.userData._flexBase = null; flexSet.add(msg.localId); }
     if (msg.text) applyTextToMesh(mesh, msg.text, msg.scale);

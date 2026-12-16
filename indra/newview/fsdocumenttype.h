@@ -19,7 +19,7 @@ namespace FSDocumentType
 {
     enum class Kind
     {
-        None,
+        Unsupported,   // not "None": X11 defines that as a macro
         Pdf,
         Docx,   // Word
         Xlsx,   // Excel
@@ -29,10 +29,10 @@ namespace FSDocumentType
         Odp     // OpenDocument presentation
     };
 
-    // The kind an item name says it is, from its extension (case-insensitive), or Kind::None.
+    // The kind an item name says it is, from its extension (case-insensitive), or Kind::Unsupported.
     Kind kindFromName(const std::string& name);
 
-    // The kind the bytes really are, from their content, or Kind::None. Legacy binary Office files
+    // The kind the bytes really are, from their content, or Kind::Unsupported. Legacy binary Office files
     // (doc, xls, ppt) are not recognised on purpose: they can carry macros.
     Kind kindFromContent(const std::string& data);
 
@@ -44,7 +44,7 @@ namespace FSDocumentType
     std::string safeFileName(const std::string& name);
 
     const char* label(Kind kind);      // "PDF", "Word document", ...
-    const char* iconName(Kind kind);   // texture name for the inventory icon, "" for Kind::None
+    const char* iconName(Kind kind);   // texture name for the inventory icon, "" for Kind::Unsupported
 }
 
 #endif // FS_DOCUMENTTYPE_H

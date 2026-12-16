@@ -34,7 +34,7 @@ Kind kindFromName(const std::string& name)
     size_t dot = name.rfind('.');
     if (dot == std::string::npos || dot + 1 >= name.size())
     {
-        return Kind::None;
+        return Kind::Unsupported;
     }
     std::string ext = name.substr(dot + 1);
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -46,14 +46,14 @@ Kind kindFromName(const std::string& name)
     if (ext == "odt")  return Kind::Odt;
     if (ext == "ods")  return Kind::Ods;
     if (ext == "odp")  return Kind::Odp;
-    return Kind::None;
+    return Kind::Unsupported;
 }
 
 Kind kindFromContent(const std::string& data)
 {
     if (data.size() < 8)
     {
-        return Kind::None;
+        return Kind::Unsupported;
     }
 
     // The PDF specification allows a few bytes before the header; viewers accept it in the first KiB.
@@ -64,7 +64,7 @@ Kind kindFromContent(const std::string& data)
 
     if (std::memcmp(data.data(), "PK\x03\x04", 4) != 0)
     {
-        return Kind::None;   // includes the old OLE2 files (D0 CF 11 E0): doc, xls, ppt
+        return Kind::Unsupported;   // includes the old OLE2 files (D0 CF 11 E0): doc, xls, ppt
     }
 
     // OpenDocument: the first part is an uncompressed "mimetype" file.
@@ -78,7 +78,7 @@ Kind kindFromContent(const std::string& data)
             if (mime.rfind("application/vnd.oasis.opendocument.spreadsheet", 0) == 0)  return Kind::Ods;
             if (mime.rfind("application/vnd.oasis.opendocument.presentation", 0) == 0) return Kind::Odp;
         }
-        return Kind::None;
+        return Kind::Unsupported;
     }
 
     // Office Open XML: part names appear in the local headers and again in the central directory.
@@ -88,7 +88,7 @@ Kind kindFromContent(const std::string& data)
         if (contains(data, "xl/workbook.xml"))        return Kind::Xlsx;
         if (contains(data, "ppt/presentation.xml"))   return Kind::Pptx;
     }
-    return Kind::None;
+    return Kind::Unsupported;
 }
 
 std::string unwrapNotecard(const std::string& data)

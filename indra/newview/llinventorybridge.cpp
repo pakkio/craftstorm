@@ -2296,7 +2296,7 @@ LLUIImagePtr LLItemBridge::getIcon() const
         if (obj->getType() == LLAssetType::AT_NOTECARD && !mIsLink)
         {
             FSDocumentType::Kind kind = FSDocumentType::kindFromName(obj->getName());
-            if (kind != FSDocumentType::Kind::None)
+            if (kind != FSDocumentType::Kind::Unsupported)
             {
                 return LLUI::getUIImage(FSDocumentType::iconName(kind));
             }

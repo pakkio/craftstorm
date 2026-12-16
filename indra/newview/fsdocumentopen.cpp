@@ -125,7 +125,7 @@ namespace
         std::string bytes = FSDocumentType::unwrapNotecard(raw);
         FSDocumentType::Kind byName = FSDocumentType::kindFromName(job->mName);
         FSDocumentType::Kind byContent = FSDocumentType::kindFromContent(bytes);
-        if (byContent == FSDocumentType::Kind::None || byContent != byName)
+        if (byContent == FSDocumentType::Kind::Unsupported || byContent != byName)
         {
             tip(job->mName + " is not a genuine " + FSDocumentType::label(byName) +
                 " (its content does not match its name), so it was not opened.");
@@ -169,7 +169,7 @@ bool isDocumentItem(const LLInventoryItem* item)
 {
     return item
         && item->getType() == LLAssetType::AT_NOTECARD
-        && FSDocumentType::kindFromName(item->getName()) != FSDocumentType::Kind::None;
+        && FSDocumentType::kindFromName(item->getName()) != FSDocumentType::Kind::Unsupported;
 }
 
 void open(const LLInventoryItem* item, const LLUUID& object_id)
@@ -228,7 +228,7 @@ void upload(const std::string& filename)
     const std::string name = gDirUtilp->getBaseFileName(filename, false);
 
     FSDocumentType::Kind byName = FSDocumentType::kindFromName(name);
-    if (byName == FSDocumentType::Kind::None)
+    if (byName == FSDocumentType::Kind::Unsupported)
     {
         tip("Pick a PDF, Word, Excel, PowerPoint or OpenDocument file (pdf, docx, xlsx, pptx, odt, ods, odp).");
         return;
@@ -259,7 +259,7 @@ void upload(const std::string& filename)
     }
 
     FSDocumentType::Kind byContent = FSDocumentType::kindFromContent(bytes);
-    if (byContent == FSDocumentType::Kind::None || byContent != byName)
+    if (byContent == FSDocumentType::Kind::Unsupported || byContent != byName)
     {
         tip(name + " is not a genuine " + FSDocumentType::label(byName) +
             " (its content does not match its name), so it was not uploaded.");

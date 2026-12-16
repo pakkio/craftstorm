@@ -56,11 +56,11 @@ static void checks()
     CHECK(kindFromName("n.odt") == Kind::Odt);
     CHECK(kindFromName("n.ods") == Kind::Ods);
     CHECK(kindFromName("n.odp") == Kind::Odp);
-    CHECK(kindFromName("notes.txt") == Kind::None);
-    CHECK(kindFromName("old.doc") == Kind::None);      // legacy binary format: not opened
-    CHECK(kindFromName("noext") == Kind::None);
-    CHECK(kindFromName("trailing.") == Kind::None);
-    CHECK(kindFromName("") == Kind::None);
+    CHECK(kindFromName("notes.txt") == Kind::Unsupported);
+    CHECK(kindFromName("old.doc") == Kind::Unsupported);      // legacy binary format: not opened
+    CHECK(kindFromName("noext") == Kind::Unsupported);
+    CHECK(kindFromName("trailing.") == Kind::Unsupported);
+    CHECK(kindFromName("") == Kind::Unsupported);
 
     CHECK(kindFromContent("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n") == Kind::Pdf);
     CHECK(kindFromContent("junk%PDF-1.4 and more bytes here") == Kind::Pdf);
@@ -70,13 +70,13 @@ static void checks()
     CHECK(kindFromContent(odf("application/vnd.oasis.opendocument.text")) == Kind::Odt);
     CHECK(kindFromContent(odf("application/vnd.oasis.opendocument.spreadsheet")) == Kind::Ods);
     CHECK(kindFromContent(odf("application/vnd.oasis.opendocument.presentation")) == Kind::Odp);
-    CHECK(kindFromContent(odf("application/zip")) == Kind::None);
-    CHECK(kindFromContent(zipWith("readme.txt")) == Kind::None);
-    CHECK(kindFromContent(zipWith("word/document.xml")) == Kind::None);   // no [Content_Types].xml
-    CHECK(kindFromContent(std::string("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 legacy ole2 doc", 28)) == Kind::None);
-    CHECK(kindFromContent("\x89PNG\r\n\x1a\n") == Kind::None);
-    CHECK(kindFromContent("short") == Kind::None);
-    CHECK(kindFromContent("") == Kind::None);
+    CHECK(kindFromContent(odf("application/zip")) == Kind::Unsupported);
+    CHECK(kindFromContent(zipWith("readme.txt")) == Kind::Unsupported);
+    CHECK(kindFromContent(zipWith("word/document.xml")) == Kind::Unsupported);   // no [Content_Types].xml
+    CHECK(kindFromContent(std::string("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 legacy ole2 doc", 28)) == Kind::Unsupported);
+    CHECK(kindFromContent("\x89PNG\r\n\x1a\n") == Kind::Unsupported);
+    CHECK(kindFromContent("short") == Kind::Unsupported);
+    CHECK(kindFromContent("") == Kind::Unsupported);
 
     // Unwrapping: exact bytes back, including a "}" and binary in the file.
     const std::string pdf = "%PDF-1.7\n}{}\n\x00\x01\xff end";
@@ -123,7 +123,7 @@ static void checks()
     CHECK(std::string(iconName(Kind::Odt)) == std::string(iconName(Kind::Docx)));
     CHECK(std::string(iconName(Kind::Ods)) == std::string(iconName(Kind::Xlsx)));
     CHECK(std::string(iconName(Kind::Odp)) == std::string(iconName(Kind::Pptx)));
-    CHECK(std::string(iconName(Kind::None)).empty());
+    CHECK(std::string(iconName(Kind::Unsupported)).empty());
     CHECK(std::string(label(Kind::Xlsx)) == "Excel workbook");
 }
 

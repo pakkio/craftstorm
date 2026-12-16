@@ -215,6 +215,10 @@ bool matchChatTypeTrigger(const std::string& in_str, std::string* out_str)
         if (in_len > sChatTypeTriggers[n].name.length())
             continue;
 
+        // A bare "/s" is not turned into "/shout": it starts commands such as /status and /survival.
+        if (sChatTypeTriggers[n].type == CHAT_TYPE_SHOUT && in_len < 3)
+            continue;
+
         std::string trigger_trunc = sChatTypeTriggers[n].name;
         LLStringUtil::truncate(trigger_trunc, in_len);
 

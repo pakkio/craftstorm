@@ -451,7 +451,9 @@ bool LLFloaterIMNearbyChat::matchChatTypeTrigger(const std::string& in_str, std:
 
     for (S32 n = 0; n < cnt && !string_was_found; n++)
     {
-        if (in_len <= sChatTypeTriggers[n].name.length())
+        // A bare "/s" is not turned into "/shout": it starts commands such as /status and /survival.
+        if (in_len <= sChatTypeTriggers[n].name.length()
+            && (sChatTypeTriggers[n].type != CHAT_TYPE_SHOUT || in_len >= 3))
         {
             std::string trigger_trunc = sChatTypeTriggers[n].name;
             LLStringUtil::truncate(trigger_trunc, in_len);

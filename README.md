@@ -8,7 +8,7 @@ This repository contains the official source code for the Firestorm viewer.
 
 - **Admin console** (viewer floater and web bridge) for a [craftsim](../craftsim) grid: see [doc/admin_console.md](doc/admin_console.md).
 - **Web client** (`web/`): browser client with a Python bridge, touch controls, a PWA manifest and `SimulatorFeatures` forwarding, full-screen media and texture viewing, and script dialogs (`llDialog`, `llTextBox`, permissions, `llLoadURL`). Start with `npm start` (the Node bridge, `bridge.js`) or run `web/bridge.py` (the Python bridge the handover describes; which one is the supported runtime is still undecided, see item 15). Tests: `npm test` and `python -m pytest tests` in `web/`. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md) for status and open work, and [doc/web_vs_desktop_comparison.md](doc/web_vs_desktop_comparison.md) for a first visual comparison.
-- **VR in the web client** (Meta Quest and other WebXR headsets): open the viewer over **https** (WebXR is not offered on plain http; `web/bridge.py` serves https on 8443 when `BRIDGE_TLS_CERT` and `BRIDGE_TLS_KEY` are set), log in, press **Enter VR**. Left stick: forward/back, and left/right turns like A/D; right stick: turn in 30 degree steps, fly up/down; either trigger: touch or press; A: teleport to where you point; B: chat, typed on a keyboard in the panel; left grip: take off and fly up (PgUp); right grip: fly down (PgDn); right stick click: sit/stand; left stick click: menu (with Exit VR and frame statistics); X or Y: leave VR. Speed has three steps, walking or flying: push the left stick forward twice quickly to go one step faster, backward twice to go one step slower (slow is half speed and needs a CraftSim server that moves nudges at half speed). While in VR the picture is lighter (no shadows, fewer triangles), with a draw distance of at least 96 m; add `?xrfull=1` to the address to keep full quality. Not available in VR: instant message windows, inventory and the other page windows. A teleport to another region leaves VR. Code: `web/scene/xr_mode.js`.
+- **VR in the web client** (Meta Quest and other WebXR headsets): open the viewer over **https** (WebXR is not offered on plain http; `web/bridge.py` serves https on 8443 when `BRIDGE_TLS_CERT` and `BRIDGE_TLS_KEY` are set), log in, press **Enter VR**. Left stick: forward/back, and left/right turns like A/D; right stick: turn in 30 degree steps, fly up/down; either trigger: touch or press; A: teleport to where you point; B: chat, typed on a keyboard in the panel; left grip: take off and fly up (PgUp); right grip: fly down (PgDn); right stick click: sit/stand; left stick click: menu (with Exit VR and frame statistics); X or Y: leave VR. Speed has three steps, walking or flying: push the left stick forward twice quickly to go one step faster, backward twice to go one step slower (slow is half speed and needs a CraftSim server that moves nudges at half speed). While in VR the picture is lighter (no shadows, fewer triangles), with a draw distance of at least 96 m; add `?xrfull=1` to the address to keep full quality. Not available in VR: instant message windows, inventory and the other page windows. A teleport to another region leaves VR. Code: `web/scene/xr_mode.js`; the lighter picture and the 96 m draw distance (`XR_FULL`, `XR_MIN_DRAW_DISTANCE`) are in `web/app.js`.
 - **Documents in inventory** (PDF, Word, Excel, PowerPoint, OpenDocument, text), kept on a craftsim grid as notecard-type items and read by scripts with `osOcr`: a document icon in both viewers, upload from the web viewer's inventory window, and double-click to read: a built-in viewer in the web client, the system's own program in the native viewer. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md#documents-in-inventory-pdf-office-opendocument-text-status-2026-11-06).
   Opening the same document twice works even while the first copy is still open in another program (Windows locks it): the
   viewer saves later copies under numbered names. `osOcr` on the grid reads images with PaddleOCR by default; see the craftsim README.
@@ -42,6 +42,23 @@ This repository contains the official source code for the Firestorm viewer.
   and `start=last|home|custom` picks the start location (`start=last` ignores region and coordinates); the password is never
   read from the URL. The login URI may be written without `http://` (the bridge adds it). **`M` opens and closes the map**
   (find a region, teleport; it is ignored while typing in a text box); `Ctrl+M` no longer does anything.
+- **Block mode for the create tool** (native viewer, off by default): with `CraftStormBlockMode` on, a cube from the create tool
+  becomes a grid-aligned block of `CraftStormBlockSize` metres, placed in the cell next to the clicked face or on the ground.
+  `CraftStormBlockAutoLink` (on by default) links each new block into the build it was placed against, keeping that build's
+  root, then deselects everything. Linksets are limited to 10000 prims on OpenSim unless the region sends a lower
+  `MaxLinkCount`; craftsim runs with `LinksetPrims = 0` (unlimited). When it was added it had been syntax-checked only and
+  not yet run in the viewer. Code: `lltoolplacer.cpp`, `llviewerobjectlist.cpp`, settings in `settings.xml`.
+- **Goose** (`goose/`): fast decoders for binary LLSD and the inventory cache. The inventory-cache decoder is wired into
+  `LLInventoryModel::loadFromFile`; the LLSD one is not wired into the viewer. Measurements and the reasons are in
+  [goose/FINDINGS.md](goose/FINDINGS.md).
+- **Web client map and click menu:** a picture map (Map button, or `M`) shows the grid's map tiles, which the bridge serves, and
+  teleports between regions; double-clicking in the world teleports to where you point. The click menu of an object has
+  *TP here* (teleport to the clicked point); clicking terrain or water offers only *TP here*.
+- **Windows installer:** needs NSIS 3 (`makensis` on the PATH or in `C:\Program Files (x86)\NSIS`) and the CMake option
+  `PACKAGE=ON`; the `llpackage` target runs `viewer_manifest.py`, which copies the files and runs NSIS, and writes
+  `newview/Release/*_Setup.exe` (unsigned unless signing is configured). The manifest must list every file the viewer
+  loads next to the exe: the splash photos (`skins/default/html/en-us/splash/bg/*.jpg`) were missing from it until
+  2026-12-16.
 - **Branches:** this fork's default branch is `main`. The line below about `master` is Firestorm's own convention, kept for reference.
 
 ## Open Source

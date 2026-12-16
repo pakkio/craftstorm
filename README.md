@@ -59,6 +59,10 @@ This repository contains the official source code for the Firestorm viewer.
   `newview/Release/*_Setup.exe` (unsigned unless signing is configured). The manifest must list every file the viewer
   loads next to the exe: the splash photos (`skins/default/html/en-us/splash/bg/*.jpg`) were missing from it until
   2026-12-16.
+- **3D model import (7.2.6):** the model uploader also reads binary `.fbx` files (via the bundled single-file ufbx library, converted to glTF in memory), next to `.dae`, `.gltf` and `.glb`.
+- **glTF PBR over MCP (craftsim):** `import_gltf_material`, `import_gltf_mesh`, `upload_texture`, `create_gltf_material`, `set_object_material` and `set_object_text` build PBR content from glTF/GLB/FBX files without a viewer. Materials are stored in the LLSD envelope viewers read.
+- **Web PBR:** `web/bridge.py` parses the render-material extra parameter and serves `/material/<id>`; `web/app.js` applies it as a `MeshStandardMaterial` per face. Not yet reconciled with the server's own uncommitted web PBR work.
+- **Tutorials (craftsim server):** `/tut` opens a menu of step-by-step lessons (`/tutcircuit`, `/tutchem`, `/tutturtle`, `/tutwater`, `/tutsurvival`, `/tutopensim`), English and Italian. `/n` skips a step, `/tutstop` cleans up. The chemistry lesson now refuses a wrong block with a hint.
 - **Branches:** this fork's default branch is `main`. The line below about `master` is Firestorm's own convention, kept for reference.
 
 ## Open Source

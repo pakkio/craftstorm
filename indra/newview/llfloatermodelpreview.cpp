@@ -1510,7 +1510,8 @@ std::string get_source_file_format(const std::string& filename)
 {
     const std::string extension = gDirUtilp->getExtension(filename);
     if (extension == "gltf"
-        || extension == "glb")
+        || extension == "glb"
+        || extension == "fbx")
     {
         return "gltf";
     }

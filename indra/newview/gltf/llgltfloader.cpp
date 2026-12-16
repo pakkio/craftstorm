@@ -25,6 +25,7 @@
  */
 
 #include "llgltfloader.h"
+#include "../fbx/llfbxtoglb.h"
 #include "meshoptimizer.h"
 #include <glm/gtc/packing.hpp>
 
@@ -135,9 +136,21 @@ bool LLGLTFLoader::OpenFile(const std::string &filename)
     std::string filename_lc(filename);
     LLStringUtil::toLower(filename_lc);
 
+    std::string load_name = filename;
+    if (filename_lc.ends_with(".fbx"))
+    {
+        load_name = gDirUtilp->getExpandedFilename(LL_PATH_TEMP, "fbx_import.glb");
+        std::string fbx_error;
+        if (!LLFbxToGlb(filename, load_name, fbx_error))
+        {
+            LLSD args; args["Message"] = "ParsingErrorException"; args["FILENAME"] = filename; args["EXCEPTION"] = fbx_error;
+            mWarningsArray.append(args); setLoadState(ERROR_PARSING); return false;
+        }
+    }
+
     try
     {
-        mGltfLoaded = mGLTFAsset.load(filename, false);
+        mGltfLoaded = mGLTFAsset.load(load_name, false);
     }
     catch (const std::exception& e)
     {

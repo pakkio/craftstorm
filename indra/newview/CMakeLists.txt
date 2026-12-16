@@ -930,7 +930,10 @@ set(viewer_GLTF_SOURCE_FILES
     gltf/primitive.cpp
     gltf/animation.cpp
     gltf/llgltfloader.cpp
+    fbx/llfbxtoglb.cpp
+    fbx/ufbx.c
     )
+set_source_files_properties(fbx/ufbx.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_FLAGS "/wd4244 /wd4267 /wd4996")
 
 source_group("Source Files\\GLTF" FILES ${viewer_GLTF_SOURCE_FILES})
 list(APPEND viewer_SOURCE_FILES ${viewer_GLTF_SOURCE_FILES})

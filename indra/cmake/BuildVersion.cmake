@@ -5,6 +5,10 @@ if (NOT DEFINED VIEWER_SHORT_VERSION) # will be true in indra/, false in indra/n
     # <FS:Ansariel> Use own version file to avoid LL's year-as-major-version thing
     # set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION.txt")
     set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION_FS.txt")
+    # CraftStorm keeps its own version so Firestorm merges never touch it; it wins when present.
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION_CS.txt")
+        set(VIEWER_VERSION_BASE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/newview/VIEWER_VERSION_CS.txt")
+    endif ()
 
     if ( EXISTS ${VIEWER_VERSION_BASE_FILE} )
         file(STRINGS ${VIEWER_VERSION_BASE_FILE} VIEWER_SHORT_VERSION REGEX "^[0-9]+\\.[0-9]+\\.[0-9]+")

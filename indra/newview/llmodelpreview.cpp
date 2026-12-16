@@ -4176,7 +4176,7 @@ void LLModelPreview::lookupLODModelFiles(S32 lod)
     LLStringUtil::toLower(lod_filename_lower);
 
     // Check for each supported file extension
-    std::vector<std::string> supported_exts = { ".dae", ".gltf", ".glb" };
+    std::vector<std::string> supported_exts = { ".dae", ".gltf", ".glb", ".fbx" };
     std::string found_ext;
     std::string::size_type ext_pos = std::string::npos;
 

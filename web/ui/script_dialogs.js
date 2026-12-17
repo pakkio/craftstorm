@@ -42,8 +42,8 @@ export function createScriptDialogs({ send, notify = () => {}, doc = document, o
 
   function card(title, lines, timeoutMs) {
     const el = doc.createElement('div');
-    Object.assign(el.style, { pointerEvents: 'auto', padding: '12px 14px', borderRadius: '10px', background: 'rgba(20,24,32,0.95)',
-      color: '#e8eef8', font: '14px system-ui, sans-serif', boxShadow: '0 6px 24px rgba(0,0,0,0.5)' });
+    Object.assign(el.style, { pointerEvents: 'auto', padding: '12px 14px', borderRadius: '10px', background: 'rgba(18,24,36,0.97)',
+      border: '1px solid rgba(74,168,255,0.55)', color: '#e8eef8', font: '14px system-ui, sans-serif', boxShadow: '0 8px 28px rgba(0,0,0,0.65)' });
     const h = doc.createElement('div');
     h.textContent = title;
     Object.assign(h.style, { fontWeight: '600', marginBottom: '6px', wordBreak: 'break-word' });

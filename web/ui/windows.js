@@ -15,14 +15,14 @@ const STORE_KEY = 'craftstorm_windows';
 // kind 'row'  : grip on the left of a horizontal toolbar
 // kind 'col'  : grip on top of a vertical pad
 const WINDOWS = [
-  { id: 'hud',          title: 'Info',   kind: 'bar' },
-  { id: 'chatlog',      title: 'Chat',   kind: 'bar' },
-  { id: 'implog',       title: 'IMs',    kind: 'bar' },
-  { id: 'voice-roster', title: 'Voice',  kind: 'bar' },
-  { id: 'toolbar',      title: 'Tools',  kind: 'row' },
-  { id: 'campad',       title: 'Camera', kind: 'col' },
-  { id: 'inventory',    title: 'Inventory', kind: 'bar' },
-  { id: 'editor',       title: 'Edit',   kind: 'bar' },
+  { id: 'chatlog',      title: 'Chat',      kind: 'bar', dock: false },
+  { id: 'implog',       title: 'IMs',       kind: 'bar', dock: true },
+  { id: 'voice-roster', title: 'Voice',     kind: 'bar', dock: false },
+  { id: 'nearby-av',    title: 'People',    kind: 'bar', dock: false },
+  { id: 'toolbar',      title: 'Tools',     kind: 'row', dock: true },
+  { id: 'campad',       title: 'Camera',    kind: 'col', dock: true },
+  { id: 'inventory',    title: 'Inventory', kind: 'bar', dock: false },
+  { id: 'editor',       title: 'Edit',      kind: 'bar', dock: false },
 ];
 const BAR_H = 26;   // keep in step with .win-bar::before in index.html
 const GRIP = 18;
@@ -58,15 +58,17 @@ function init() {
     if (Number.isFinite(saved.x) && Number.isFinite(saved.y)) place(el, saved.x, saved.y);
     setOpen(w, !!saved.open, false);
 
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'dock-btn';
-    btn.textContent = def.title;
-    btn.title = `Show or hide the ${def.title} window`;
-    btn.setAttribute('aria-pressed', 'false');
-    btn.addEventListener('click', () => { setOpen(w, !w.open, true); if (w.open) raise(el); });
-    dock.appendChild(btn);
-    w.btn = btn;
+    if (def.dock !== false) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'dock-btn';
+      btn.textContent = def.title;
+      btn.title = `Show or hide the ${def.title} window`;
+      btn.setAttribute('aria-pressed', 'false');
+      btn.addEventListener('click', () => { setOpen(w, !w.open, true); if (w.open) raise(el); });
+      dock.appendChild(btn);
+      w.btn = btn;
+    }
 
     el.addEventListener('pointerdown', (e) => onDown(e, w));
   }
@@ -187,6 +189,7 @@ function init() {
   const login = document.getElementById('login');
   const syncDock = () => {
     const loggedIn = !login || getComputedStyle(login).display === 'none';
+    document.body.classList.toggle('logged-in', loggedIn);
     dock.classList.toggle('show', loggedIn);
   };
   syncDock();

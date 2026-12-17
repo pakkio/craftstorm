@@ -15,7 +15,7 @@ import { texAnimFrame, isTexAnimActive, texAnimFaceIndices } from './assets/text
 import { sampleJoint, blendRotations, blendPositions } from './assets/anim_clip.js';
 import { createAnimTarget, reconcileTracks, jointContributors, targetJoints } from './assets/anim_state.js';
 import { BridgeClient } from './runtime/bridge_client.js';
-import { VoiceClient } from './voice/voice_client.js';
+import { VoiceClient } from './voice/voice_client.js?v=2.6.7';
 import { parseChatCommand } from './input/chat_commands.js';
 import { createTouchControls, wantsTouchUI, LOOK_RATE } from './input/touch_controls.js';
 import { createImPanel } from './ui/im_panel.js';
@@ -42,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.5.0 (2026-12-15) - PBR (glTF) materials";
+const APP_BUILD = "v2.6.7 (2026-12-17) - Fix parcel voice room race & parcel-boundary rejoin";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -647,50 +647,6 @@ function formatSimClock() {
   const hh = Math.floor(totalMinutes / 60) % 24;
   const mm = totalMinutes % 60;
   return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
-}
-
-const hudClockCanvas = document.getElementById('hud-clock');
-const hudClockCtx = hudClockCanvas ? hudClockCanvas.getContext('2d') : null;
-
-function drawAnalogClock() {
-  if (!hudClockCtx) return;
-  const hour = simHourOfDay();
-  if (hour === null) {
-    hudClockCanvas.hidden = true;
-    return;
-  }
-  hudClockCanvas.hidden = false;
-  const size = hudClockCanvas.width; // square, set from the width attribute
-  const r = size / 2;
-  const ctx = hudClockCtx;
-  ctx.clearRect(0, 0, size, size);
-  ctx.save();
-  ctx.translate(r, r);
-  // Tick marks every 3 hours (12 total, like a real clock face).
-  ctx.strokeStyle = 'rgba(255,224,138,0.55)';
-  ctx.lineWidth = 1;
-  for (let i = 0; i < 12; i++) {
-    const a = (i / 12) * Math.PI * 2;
-    const inner = r - (i % 3 === 0 ? 5 : 3);
-    ctx.beginPath();
-    ctx.moveTo(Math.sin(a) * inner, -Math.cos(a) * inner);
-    ctx.lineTo(Math.sin(a) * (r - 1), -Math.cos(a) * (r - 1));
-    ctx.stroke();
-  }
-  const hourAngle = ((hour % 12) / 12) * Math.PI * 2;
-  const minAngle = ((hour * 60) % 60 / 60) * Math.PI * 2;
-  const hand = (angle, len, width, color) => {
-    ctx.strokeStyle = color;
-    ctx.lineWidth = width;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(Math.sin(angle) * len, -Math.cos(angle) * len);
-    ctx.stroke();
-  };
-  hand(hourAngle, r * 0.5, 2, '#ffe08a');
-  hand(minAngle, r * 0.75, 1.3, '#cde');
-  ctx.restore();
 }
 
 let worldFloorY = 18; // fallback terrain guess, used only until real terrain patches arrive
@@ -3851,6 +3807,67 @@ namePromptInput.addEventListener('keydown', (e) => {
   e.stopPropagation(); // don't let Enter/Escape also reach the game's own keydown handler
 });
 
+// Quick same-sim teleport modal (Alt+T): accepts "X Y [Z]" (spaces, commas or
+// slashes) or a landmark / NPC / avatar name in the current region.
+const tpPromptEl = document.getElementById('tp-prompt');
+const tpPromptTitle = document.getElementById('tp-prompt-title');
+const tpPromptInput = document.getElementById('tp-prompt-input');
+const tpPromptCancelBtn = document.getElementById('tp-prompt-cancel');
+const tpPromptConfirmBtn = document.getElementById('tp-prompt-confirm');
+function hideTpPrompt() {
+  if (tpPromptEl) tpPromptEl.style.display = 'none';
+}
+function showTpPrompt() {
+  if (!loggedIn || !tpPromptEl || !tpPromptInput) return;
+  if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+  if (tpPromptTitle) tpPromptTitle.textContent = `Teleport in ${currentRegionName} (X Y [Z] or place/name):`;
+  const rx = Math.round(playerPos.x), ry = Math.round(-playerPos.z), rz = Math.round(playerPos.y);
+  tpPromptInput.placeholder = `e.g. ${rx} ${ry} ${rz} or syra`;
+  tpPromptEl.style.display = 'block';
+  tpPromptInput.value = '';
+  tpPromptInput.focus();
+}
+function submitTpPrompt() {
+  if (!tpPromptInput) return;
+  const raw = tpPromptInput.value.trim();
+  hideTpPrompt();
+  if (!raw || !loggedIn) return;
+  const parts = raw.split(/[\s,/]+/).filter(Boolean);
+  const nums = parts.map(Number);
+  if (parts.length >= 2 && parts.length <= 3 && nums.every(Number.isFinite)) {
+    const tx = Math.min(regionSize[0] - 0.5, Math.max(0.5, nums[0]));
+    const ty = Math.min(regionSize[1] - 0.5, Math.max(0.5, nums[1]));
+    const tz = parts.length === 3 ? nums[2] : (terrainHeightAt(tx, ty) + 1.5);
+    send({ type: 'teleport', x: tx, y: ty, z: tz });
+    const msg = `Teleporting to (${tx.toFixed(1)}, ${ty.toFixed(1)}, ${tz.toFixed(1)})`;
+    addChatLine('System', msg);
+    flashNotice(msg);
+    return;
+  }
+  const hit = resolveTpName(raw.toLowerCase());
+  if (hit) {
+    const hx = Math.min(regionSize[0] - 0.5, Math.max(0.5, hit.pos[0]));
+    const hy = Math.min(regionSize[1] - 0.5, Math.max(0.5, hit.pos[1]));
+    send({ type: 'teleport', x: hx, y: hy, z: hit.pos[2] });
+    const msg = `Teleporting to ${hit.label} (${hx.toFixed(1)}, ${hy.toFixed(1)}, ${hit.pos[2].toFixed(1)})`;
+    addChatLine('System', msg);
+    flashNotice(msg);
+  } else {
+    const msg = `Unknown place or person '${raw}'. Enter X Y [Z] or a landmark/avatar name.`;
+    addChatLine('System', msg);
+    flashNotice(msg);
+  }
+}
+if (tpPromptCancelBtn) tpPromptCancelBtn.addEventListener('click', hideTpPrompt);
+if (tpPromptConfirmBtn) tpPromptConfirmBtn.addEventListener('click', submitTpPrompt);
+if (tpPromptInput) {
+  tpPromptInput.addEventListener('keydown', (e) => {
+    if (e.code === 'Enter') { e.preventDefault(); submitTpPrompt(); }
+    else if (e.code === 'Escape') { e.preventDefault(); hideTpPrompt(); }
+    e.stopPropagation();
+  });
+}
+
 const SEX_ORDER = ['U', 'M', 'F'];
 const SEX_LABEL = { U: 'Androgynous', M: 'Male', F: 'Female' };
 function cycleSex() {
@@ -4479,17 +4496,38 @@ function setHudRow(id, html, title) {
   if (row && title) row.title = title;
 }
 
+const hudHelpEl = document.getElementById('hud-help');
+const hudHelpBtn = document.getElementById('hud-help-btn');
+const hudTutBtn = document.getElementById('hud-tut-btn');
+const hudMoreEl = document.getElementById('hud-more');
+const hudMoreBtn = document.getElementById('hud-more-btn');
+function toggleHudHelp() {
+  if (!hudHelpEl) return;
+  hudHelpEl.hidden = !hudHelpEl.hidden;
+  if (hudHelpBtn) hudHelpBtn.classList.toggle('on', !hudHelpEl.hidden);
+}
+function toggleHudMore() {
+  if (!hudMoreEl) return;
+  hudMoreEl.hidden = !hudMoreEl.hidden;
+  if (hudMoreBtn) hudMoreBtn.classList.toggle('on', !hudMoreEl.hidden);
+  if (!hudMoreEl.hidden) updateHudStats();
+}
+if (hudHelpBtn) hudHelpBtn.addEventListener('click', toggleHudHelp);
+if (hudMoreBtn) hudMoreBtn.addEventListener('click', toggleHudMore);
+if (hudTutBtn) hudTutBtn.addEventListener('click', () => {
+  if (!loggedIn) return;
+  send({ type: 'chat', message: '/tut', channel: 0 });
+  flashNotice('Sent /tut');
+});
+
 function updateHudStats() {
   if (_hudUpdateScheduled) return;
   _hudUpdateScheduled = true;
   requestAnimationFrame(() => {
     _hudUpdateScheduled = false;
-    const el = document.getElementById('hud-stats');
-    if (!el) return;
     const simX = playerPos.x.toFixed(1);
     const simY = (-playerPos.z).toFixed(1);
     const simZ = playerPos.y.toFixed(1);
-    const pendingMeshes = pendingMeshFetches.size + pendingSculptFetches.size;
     // Load light: green = idle/smooth, yellow = working, orange = heavy,
     // red = main thread starved (single stall >= 400ms or sustained >= 120ms
     // average). Peak is per HUD tick; average is an EMA over frames.
@@ -4499,21 +4537,6 @@ function updateHudStats() {
     if (peakMs >= 400 || avgMs >= 120) { loadColor = '#ff5252'; loadWord = 'unresponsive'; }
     else if (peakMs >= 150 || avgMs >= 60) { loadColor = '#ff9f1c'; loadWord = 'heavy'; }
     else if (peakMs >= 60 || avgMs >= 30) { loadColor = '#ffd166'; loadWord = 'busy'; }
-    const loadDot = `<span title="frame ${avgMs.toFixed(0)}ms avg, ${peakMs.toFixed(0)}ms peak (${loadWord}, shed ${shedLevel})" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${loadColor};margin-right:4px;vertical-align:baseline;"></span>`;
-    const fps = avgMs > 0 ? Math.round(1000 / avgMs) : 0;
-    // Top CPU consumer hint: the single phase eating the most frame time, so
-    // a yellowing light names its cause instead of just changing colour.
-    let topPhase = null;
-    try {
-      let topMs = -1;
-      for (const k of ['message', 'collision', 'pick', 'spin', 'texanim', 'anim', 'render', 'cull']) {
-        const v = perfStats[k];
-        if (typeof v === 'number' && v > topMs) { topMs = v; topPhase = { name: k, ms: v }; }
-      }
-    } catch {}
-    const topHint = topPhase && topPhase.ms >= 1
-      ? ` <span style="color:#ffd166;" title="hottest frame phase: msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms">top:${topPhase.name} ${topPhase.ms.toFixed(1)}ms</span>`
-      : '';
     if (loadColor === '#ff5252') {
       // Red frame: report the scene so the cause can be found and fixed --
       // the light must stay out of the red, not get used to it.
@@ -4537,128 +4560,110 @@ function updateHudStats() {
       }) });
     }
     resetPerfPeaks();
-    // Active-render savings: roots drawn vs managed (% off by cone+range
-    // gate), cumulative enter/quit churn, and texture cache hit rate.
-    const offPct = renderManaged > 0 ? Math.round((1 - renderVisible / renderManaged) * 100) : 0;
-    const texReq = texCacheHits + texIssued;
-    const cachePct = texReq > 0 ? Math.round(texCacheHits / texReq * 100) : 100;
-    const renderInfo = { offPct, cachePct };
-    const gpu = renderer.info.render;
-    // Exact disjoint GPU ms when the extension serves, else the bound EMA
-    // (frame gap minus CPU, marked ~). One snapshot shape so HUD, hitch diag
-    // and clipboard diag always agree.
-    const gpuDiag = gpuDiagSnapshot();
-    let gpuPart = '';
-    try {
-      if (gpuDiag.exact) {
-        gpuPart = ` <span style="color:#8fb;" title="GPU wall-time (disjoint timer, async); CPU submit time is the draw figure in the Load line">gpu ${gpuDiag.ms.toFixed(1)}ms</span>`;
-      } else {
-        gpuPart = ` <span style="color:#ffd166;" title="No disjoint-timer extension on this context: frame gap minus measured CPU (present-wait + GC + uninstrumented). Honest estimate, not a measurement.">gpu~ ${gpuDiag.boundMs.toFixed(0)}ms</span>`;
-      }
-    } catch {}
-    const cpu = `msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / ` +
-      `pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms`;
-    // Four fixed rows, plus a fifth that appears only when something is off.
-    // Same figures as before, grouped by the question they answer instead of
-    // run together on one line; the detail each used to spell out inline is
-    // now the row's tooltip, so nothing is lost, it is just one hover away.
+    // Keep worker EMA accumulators ticking even while Advanced is collapsed,
+    // so hitch diagnostics report fresh worker %.
+    const workers = workerHud();
+
     const sep = ' <span class="sep">·</span> ';
     const simClock = formatSimClock();
-
+    const rx = Math.round(playerPos.x), ry = Math.round(-playerPos.z), rz = Math.round(playerPos.y);
+    const fullHdg = compassHeading();
     setHudRow('hs-where',
-      `<b style="color:#7fe0a8;">${currentRegionName}</b>${sep}` +
-      `<span style="color:#ffd166;" title="position in the region, metres (x, y, z)">${simX} ${simY} ${simZ}</span>${sep}` +
-      `<span style="color:#cde;">${compassHeading()}</span>` +
+      `<b style="color:#7fe0a8;">${escapeHtml(currentRegionName)}</b>${sep}` +
+      `<span style="color:#ffd166;">${rx}, ${ry}, ${rz}</span>${sep}` +
+      `<span style="color:#cde;">${compassCardinal()}</span>` +
       (simClock ? `${sep}<span style="color:#ffe08a;">${simClock}</span>` : ''),
-      `${currentRegionName} — sim coordinates and heading`);
+      `${currentRegionName} · ${simX}, ${simY}, ${simZ} · ${fullHdg} · ${_avatarCount} av`);
 
-    const animeshCount = animRigMeshes.size;
-    setHudRow('hs-world',
-      `<b>${_objCount}</b> obj${sep}<b>${_avatarCount}</b> av` +
-      (animeshCount ? `${sep}<b style="color:#c9a0ff;">${animeshCount}</b> animesh` : '') +
-      (particleSystems.size ? `${sep}<b>${particleSystems.size}</b> fx` : '') +
-      `${sep}<span style="color:#7fe0a8;" title="roots drawn / managed: ${renderVisible}/${renderManaged}${tinyCulledLastTick ? `, tiny-culled ${tinyCulledLastTick}` : ''}. Churn this tick +${lastTickIn}/-${lastTickOut}, since login +${renderEntered}/-${renderExited}.">${renderVisible} drawn (${offPct}% off)</span>`,
-      'what is in the scene right now');
-
-    setHudRow('hs-frame',
-      `${loadDot}<b>${avgMs.toFixed(0)}ms</b> <span style="color:#8fb;">${fps}fps</span>${sep}` +
-      `<span title="${cpu}">${gpu.calls} draws${sep}${(gpu.triangles / 1000).toFixed(0)}k tris</span>` +
-      `${gpuPart ? sep + gpuPart.trim() : ''}${topHint ? sep + topHint.trim() : ''}`,
-      `frame ${avgMs.toFixed(0)}ms avg / ${peakMs.toFixed(0)}ms peak — ${loadWord} (shed ${shedLevel}, ${renderPixelRatio.toFixed(2)}x pixel ratio)`);
-
-    setHudRow('hs-stream',
-      `<span title="textures settled/issued, wire bytes${texIdbHits ? `, ${texIdbHits} from IndexedDB` : ''}">tex <b>${texSettled}</b>/${texIssued} (${(texBytes / 1048576).toFixed(1)}MB)</span>${sep}` +
-      `<span title="meshes settled/issued${pendingMeshes > 0 ? `, ${pendingMeshes} decoding` : ''}">mesh <b>${meshSettled}</b>/${meshIssued}${pendingMeshes > 0 ? '…' : ''}</span>${sep}` +
-      `<span title="share of texture requests served from cache">cache <b>${renderInfo.cachePct}%</b></span>` +
-      (cacheStats.texBytes > 0 || cacheStats.geoBytes > 0
-        ? `${sep}<span style="color:#8fb;" title="live texture ${(cacheStats.texBytes / 1048576).toFixed(1)}MiB of ${(TEX_BUDGET_BYTES / 1048576).toFixed(0)}MiB (hit ${cacheStats.texHit}/miss ${cacheStats.texMiss}, evicted ${cacheStats.texEvict}, failed ${cacheStats.texFailedEvict}); sculpt geometry ${(cacheStats.geoBytes / 1048576).toFixed(1)}MiB of ${(GEO_BUDGET_BYTES / 1048576).toFixed(0)}MiB (evicted ${cacheStats.geoEvict}, failed ${cacheStats.geoFailedEvict})">held ${((cacheStats.texBytes + cacheStats.geoBytes) / 1048576).toFixed(0)}MB</span>`
-        : ''),
-      'asset streaming and what the caches are holding');
-
-    // Only the abnormal: an empty NOTE row hides itself, so a quiet HUD is
-    // four lines and anything on the fifth is worth reading.
-    const notes = [];
-    if (downloadsPaused) notes.push(`<span style="color:#ffb020;" title="press Downloads to resume">⏸ downloads paused</span>`);
-    if (shadowsShed) notes.push(`<span style="color:#ffb020;" title="severe auto-rescue: shadow pass off${SAFE_MODE ? ' (safe mode)' : ''}; recovers after 10s of healthy frames">shadows off</span>`);
-    if (textureFetchQueue.length) notes.push(`<span title="textures waiting for a fetch slot">texQ ${textureFetchQueue.length}</span>`);
-    if (msgQueue.length) notes.push(`<span style="color:#ffb020;" title="bridge messages waiting for a frame budget">msgQ ${msgQueue.length}</span>`);
-    if (deferredFrameWork.length) notes.push(`<span title="dress/refresh jobs spread over frames so input stays live">defer ${deferredFrameWork.length}</span>`);
-    const workers = workerHud();
-    if (workers) notes.push(workers);
-    const notesRow = document.getElementById('hs-notes-row');
-    if (notesRow) notesRow.hidden = notes.length === 0;
-    setHudRow('hs-notes', notes.join(sep), 'conditions worth knowing about');
-    drawAnalogClock();
-    const compass = document.getElementById('hud-hdg');
-    if (compass) compass.textContent = compassHeading();
-    drawCompassTape();
-    refreshImPanel();
-  });
-}
-
-// Visual heading tape: scrolling 110° strip, cardinal ticks around the
-// current bearing, centre caret. Drawn in the throttled HUD batch (10Hz),
-// not per frame.
-const TAPE_POINTS = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' };
-function drawCompassTape() {
-  const cv = document.getElementById('compass-tape');
-  if (!cv) return;
-  const ctx = cv.getContext('2d');
-  const W = cv.width, H = cv.height;
-  const deg = ((yawEuler * 180 / Math.PI) % 360 + 360) % 360;
-  const pxPerDeg = 1.5, midX = W / 2;
-  ctx.clearRect(0, 0, W, H);
-  ctx.textAlign = 'center';
-  ctx.font = '8px monospace';
-  const start = Math.floor((deg - 36) / 5) * 5;
-  for (let t = start; t <= deg + 36; t += 5) {
-    const norm = ((t % 360) + 360) % 360;
-    const x = midX + (t - deg) * pxPerDeg;
-    const label = TAPE_POINTS[norm];
-    if (label !== undefined) {
-      ctx.fillStyle = (norm === 0) ? '#ff8080' : '#ffd166';
-      ctx.fillText(label, x, 8);
-      ctx.fillStyle = '#cde';
-      ctx.fillRect(x - 0.5, 10, 1, 6);
-    } else if (norm % 15 === 0) {
-      ctx.fillStyle = '#8fb';
-      ctx.fillRect(x - 0.5, 12, 1, 4);
-    } else {
-      ctx.fillStyle = 'rgba(160,190,205,0.5)';
-      ctx.fillRect(x - 0.5, 13, 1, 3);
+    const statusEl = document.getElementById('hs-status');
+    if (statusEl) {
+      const alerts = [];
+      if (downloadsPaused) alerts.push('⏸ Downloads paused');
+      if (shadowsShed) alerts.push('Shadows off (low FPS)');
+      statusEl.hidden = alerts.length === 0;
+      if (alerts.length) statusEl.textContent = alerts.join(' · ');
     }
-  }
-  // Centre caret + digital readout of what's under it.
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(midX - 0.5, 1, 1, 3);
-  ctx.beginPath();
-  ctx.moveTo(midX - 3, 1); ctx.lineTo(midX + 3, 1); ctx.lineTo(midX, 5); ctx.fill();
+
+    if (hudMoreEl && !hudMoreEl.hidden) {
+      const pendingMeshes = pendingMeshFetches.size + pendingSculptFetches.size;
+      const loadDot = `<span title="frame ${avgMs.toFixed(0)}ms avg, ${peakMs.toFixed(0)}ms peak (${loadWord}, shed ${shedLevel})" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${loadColor};margin-right:4px;vertical-align:baseline;"></span>`;
+      const fps = avgMs > 0 ? Math.round(1000 / avgMs) : 0;
+      let topPhase = null;
+      try {
+        let topMs = -1;
+        for (const k of ['message', 'collision', 'pick', 'spin', 'texanim', 'anim', 'render', 'cull']) {
+          const v = perfStats[k];
+          if (typeof v === 'number' && v > topMs) { topMs = v; topPhase = { name: k, ms: v }; }
+        }
+      } catch {}
+      const topHint = topPhase && topPhase.ms >= 1
+        ? ` <span style="color:#ffd166;" title="hottest frame phase: msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms">top:${topPhase.name} ${topPhase.ms.toFixed(1)}ms</span>`
+        : '';
+      const offPct = renderManaged > 0 ? Math.round((1 - renderVisible / renderManaged) * 100) : 0;
+      const texReq = texCacheHits + texIssued;
+      const cachePct = texReq > 0 ? Math.round(texCacheHits / texReq * 100) : 100;
+      const renderInfo = { offPct, cachePct };
+      const gpu = renderer.info.render;
+      const gpuDiag = gpuDiagSnapshot();
+      let gpuPart = '';
+      try {
+        if (gpuDiag.exact) {
+          gpuPart = ` <span style="color:#8fb;" title="GPU wall-time (disjoint timer, async); CPU submit time is the draw figure in the Load line">gpu ${gpuDiag.ms.toFixed(1)}ms</span>`;
+        } else {
+          gpuPart = ` <span style="color:#ffd166;" title="No disjoint-timer extension on this context: frame gap minus measured CPU (present-wait + GC + uninstrumented). Honest estimate, not a measurement.">gpu~ ${gpuDiag.boundMs.toFixed(0)}ms</span>`;
+        }
+      } catch {}
+      const cpu = `msg ${perfStats.message.toFixed(1)} / col ${perfStats.collision.toFixed(1)} / ` +
+        `pick ${perfStats.pick.toFixed(1)} / spin ${perfStats.spin.toFixed(1)} / tx ${perfStats.texanim.toFixed(1)} / anim ${perfStats.anim.toFixed(1)} / draw ${perfStats.render.toFixed(1)}ms`;
+
+      const animeshCount = animRigMeshes.size;
+      setHudRow('hs-world',
+        `<b>${_objCount}</b> obj${sep}<b>${_avatarCount}</b> av` +
+        (animeshCount ? `${sep}<b style="color:#c9a0ff;">${animeshCount}</b> animesh` : '') +
+        (particleSystems.size ? `${sep}<b>${particleSystems.size}</b> fx` : '') +
+        `${sep}<span style="color:#7fe0a8;" title="roots drawn / managed: ${renderVisible}/${renderManaged}${tinyCulledLastTick ? `, tiny-culled ${tinyCulledLastTick}` : ''}. Churn this tick +${lastTickIn}/-${lastTickOut}, since login +${renderEntered}/-${renderExited}.">${renderVisible} drawn (${offPct}% off)</span>`,
+        'what is in the scene right now');
+
+      setHudRow('hs-frame',
+        `${loadDot}<b>${avgMs.toFixed(0)}ms</b> <span style="color:#8fb;">${fps}fps</span>${sep}` +
+        `<span title="${cpu}">${gpu.calls} draws${sep}${(gpu.triangles / 1000).toFixed(0)}k tris</span>` +
+        `${gpuPart ? sep + gpuPart.trim() : ''}${topHint ? sep + topHint.trim() : ''}`,
+        `frame ${avgMs.toFixed(0)}ms avg / ${peakMs.toFixed(0)}ms peak — ${loadWord} (shed ${shedLevel}, ${renderPixelRatio.toFixed(2)}x pixel ratio)`);
+
+      setHudRow('hs-stream',
+        `<span title="textures settled/issued, wire bytes${texIdbHits ? `, ${texIdbHits} from IndexedDB` : ''}">tex <b>${texSettled}</b>/${texIssued} (${(texBytes / 1048576).toFixed(1)}MB)</span>${sep}` +
+        `<span title="meshes settled/issued${pendingMeshes > 0 ? `, ${pendingMeshes} decoding` : ''}">mesh <b>${meshSettled}</b>/${meshIssued}${pendingMeshes > 0 ? '…' : ''}</span>${sep}` +
+        `<span title="share of texture requests served from cache">cache <b>${renderInfo.cachePct}%</b></span>` +
+        (cacheStats.texBytes > 0 || cacheStats.geoBytes > 0
+          ? `${sep}<span style="color:#8fb;" title="live texture ${(cacheStats.texBytes / 1048576).toFixed(1)}MiB of ${(TEX_BUDGET_BYTES / 1048576).toFixed(0)}MiB (hit ${cacheStats.texHit}/miss ${cacheStats.texMiss}, evicted ${cacheStats.texEvict}, failed ${cacheStats.texFailedEvict}); sculpt geometry ${(cacheStats.geoBytes / 1048576).toFixed(1)}MiB of ${(GEO_BUDGET_BYTES / 1048576).toFixed(0)}MiB (evicted ${cacheStats.geoEvict}, failed ${cacheStats.geoFailedEvict})">held ${((cacheStats.texBytes + cacheStats.geoBytes) / 1048576).toFixed(0)}MB</span>`
+          : ''),
+        'asset streaming and what the caches are holding');
+
+      const notes = [];
+      if (downloadsPaused) notes.push(`<span style="color:#ffb020;" title="press Downloads to resume">⏸ downloads paused</span>`);
+      if (shadowsShed) notes.push(`<span style="color:#ffb020;" title="severe auto-rescue: shadow pass off${SAFE_MODE ? ' (safe mode)' : ''}; recovers after 10s of healthy frames">shadows off</span>`);
+      if (textureFetchQueue.length) notes.push(`<span title="textures waiting for a fetch slot">texQ ${textureFetchQueue.length}</span>`);
+      if (msgQueue.length) notes.push(`<span style="color:#ffb020;" title="bridge messages waiting for a frame budget">msgQ ${msgQueue.length}</span>`);
+      if (deferredFrameWork.length) notes.push(`<span title="dress/refresh jobs spread over frames so input stays live">defer ${deferredFrameWork.length}</span>`);
+      if (workers) notes.push(workers);
+      const notesRow = document.getElementById('hs-notes-row');
+      if (notesRow) notesRow.hidden = notes.length === 0;
+      setHudRow('hs-notes', notes.join(sep), 'conditions worth knowing about');
+    }
+
+    refreshImPanel();
+    maybeRefreshNearbyAvatars();
+  });
 }
 
 // Bearing clockwise from north, matching the sim frame the bridge derives
 // from this same yaw (cam_at = [sin yaw, cos yaw], +Y = north, +X = east).
 const COMPASS_POINTS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
                         'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+function compassCardinal() {
+  const deg = ((yawEuler * 180 / Math.PI) % 360 + 360) % 360;
+  return COMPASS_POINTS[Math.round(deg / 22.5) % 16];
+}
 function compassHeading() {
   const deg = ((yawEuler * 180 / Math.PI) % 360 + 360) % 360;
   const point = COMPASS_POINTS[Math.round(deg / 22.5) % 16];
@@ -8540,6 +8545,8 @@ const bridge = new BridgeClient({
     // silently (reconnect re-provisions on demand, same as Firestorm).
     if (voiceClient && voiceClient.state !== 'off') voiceClient.stop();
     voiceAutoTried = false;   // the next login auto-joins again
+    currentParcelLocalId = 0;
+    if (voiceAutoWaitTimer) { clearTimeout(voiceAutoWaitTimer); voiceAutoWaitTimer = null; }
     refreshVoiceUI();
     if (!wasLoggedIn && !reconnectTimer) setLoginInProgress(false);
     if (wasLoggedIn) scheduleBridgeReconnect();
@@ -9368,13 +9375,22 @@ function handleBridgeMessage(msg) {
       dbg(`[caps] SimulatorFeatures: ${Object.keys(window.simFeatures || {}).length} keys`, window.simFeatures);
       break;
     case 'voice_caps':
-      voiceCaps = { provision: !!msg.provision, signaling: !!msg.signaling };
-      dbg(`[voice] region caps: provision=${voiceCaps.provision} signaling=${voiceCaps.signaling}`);
+      voiceCaps = { provision: !!msg.provision, signaling: !!msg.signaling, chatSession: !!msg.chatSession };
+      dbg(`[voice] region caps: provision=${voiceCaps.provision} signaling=${voiceCaps.signaling} chatSession=${voiceCaps.chatSession}`);
       refreshVoiceUI();
       maybeAutoStartVoice();
       break;
     case 'voice_cap_response':
       voiceClient?.onCapResponse(msg);
+      break;
+    case 'voice_call_invite':
+      onIncomingVoiceCall(msg);
+      break;
+    case 'voice_call_agents':
+      if (voiceClient?.callPeer && voiceClient.callPeer.sessionId === msg.sessionId) {
+        flashNotice(`Voice call connected with ${voiceClient.callPeer.name}`);
+        refreshVoiceUI();
+      }
       break;
     case 'region_handle': {
       // Region crossing or teleport: fly speed is a per-region setting, and a
@@ -9383,9 +9399,20 @@ function handleBridgeMessage(msg) {
       haveFlyPrevServer = false;
       const h = Number(msg.handle);
       if (Number.isFinite(h) && h > 0 && h !== voiceRegionHandle) {
+        const prev = voiceRegionHandle;
         voiceRegionHandle = h;
-        // New region = new room server-side; re-provision a live call.
-        if (voiceClient?.isConnected()) voiceClient.rejoin().catch(() => {});
+        // Only rejoin when crossing from a PREVIOUS non-zero region to a new
+        // one. On initial login (prev === 0), voice just started on this exact
+        // region; rejoining here tore down the fresh session and raced OpenSim's
+        // CleanupDuplicateSessions.
+        if (prev > 0) {
+          currentParcelLocalId = 0;
+          if (voiceClient?.isConnected()) {
+            voiceClient.rejoin().catch(() => {});
+          }
+        } else if (voiceClient?.isConnected()) {
+          voiceClient._sendPosition?.();
+        }
       }
       break;
     }
@@ -9619,12 +9646,47 @@ function handleBridgeMessage(msg) {
         if (msg.musicUrl) addChatLine('System', `Parcel music${msg.name ? ` (${msg.name})` : ''}: ${msg.musicUrl}`);
       }
       currentParcelName = msg.name || '';
+      if (Number.isInteger(Number(msg.localId)) && Number(msg.localId) > 0) {
+        const nextParcelId = Number(msg.localId);
+        const changedParcel = nextParcelId !== currentParcelLocalId;
+        currentParcelLocalId = nextParcelId;
+        if (voiceAutoWaitTimer) {
+          clearTimeout(voiceAutoWaitTimer);
+          voiceAutoWaitTimer = null;
+          maybeAutoStartVoice(true);
+        } else if (changedParcel && voiceClient &&
+                   (voiceClient.state === 'on' || voiceClient.state === 'joining') &&
+                   voiceClient.channelType === 'local' &&
+                   voiceClient.provisionedParcelId !== nextParcelId) {
+          // Matches C++ LLWebRTCVoiceClient parcelChanged(): move into the
+          // parcel's voice room when PF_USE_ESTATE_VOICE_CHAN is off.
+          voiceClient.rejoin().catch(() => {});
+        }
+      }
       refreshAudioPanel();
       break;
-    case 'load_url': xrMode?.dialog(scriptDialogs().loadUrl(msg)); break;
-    case 'script_dialog': xrMode?.dialog(scriptDialogs().scriptDialog(msg)); break;
-    case 'script_question': xrMode?.dialog(scriptDialogs().scriptQuestion(msg)); break;
-    case 'alert': xrMode?.dialog(scriptDialogs().alert(msg)); break;
+    case 'load_url': {
+      const el = scriptDialogs().loadUrl(msg);
+      xrMode?.dialog(el);
+      break;
+    }
+    case 'script_dialog': {
+      if (document.pointerLockElement) document.exitPointerLock();
+      const el = scriptDialogs().scriptDialog(msg);
+      xrMode?.dialog(el);
+      break;
+    }
+    case 'script_question': {
+      if (document.pointerLockElement) document.exitPointerLock();
+      const el = scriptDialogs().scriptQuestion(msg);
+      xrMode?.dialog(el);
+      break;
+    }
+    case 'alert': {
+      const el = scriptDialogs().alert(msg);
+      xrMode?.dialog(el);
+      break;
+    }
     case 'chat': {
       const dName = (msg.sourceId && displayNames.get(msg.sourceId)) || msg.from;
       addChatLine(dName, msg.message);
@@ -9648,6 +9710,21 @@ function handleBridgeMessage(msg) {
       } else {
         addImLine(msg.from || 'Someone', msg.message, false, msg.fromId);
       }
+      break;
+    }
+    case 'tp_offer': {
+      onIncomingTpOffer(msg);
+      break;
+    }
+    case 'tp_request': {
+      onIncomingTpRequest(msg);
+      break;
+    }
+    case 'tp_reply': {
+      const who = msg.from || 'Someone';
+      const txt = `${who} ${msg.accepted ? 'accepted' : 'declined'} your teleport offer.`;
+      addChatLine('System', txt);
+      flashNotice(txt);
       break;
     }
   }
@@ -9675,6 +9752,482 @@ const imPanel = createImPanel({ document, nearestAvatarDistance: nearestAvDist }
 const imSessions = new Map();
 function refreshImPanel() { imPanel.refresh(); }
 function addImLine(from, text, outgoing, targetLabel) { imPanel.addLine(from, text, outgoing, targetLabel); }
+
+// --------------------------------------------------------------------
+// Nearby avatars panel (Ctrl+F / People):
+// Send TP (StartLure), Receive/Request TP (IM_TELEPORT_REQUEST + accept
+// inbound IM_LURE_USER), IM, Voice IM (WebRTC voice or spoken IM), See.
+// --------------------------------------------------------------------
+const nearbyAvEl = document.getElementById('nearby-av');
+const avPendingEl = document.getElementById('av-pending');
+const avListEl = document.getElementById('av-list');
+const avImBarEl = document.getElementById('av-imbar');
+const avImInputEl = document.getElementById('av-im-input');
+const avImMicBtn = document.getElementById('av-im-mic');
+const avImSendBtn = document.getElementById('av-im-send');
+const tpToastEl = document.getElementById('tp-toast');
+const pendingTpOffers = new Map();     // lureId -> { lureId, from, fromId, message }
+const pendingTpRequests = new Map();   // fromId -> { fromId, from, message }
+const pendingVoiceCalls = new Map();   // sessionId -> { sessionId, from, fromId, channelUri, credentials }
+let nearbyImTarget = null;             // { fullId, label, isNPC }
+let followAvatarLocalId = null;        // localId camera is orbiting ("See")
+let lastNearbyRenderT = 0;
+let imVoiceRec = null;
+let imVoiceListening = false;
+
+function avatarLabelFor(st) {
+  const dn = st.fullId && displayNames.get(st.fullId);
+  if (dn) return dn;
+  const full = `${st.firstName || ''} ${st.lastName || ''}`.trim();
+  return full || (st.fullId ? st.fullId.slice(0, 8) : 'Avatar');
+}
+
+function listNearbyAvatars() {
+  const out = [];
+  for (const [lid, st] of objectState) {
+    if (!st?.isAvatar || !st.fullId) continue;
+    if (selfAgentId && st.fullId === selfAgentId) continue;
+    const mesh = objectMeshes.get(lid);
+    const dist = mesh ? mesh.position.distanceTo(playerPos) : Infinity;
+    out.push({
+      localId: lid,
+      fullId: st.fullId,
+      label: avatarLabelFor(st),
+      isNPC: !!st.isNPC,
+      dist,
+    });
+  }
+  out.sort((a, b) => a.dist - b.dist || a.label.localeCompare(b.label));
+  return out;
+}
+
+function sendImToTarget(target, message) {
+  const text = String(message || '').trim();
+  if (!target || !text) return;
+  if (target.isNPC) {
+    addChatLine('System', `${target.label} is an NPC and can't receive IMs -- walk close and talk instead.`);
+    return;
+  }
+  const known = imSessions.get(target.fullId);
+  if (known) send({ type: 'im', targetId: target.fullId, message: text, sessionId: known.sessionId, dialog: 17 });
+  else send({ type: 'im', targetId: target.fullId, message: text });
+  addImLine(null, text, true, target.label);
+  if (window.craftWindows && !window.craftWindows.isOpen('implog')) window.craftWindows.toggle('implog');
+}
+
+function openInlineIm(av) {
+  nearbyImTarget = av;
+  if (!avImBarEl || !avImInputEl) return;
+  avImBarEl.classList.add('show');
+  avImInputEl.placeholder = `IM to ${av.label}…`;
+  avImInputEl.focus();
+}
+
+function startImDictation() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR || !window.isSecureContext || !avImInputEl) {
+    flashNotice('Microphone dictation requires HTTPS and browser SpeechRecognition.');
+    return;
+  }
+  if (imVoiceListening && imVoiceRec) { imVoiceRec.stop(); return; }
+  if (!imVoiceRec) {
+    imVoiceRec = new SR();
+    imVoiceRec.lang = SPEECH_LANG;
+    imVoiceRec.interimResults = true;
+    imVoiceRec.continuous = false;
+    imVoiceRec.onresult = (ev) => {
+      let text = '';
+      for (let i = 0; i < ev.results.length; i++) text += ev.results[i][0].transcript;
+      avImInputEl.value = text.trim();
+    };
+    imVoiceRec.onstart = () => {
+      imVoiceListening = true;
+      if (avImMicBtn) avImMicBtn.classList.add('hi');
+    };
+    imVoiceRec.onend = () => {
+      imVoiceListening = false;
+      if (avImMicBtn) avImMicBtn.classList.remove('hi');
+      avImInputEl.focus();
+    };
+    imVoiceRec.onerror = () => {
+      imVoiceListening = false;
+      if (avImMicBtn) avImMicBtn.classList.remove('hi');
+    };
+  }
+  try { imVoiceRec.start(); } catch {}
+}
+
+async function startVoiceIm(av) {
+  if (loggedIn && voiceCaps.provision && voiceCaps.signaling) {
+    if (!voiceClient) voiceClient = makeVoiceClient();
+    if (voiceCaps.chatSession) {
+      try {
+        flashNotice(`Calling ${av.label}…`);
+        await voiceClient.startCall({ peerId: av.fullId, peerName: av.label });
+        refreshVoiceUI();
+        if (window.craftWindows && !window.craftWindows.isOpen('voice-roster')) window.craftWindows.toggle('voice-roster');
+        addChatLine('System', `Voice call started with ${av.label}.`);
+        return;
+      } catch (e) {
+        addChatLine('System', `P2P voice call failed (${e?.message || e}); falling back to spatial voice.`);
+      }
+    }
+    await voiceClient.start({ unmute: true });
+    if (voiceClient.state === 'on') {
+      voiceClient.setPeerMuted(av.fullId, false);
+      refreshVoiceUI();
+      if (window.craftWindows && !window.craftWindows.isOpen('voice-roster')) window.craftWindows.toggle('voice-roster');
+      flashNotice(`Voice active with ${av.label}`);
+      return;
+    }
+  }
+  openInlineIm(av);
+  startImDictation();
+}
+
+async function answerVoiceCall(inv) {
+  pendingVoiceCalls.delete(inv.sessionId);
+  renderTpToast();
+  refreshNearbyAvatars();
+  if (!voiceClient) voiceClient = makeVoiceClient();
+  try {
+    flashNotice(`Answering call from ${inv.from}…`);
+    await voiceClient.startCall({
+      peerId: inv.fromId,
+      peerName: inv.from,
+      sessionId: inv.sessionId,
+      channelUri: inv.channelUri,
+      credentials: inv.credentials,
+      incoming: true,
+    });
+    refreshVoiceUI();
+    if (window.craftWindows && !window.craftWindows.isOpen('voice-roster')) window.craftWindows.toggle('voice-roster');
+    addChatLine('System', `In voice call with ${inv.from}.`);
+  } catch (e) {
+    addChatLine('System', `Could not answer call from ${inv.from}: ${e?.message || e}`);
+    flashNotice(`Voice call failed: ${e?.message || e}`);
+  }
+}
+
+function declineVoiceCall(inv) {
+  pendingVoiceCalls.delete(inv.sessionId);
+  if (inv.fromId && inv.sessionId) {
+    send({ type: 'im', targetId: inv.fromId, message: 'Call declined', dialog: 18, sessionId: inv.sessionId });
+  }
+  renderTpToast();
+  refreshNearbyAvatars();
+}
+
+function onIncomingVoiceCall(msg) {
+  if (!msg.sessionId) return;
+  if (document.pointerLockElement) document.exitPointerLock();
+  const inv = {
+    sessionId: msg.sessionId,
+    from: msg.from || 'Someone',
+    fromId: msg.fromId || '',
+    channelUri: msg.channelUri || msg.sessionId,
+    credentials: msg.credentials || '',
+  };
+  pendingVoiceCalls.set(inv.sessionId, inv);
+  addChatLine('System', `📞 Incoming voice call from ${inv.from} — click Answer to talk.`);
+  worldAudio.uiSound('send');
+  renderTpToast();
+  refreshNearbyAvatars();
+}
+
+function seeAvatar(av) {
+  if (followAvatarLocalId === av.localId) {
+    resetCameraView();
+    camPad.yaw = 0;
+    camPad.pitch = 0;
+    flashNotice('Camera: rear view');
+  } else {
+    followAvatarLocalId = av.localId;
+    cameraMode = 'rear';
+    flashNotice(`Viewing ${av.label} (Ctrl+B to return)`);
+  }
+  refreshNearbyAvatars();
+}
+
+function acceptTpOffer(offer) {
+  pendingTpOffers.delete(offer.lureId);
+  send({ type: 'tp_lure_accept', lureId: offer.lureId });
+  const msg = `Accepting teleport from ${offer.from}…`;
+  addChatLine('System', msg);
+  flashNotice(msg);
+  renderTpToast();
+  refreshNearbyAvatars();
+}
+
+function declineTpOffer(offer) {
+  pendingTpOffers.delete(offer.lureId);
+  if (offer.fromId) {
+    send({ type: 'im', targetId: offer.fromId, message: 'Teleport declined', dialog: 24, sessionId: offer.lureId });
+  }
+  renderTpToast();
+  refreshNearbyAvatars();
+}
+
+function approveTpRequest(req) {
+  pendingTpRequests.delete(req.fromId);
+  send({ type: 'tp_offer', targetId: req.fromId, message: 'Join me here!' });
+  const msg = `Teleport offer sent to ${req.from}.`;
+  addChatLine('System', msg);
+  flashNotice(msg);
+  renderTpToast();
+  refreshNearbyAvatars();
+}
+
+function declineTpRequest(req) {
+  pendingTpRequests.delete(req.fromId);
+  renderTpToast();
+  refreshNearbyAvatars();
+}
+
+function renderTpToast() {
+  if (!tpToastEl) return;
+  tpToastEl.replaceChildren();
+  const call = pendingVoiceCalls.values().next().value;
+  const offer = pendingTpOffers.values().next().value;
+  const req = pendingTpRequests.values().next().value;
+  if (!call && !offer && !req) {
+    tpToastEl.classList.remove('show');
+    return;
+  }
+  if (call) {
+    const t = document.createElement('div');
+    const b = document.createElement('b');
+    b.textContent = call.from;
+    t.append(document.createTextNode('📞 Incoming voice call from '), b);
+    const btns = document.createElement('div');
+    btns.className = 'av-offer-btns';
+    const acc = document.createElement('button');
+    acc.type = 'button'; acc.className = 'tbtn av-btn hi'; acc.textContent = '📞 Answer';
+    acc.addEventListener('click', () => answerVoiceCall(call));
+    const dec = document.createElement('button');
+    dec.type = 'button'; dec.className = 'tbtn av-btn'; dec.textContent = 'Decline';
+    dec.addEventListener('click', () => declineVoiceCall(call));
+    btns.append(acc, dec);
+    tpToastEl.append(t, btns);
+  } else if (offer) {
+    const t = document.createElement('div');
+    const b = document.createElement('b');
+    b.textContent = offer.from;
+    t.append(b, document.createTextNode(` offered a teleport${offer.message ? `: ${offer.message}` : ''}`));
+    const btns = document.createElement('div');
+    btns.className = 'av-offer-btns';
+    const acc = document.createElement('button');
+    acc.type = 'button'; acc.className = 'tbtn av-btn hi'; acc.textContent = 'Accept TP';
+    acc.addEventListener('click', () => acceptTpOffer(offer));
+    const dec = document.createElement('button');
+    dec.type = 'button'; dec.className = 'tbtn av-btn'; dec.textContent = 'Decline';
+    dec.addEventListener('click', () => declineTpOffer(offer));
+    btns.append(acc, dec);
+    tpToastEl.append(t, btns);
+  } else if (req) {
+    const t = document.createElement('div');
+    const b = document.createElement('b');
+    b.textContent = req.from;
+    t.append(b, document.createTextNode(` requested a teleport${req.message ? `: ${req.message}` : ''}`));
+    const btns = document.createElement('div');
+    btns.className = 'av-offer-btns';
+    const acc = document.createElement('button');
+    acc.type = 'button'; acc.className = 'tbtn av-btn hi'; acc.textContent = 'Send TP';
+    acc.addEventListener('click', () => approveTpRequest(req));
+    const dec = document.createElement('button');
+    dec.type = 'button'; dec.className = 'tbtn av-btn'; dec.textContent = 'Dismiss';
+    dec.addEventListener('click', () => declineTpRequest(req));
+    btns.append(acc, dec);
+    tpToastEl.append(t, btns);
+  }
+  tpToastEl.classList.add('show');
+}
+
+function onIncomingTpOffer(msg) {
+  if (!msg.lureId) return;
+  const offer = { lureId: msg.lureId, from: msg.from || 'Someone', fromId: msg.fromId || '', message: msg.message || '' };
+  pendingTpOffers.set(offer.lureId, offer);
+  addChatLine('System', `${offer.from} offered you a teleport${offer.message ? `: ${offer.message}` : ''} (open Ctrl+F or use Accept TP).`);
+  renderTpToast();
+  refreshNearbyAvatars();
+}
+
+function onIncomingTpRequest(msg) {
+  if (!msg.fromId) return;
+  const req = { fromId: msg.fromId, from: msg.from || 'Someone', message: msg.message || '' };
+  pendingTpRequests.set(req.fromId, req);
+  addChatLine('System', `${req.from} requested a teleport to you${req.message ? `: ${req.message}` : ''}.`);
+  renderTpToast();
+  refreshNearbyAvatars();
+}
+
+function refreshNearbyAvatars() {
+  if (!avListEl || !avPendingEl) return;
+  lastNearbyRenderT = performance.now();
+  avPendingEl.replaceChildren();
+  for (const call of pendingVoiceCalls.values()) {
+    const card = document.createElement('div');
+    card.className = 'av-offer';
+    const txt = document.createElement('div');
+    txt.className = 'av-offer-txt';
+    txt.textContent = `📞 Incoming voice call from ${call.from}`;
+    const btns = document.createElement('div');
+    btns.className = 'av-offer-btns';
+    const acc = document.createElement('button');
+    acc.type = 'button'; acc.className = 'tbtn av-btn hi'; acc.textContent = '📞 Answer';
+    acc.addEventListener('click', () => answerVoiceCall(call));
+    const dec = document.createElement('button');
+    dec.type = 'button'; dec.className = 'tbtn av-btn'; dec.textContent = 'Decline';
+    dec.addEventListener('click', () => declineVoiceCall(call));
+    btns.append(acc, dec);
+    card.append(txt, btns);
+    avPendingEl.appendChild(card);
+  }
+  for (const offer of pendingTpOffers.values()) {
+    const card = document.createElement('div');
+    card.className = 'av-offer';
+    const txt = document.createElement('div');
+    txt.className = 'av-offer-txt';
+    txt.textContent = `TP offer from ${offer.from}${offer.message ? `: ${offer.message}` : ''}`;
+    const btns = document.createElement('div');
+    btns.className = 'av-offer-btns';
+    const acc = document.createElement('button');
+    acc.type = 'button'; acc.className = 'tbtn av-btn hi'; acc.textContent = 'Accept TP';
+    acc.addEventListener('click', () => acceptTpOffer(offer));
+    const dec = document.createElement('button');
+    dec.type = 'button'; dec.className = 'tbtn av-btn'; dec.textContent = 'Decline';
+    dec.addEventListener('click', () => declineTpOffer(offer));
+    btns.append(acc, dec);
+    card.append(txt, btns);
+    avPendingEl.appendChild(card);
+  }
+  for (const req of pendingTpRequests.values()) {
+    const card = document.createElement('div');
+    card.className = 'av-offer';
+    const txt = document.createElement('div');
+    txt.className = 'av-offer-txt';
+    txt.textContent = `${req.from} asked for a teleport`;
+    const btns = document.createElement('div');
+    btns.className = 'av-offer-btns';
+    const acc = document.createElement('button');
+    acc.type = 'button'; acc.className = 'tbtn av-btn hi'; acc.textContent = 'Send TP';
+    acc.addEventListener('click', () => approveTpRequest(req));
+    const dec = document.createElement('button');
+    dec.type = 'button'; dec.className = 'tbtn av-btn'; dec.textContent = 'Dismiss';
+    dec.addEventListener('click', () => declineTpRequest(req));
+    btns.append(acc, dec);
+    card.append(txt, btns);
+    avPendingEl.appendChild(card);
+  }
+
+  const avs = listNearbyAvatars();
+  avListEl.replaceChildren();
+  if (!avs.length) {
+    const empty = document.createElement('div');
+    empty.className = 'av-empty';
+    empty.textContent = 'No other avatars nearby.';
+    avListEl.appendChild(empty);
+    return;
+  }
+  for (const av of avs) {
+    const row = document.createElement('div');
+    row.className = 'av-row' + (followAvatarLocalId === av.localId ? ' viewing' : '');
+    const meta = document.createElement('div');
+    meta.className = 'av-meta';
+    const nm = document.createElement('span');
+    nm.className = 'av-name';
+    nm.textContent = av.label;
+    nm.title = av.label;
+    const ds = document.createElement('span');
+    ds.className = 'av-dist';
+    ds.textContent = Number.isFinite(av.dist) ? `${Math.round(av.dist)}m` : '?';
+    meta.append(nm, ds);
+    if (av.isNPC) {
+      const tag = document.createElement('span');
+      tag.className = 'av-tag';
+      tag.textContent = 'NPC';
+      meta.appendChild(tag);
+    }
+    const acts = document.createElement('div');
+    acts.className = 'av-acts';
+
+    const sendTpBtn = document.createElement('button');
+    sendTpBtn.type = 'button'; sendTpBtn.className = 'tbtn av-btn'; sendTpBtn.textContent = 'Send TP';
+    sendTpBtn.title = `Offer teleport to ${av.label}`;
+    sendTpBtn.disabled = av.isNPC;
+    sendTpBtn.addEventListener('click', () => {
+      send({ type: 'tp_offer', targetId: av.fullId, message: 'Join me here!' });
+      const msg = `Teleport offer sent to ${av.label}.`;
+      addChatLine('System', msg);
+      flashNotice(msg);
+    });
+
+    const offerFromPeer = [...pendingTpOffers.values()].find((o) => o.fromId === av.fullId);
+    const recvTpBtn = document.createElement('button');
+    recvTpBtn.type = 'button';
+    recvTpBtn.className = 'tbtn av-btn' + (offerFromPeer ? ' hi' : '');
+    recvTpBtn.textContent = offerFromPeer ? 'Accept TP' : 'Req TP';
+    recvTpBtn.title = offerFromPeer ? `Accept teleport from ${av.label}` : `Request teleport from ${av.label}`;
+    recvTpBtn.disabled = av.isNPC && !offerFromPeer;
+    recvTpBtn.addEventListener('click', () => {
+      if (offerFromPeer) { acceptTpOffer(offerFromPeer); return; }
+      send({ type: 'tp_request', targetId: av.fullId, message: 'Can I teleport to you?' });
+      const msg = `Teleport request sent to ${av.label}.`;
+      addChatLine('System', msg);
+      flashNotice(msg);
+    });
+
+    const imBtn = document.createElement('button');
+    imBtn.type = 'button'; imBtn.className = 'tbtn av-btn'; imBtn.textContent = 'IM';
+    imBtn.title = `Send instant message to ${av.label}`;
+    imBtn.disabled = av.isNPC;
+    imBtn.addEventListener('click', () => openInlineIm(av));
+
+    const canVoice = loggedIn && voiceCaps.provision && voiceCaps.signaling;
+    const voiceBtnRow = document.createElement('button');
+    voiceBtnRow.type = 'button'; voiceBtnRow.className = 'tbtn av-btn'; voiceBtnRow.textContent = 'Voice';
+    voiceBtnRow.title = canVoice ? `Talk with ${av.label} on voice` : `Dictate an IM to ${av.label}`;
+    voiceBtnRow.disabled = av.isNPC;
+    voiceBtnRow.addEventListener('click', () => { startVoiceIm(av); });
+
+    const seeBtn = document.createElement('button');
+    seeBtn.type = 'button';
+    seeBtn.className = 'tbtn av-btn' + (followAvatarLocalId === av.localId ? ' hi' : '');
+    seeBtn.textContent = followAvatarLocalId === av.localId ? 'Back' : 'See';
+    seeBtn.title = followAvatarLocalId === av.localId ? 'Return camera to your avatar (Ctrl+B)' : `Look at ${av.label}`;
+    seeBtn.addEventListener('click', () => seeAvatar(av));
+
+    acts.append(sendTpBtn, recvTpBtn, imBtn, voiceBtnRow, seeBtn);
+    row.append(meta, acts);
+    avListEl.appendChild(row);
+  }
+}
+
+function maybeRefreshNearbyAvatars() {
+  if (!window.craftWindows?.isOpen('nearby-av')) return;
+  if (performance.now() - lastNearbyRenderT < 900) return;
+  refreshNearbyAvatars();
+}
+
+if (nearbyAvEl) {
+  nearbyAvEl.addEventListener('win-open', () => refreshNearbyAvatars());
+}
+if (avImSendBtn && avImInputEl) {
+  const submitInlineIm = () => {
+    if (!nearbyImTarget) return;
+    const text = avImInputEl.value.trim();
+    if (!text) return;
+    sendImToTarget(nearbyImTarget, text);
+    avImInputEl.value = '';
+  };
+  avImSendBtn.addEventListener('click', submitInlineIm);
+  avImInputEl.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); submitInlineIm(); }
+    else if (e.key === 'Escape') { avImInputEl.blur(); }
+  });
+}
+if (avImMicBtn) avImMicBtn.addEventListener('click', startImDictation);
 
 // Resolve a person (avatar or NPC) to a UUID from streamed state: display
 // names first, then avatar first/last names. Returns {uuid, label, isNPC}.
@@ -9757,7 +10310,14 @@ loginForm.addEventListener('submit', async (e) => {
   }
   setLoginStatus('Logging in...');
 
+  const loginUriInput = document.getElementById('login-uri');
+  const resolvedGrid = resolveGridUri(loginUriInput ? loginUriInput.value : '');
+  if (loginUriInput && resolvedGrid) {
+    loginUriInput.value = resolvedGrid;
+    saveLoginGrid(resolvedGrid);
+  }
   const region = document.getElementById('region-name')?.value.trim() || 'SynthSim';
+  rememberGridRegion(resolvedGrid, region);
   currentRegionName = region;
   const startType = startTypeSelect ? startTypeSelect.value : 'custom';
   const startX = parseFloat(document.getElementById('start-x')?.value) || 128;
@@ -9775,7 +10335,7 @@ loginForm.addEventListener('submit', async (e) => {
   lastLoginRequest = {
     type: 'login',
     pageHost: location.hostname,   // bridge: can a site be framed on this page?
-    loginUri: document.getElementById('login-uri').value.trim(),
+    loginUri: resolvedGrid || (loginUriInput ? loginUriInput.value.trim() : ''),
     first: document.getElementById('first').value.trim(),
     last: document.getElementById('last').value.trim(),
     passwd: document.getElementById('passwd').value,
@@ -9838,6 +10398,223 @@ document.getElementById('remember-loc')?.addEventListener('change', (e) => {
   try { localStorage.setItem(REMEMBER_LOC_KEY, e.target.checked ? '1' : '0'); } catch {}
 });
 prefillLastLocation();
+
+// --------------------------------------------------------------------
+// Grid aliases, remembered grid, and live region autocompletion (1st mask)
+// --------------------------------------------------------------------
+const GRID_ALIASES = {
+  craft: 'http://craft-world.org:8002/',
+  'craft-world': 'http://craft-world.org:8002/',
+  'craft-world:8002': 'http://craft-world.org:8002/',
+  'http://craft-world:8002': 'http://craft-world.org:8002/',
+  craftsim: 'http://craft.edu3d.it:9203/',
+  edu3d: 'http://craft.edu3d.it:9203/',
+  osgrid: 'http://login.osgrid.org/',
+  kitely: 'http://grid.kitely.com:8002/',
+  wolf: 'http://grid.wolfterritories.org:8002/',
+};
+const GRID_SEEDS = {
+  'craft.edu3d.it:9203': ['PKC', 'pakkio2', 'Nexus', 'Sandbox'],
+  'craft-world.org:8002': ['Medieval Castle', 'Medieval Gdr', 'Craft', 'Welcome'],
+};
+const LOGIN_GRID_KEY = 'craftstorm-login-grid';
+const GRID_REGIONS_KEY = 'craftstorm-grid-regions';
+const remoteGridRegions = new Map();  // gridKey -> string[]
+
+function resolveGridUri(raw) {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  const key = s.replace(/\/+$/, '').toLowerCase();
+  if (GRID_ALIASES[key]) return GRID_ALIASES[key];
+  return /^https?:\/\//i.test(s) ? s : `http://${s}`;
+}
+function gridHostKey(raw) {
+  const u = resolveGridUri(raw);
+  try { return new URL(u).host.toLowerCase(); } catch { return u.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase(); }
+}
+function saveLoginGrid(uri) {
+  const resolved = resolveGridUri(uri);
+  if (!resolved) return;
+  try { localStorage.setItem(LOGIN_GRID_KEY, resolved); } catch {}
+}
+function loadGridRegionsMap() {
+  try { return JSON.parse(localStorage.getItem(GRID_REGIONS_KEY) || '{}') || {}; } catch { return {}; }
+}
+function rememberGridRegion(gridUri, regionName) {
+  const gkey = gridHostKey(gridUri);
+  const name = (regionName || '').trim();
+  if (!gkey || !name) return;
+  const map = loadGridRegionsMap();
+  const arr = Array.isArray(map[gkey]) ? map[gkey] : [];
+  if (!arr.some((x) => x.toLowerCase() === name.toLowerCase())) {
+    arr.push(name);
+    arr.sort((a, b) => a.localeCompare(b));
+    map[gkey] = arr.slice(0, 300);
+    try { localStorage.setItem(GRID_REGIONS_KEY, JSON.stringify(map)); } catch {}
+  }
+}
+function regionsForGrid(gridUri) {
+  const gkey = gridHostKey(gridUri);
+  const seen = new Map();
+  const add = (n) => {
+    const t = (n || '').trim();
+    if (t && !seen.has(t.toLowerCase())) seen.set(t.toLowerCase(), t);
+  };
+  for (const n of GRID_SEEDS[gkey] || []) add(n);
+  const saved = loadGridRegionsMap()[gkey] || [];
+  for (const n of saved) add(n);
+  for (const n of remoteGridRegions.get(gkey) || []) add(n);
+  try {
+    for (const r of JSON.parse(localStorage.getItem('craftstorm.knownRegions') || '[]')) add(r?.name);
+  } catch {}
+  return [...seen.values()].sort((a, b) => a.localeCompare(b));
+}
+
+const loginUriEl = document.getElementById('login-uri');
+const gridAliasHintEl = document.getElementById('grid-alias-hint');
+const gridChipsEl = document.getElementById('grid-chips');
+const regionNameEl = document.getElementById('region-name');
+const regionPresetsEl = document.getElementById('region-presets');
+const regionAcEl = document.getElementById('region-ac');
+let regionAcIdx = -1;
+
+function syncGridUi(fetchRemote = false) {
+  if (!loginUriEl) return;
+  const raw = loginUriEl.value.trim();
+  const resolved = resolveGridUri(raw);
+  const gkey = gridHostKey(resolved);
+  if (gridAliasHintEl) {
+    const isAlias = raw && GRID_ALIASES[raw.replace(/\/+$/, '').toLowerCase()];
+    gridAliasHintEl.textContent = isAlias ? `→ ${resolved}` : '';
+  }
+  if (gridChipsEl) {
+    for (const btn of gridChipsEl.querySelectorAll('.grid-chip')) {
+      const alias = btn.dataset.grid || '';
+      btn.classList.toggle('on', gridHostKey(alias) === gkey);
+    }
+  }
+  refreshRegionDatalist(resolved);
+  if (fetchRemote && gkey) {
+    fetch(`/known_regions?grid=${encodeURIComponent(resolved)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.regions)) {
+          remoteGridRegions.set(gkey, d.regions);
+          refreshRegionDatalist(resolved);
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+function refreshRegionDatalist(gridUri) {
+  const names = regionsForGrid(gridUri || (loginUriEl ? loginUriEl.value : ''));
+  if (regionPresetsEl) {
+    regionPresetsEl.replaceChildren();
+    for (const n of names) {
+      const o = document.createElement('option');
+      o.value = n;
+      regionPresetsEl.appendChild(o);
+    }
+  }
+}
+
+function closeRegionAc() {
+  if (regionAcEl) { regionAcEl.classList.remove('show'); regionAcEl.replaceChildren(); }
+  regionAcIdx = -1;
+}
+function renderRegionAc() {
+  if (!regionNameEl || !regionAcEl) return;
+  const q = regionNameEl.value.trim().toLowerCase();
+  const all = regionsForGrid(loginUriEl ? loginUriEl.value : '');
+  const prefix = all.filter((n) => !q || n.toLowerCase().startsWith(q));
+  const substr = q ? all.filter((n) => !n.toLowerCase().startsWith(q) && n.toLowerCase().includes(q)) : [];
+  const matches = [...prefix, ...substr].slice(0, 12);
+  regionAcEl.replaceChildren();
+  if (!matches.length) { closeRegionAc(); return; }
+  regionAcIdx = -1;
+  matches.forEach((name, idx) => {
+    const item = document.createElement('div');
+    item.className = 'ac-item';
+    item.textContent = name;
+    item.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      regionNameEl.value = name;
+      closeRegionAc();
+    });
+    item.dataset.idx = String(idx);
+    regionAcEl.appendChild(item);
+  });
+  regionAcEl.classList.add('show');
+}
+
+if (loginUriEl) {
+  try {
+    const savedGrid = localStorage.getItem(LOGIN_GRID_KEY);
+    if (savedGrid) loginUriEl.value = savedGrid;
+  } catch {}
+  loginUriEl.addEventListener('input', () => syncGridUi(false));
+  loginUriEl.addEventListener('change', () => {
+    const resolved = resolveGridUri(loginUriEl.value);
+    if (resolved) {
+      loginUriEl.value = resolved;
+      saveLoginGrid(resolved);
+    }
+    syncGridUi(true);
+  });
+  loginUriEl.addEventListener('blur', () => {
+    const resolved = resolveGridUri(loginUriEl.value);
+    if (resolved && resolved !== loginUriEl.value.trim()) {
+      loginUriEl.value = resolved;
+      saveLoginGrid(resolved);
+      syncGridUi(true);
+    }
+  });
+}
+if (gridChipsEl && loginUriEl) {
+  for (const btn of gridChipsEl.querySelectorAll('.grid-chip')) {
+    btn.addEventListener('click', () => {
+      const resolved = resolveGridUri(btn.dataset.grid || '');
+      if (!resolved) return;
+      loginUriEl.value = resolved;
+      saveLoginGrid(resolved);
+      syncGridUi(true);
+      const seeds = regionsForGrid(resolved);
+      if (regionNameEl && seeds.length && !seeds.some((n) => n.toLowerCase() === regionNameEl.value.trim().toLowerCase())) {
+        regionNameEl.value = seeds[0];
+      }
+    });
+  }
+}
+if (regionNameEl) {
+  regionNameEl.addEventListener('focus', () => renderRegionAc());
+  regionNameEl.addEventListener('input', () => renderRegionAc());
+  regionNameEl.addEventListener('blur', () => setTimeout(closeRegionAc, 120));
+  regionNameEl.addEventListener('keydown', (e) => {
+    if (!regionAcEl || !regionAcEl.classList.contains('show')) return;
+    const items = regionAcEl.querySelectorAll('.ac-item');
+    if (!items.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      regionAcIdx = (regionAcIdx + 1) % items.length;
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      regionAcIdx = (regionAcIdx - 1 + items.length) % items.length;
+    } else if (e.key === 'Enter' && regionAcIdx >= 0) {
+      e.preventDefault();
+      regionNameEl.value = items[regionAcIdx].textContent;
+      closeRegionAc();
+      return;
+    } else if (e.key === 'Escape') {
+      closeRegionAc();
+      return;
+    } else {
+      return;
+    }
+    items.forEach((it, i) => it.classList.toggle('sel', i === regionAcIdx));
+  });
+}
+syncGridUi(true);
 
 // Draw distance: the bridge holds back anything further than this and releases
 // what is left nearest-first, so this is a live streaming budget rather than a
@@ -9936,6 +10713,11 @@ for (const [id, hour] of timeButtons) {
   };
   setVal('login-uri', 'grid');
   setVal('login-uri', 'uri'); // alias; if both given, this one wins
+  if ((p.has('grid') || p.has('uri')) && loginUriEl) {
+    const resolved = resolveGridUri(loginUriEl.value);
+    if (resolved) { loginUriEl.value = resolved; saveLoginGrid(resolved); }
+    syncGridUi(true);
+  }
   setVal('first', 'first');
   setVal('last', 'last');
   setVal('passwd', 'pass');
@@ -9967,6 +10749,8 @@ function onLoggedIn(msg) {
   document.getElementById('hud').style.display = 'block';
   document.getElementById('chatlog').style.display = 'block';
   document.getElementById('chatbar').style.display = 'flex';
+  const qb = document.getElementById('quick-bar');
+  if (qb) qb.style.display = 'flex';
   document.getElementById('toolbar').style.display = 'flex';
   document.getElementById('campad').style.display = 'flex';
   document.getElementById('crosshair').style.display = 'none';
@@ -10166,8 +10950,9 @@ if (dictateBtn) {
 // Firestorm users are in. Signaling rides the bridge's voice_cap proxy;
 // media flows browser <-> wolfvoice directly. See voice/voice_client.js.
 // --------------------------------------------------------------------
-let voiceCaps = { provision: false, signaling: false };
+let voiceCaps = { provision: false, signaling: false, chatSession: false };
 let voiceRegionHandle = 0;
+let currentParcelLocalId = 0;
 let selfAgentId = '';
 let voiceClient = null;
 let announcedVoiceFail = '';
@@ -10175,17 +10960,29 @@ const voiceBtn = document.getElementById('voice-btn');
 const micBtn = document.getElementById('mic-btn');
 const voiceRosterEl = document.getElementById('voice-roster');
 
+function voiceIceServers() {
+  const raw = window.simFeatures && window.simFeatures['stun-servers'];
+  const urls = typeof raw === 'string'
+    ? raw.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+  if (!urls.length) urls.push('stun:stun.l.google.com:19302');
+  return urls.map((u) => ({ urls: u.startsWith('stun:') || u.startsWith('turn:') ? u : `stun:${u}` }));
+}
+
 function makeVoiceClient() {
   const vc = new VoiceClient({
     send,
     capsAvailable: () => loggedIn && voiceCaps.provision && voiceCaps.signaling,
+    getIceServers: voiceIceServers,
     getAvatarSimPos: () => threeToSim(playerPos),
     getYaw: () => yawEuler,
     getCameraSimPos: () => (typeof camera !== 'undefined' ? threeToSim(camera.position) : null),
     getRegionHandle: () => voiceRegionHandle,
+    getParcelLocalId: () => currentParcelLocalId,
     getDisplayName: (uuid) => displayNames.get(uuid) || null,
     selfId: selfAgentId,
     onState: () => refreshVoiceUI(),
+    onDiag: (d) => send({ type: 'diag', text: JSON.stringify({ voice: d }) }),
   });
   return vc;
 }
@@ -10226,20 +11023,71 @@ function refreshVoiceUI() {
       micBtn.title = vc.micMuted ? 'Unmute microphone' : 'Mute microphone';
     }
   }
+  const qbSpeak = document.getElementById('qb-speak');
+  const qbSpeakLbl = document.getElementById('qb-speak-lbl');
+  if (qbSpeak && qbSpeakLbl) {
+    const inCall = !!(vc && vc.callPeer);
+    qbSpeak.disabled = !canVoice && st !== 'on' && st !== 'failed';
+    qbSpeak.classList.toggle('talking', st === 'on' && !vc.micMuted);
+    qbSpeak.classList.toggle('on', st === 'on' && vc.micMuted);
+    if (st === 'joining') qbSpeakLbl.textContent = inCall ? 'Calling…' : 'Joining…';
+    else if (inCall && st === 'on') qbSpeakLbl.textContent = vc.micMuted ? 'Call (muted)' : 'In Call';
+    else if (st === 'on' && !vc.micMuted) qbSpeakLbl.textContent = 'Talking';
+    else if (st === 'on') qbSpeakLbl.textContent = 'Speak';
+    else if (st === 'failed') qbSpeakLbl.textContent = 'Voice!';
+    else qbSpeakLbl.textContent = 'Speak';
+    qbSpeak.title = inCall
+      ? `In P2P voice call with ${vc.callPeer.name} — click to mute/unmute (End Call in Voice panel)`
+      : (st === 'on'
+        ? (vc.micMuted ? 'Listening — click to talk (mic muted)' : 'Talking — click to mute mic')
+        : (canVoice ? 'Join spatial voice & speak (like CraftStorm C++)' : 'Voice not granted on this region'));
+  }
   renderVoiceRoster();
 }
 
 function renderVoiceRoster() {
   if (!voiceRosterEl) return;
   const vc = voiceClient;
-  const peers = (vc && vc.state === 'on') ? vc.getPeers() : [];
-  voiceRosterEl.style.display = peers.length ? 'block' : 'none';
+  const st = vc ? vc.state : 'off';
+  const inCall = !!(vc && vc.callPeer);
+  const peers = (vc && st === 'on') ? vc.getPeers() : [];
   voiceRosterEl.textContent = '';
-  if (!peers.length) return;
-  const title = document.createElement('div');
+
+  const head = document.createElement('div');
+  head.className = 'voice-roster-head';
+  const title = document.createElement('span');
   title.className = 'voice-roster-title';
-  title.textContent = `Voice (${peers.length}) — click a name to mute/unmute`;
-  voiceRosterEl.appendChild(title);
+  const dcOpen = vc?.dc?.readyState === 'open';
+  const linkNote = st === 'on' && !dcOpen ? ` · connecting (${vc?.pc?.iceConnectionState || 'ice'})…` : '';
+  title.textContent = inCall
+    ? `📞 Call: ${vc.callPeer.name} (${st === 'on' ? (vc.micMuted ? 'muted' : 'live') : st})${linkNote}`
+    : (st === 'on'
+      ? `Nearby Speakers (${peers.length}) — ${vc.micMuted ? 'listening' : 'talking'}${linkNote}`
+      : (st === 'joining' ? 'Connecting to voice…' : 'Voice is off'));
+  const joinBtn = document.createElement('button');
+  joinBtn.type = 'button';
+  joinBtn.className = 'tbtn voice-mini';
+  if (inCall) {
+    joinBtn.textContent = 'End Call';
+    joinBtn.style.background = '#a83232';
+    joinBtn.style.borderColor = '#e05252';
+    joinBtn.style.color = '#fff';
+    joinBtn.addEventListener('click', () => vc.endCall().then(refreshVoiceUI, refreshVoiceUI));
+  } else {
+    joinBtn.textContent = st === 'on' ? 'Leave' : 'Join Voice';
+    joinBtn.disabled = st === 'joining' || (st !== 'on' && !(loggedIn && voiceCaps.provision && voiceCaps.signaling));
+    joinBtn.addEventListener('click', () => voiceBtn?.click());
+  }
+  head.append(title, joinBtn);
+  voiceRosterEl.appendChild(head);
+
+  if (!peers.length) {
+    const note = document.createElement('div');
+    note.style.cssText = 'font-size:11.5px;color:var(--muted);padding:4px 2px;';
+    note.textContent = st === 'on' ? 'No other speakers in this parcel yet.' : 'Click Speak or Join Voice to enter spatial audio.';
+    voiceRosterEl.appendChild(note);
+    return;
+  }
   for (const p of peers) {
     const row = document.createElement('div');
     row.className = 'voice-peer' + (p.speaking ? ' speaking' : '') + (p.muted ? ' muted' : '');
@@ -10249,12 +11097,41 @@ function renderVoiceRoster() {
     const nm = document.createElement('span');
     nm.className = 'voice-name';
     nm.textContent = p.isSelf ? `${p.name} (you)` : p.name;
+    nm.title = p.name;
     const lvl = document.createElement('span');
     lvl.className = 'voice-level';
     lvl.textContent = p.muted ? 'muted' : '▮'.repeat(Math.max(1, Math.min(5, Math.round(p.level * 5))));
     row.append(dot, nm, lvl);
-    row.title = p.muted ? 'Unmute' : 'Mute';
-    row.addEventListener('click', () => voiceClient?.setPeerMuted(p.agentId, !p.muted));
+    if (!p.isSelf) {
+      const muteBtn = document.createElement('button');
+      muteBtn.type = 'button';
+      muteBtn.className = 'tbtn voice-mini';
+      muteBtn.textContent = p.muted ? '🔇' : '🔊';
+      muteBtn.title = p.muted ? `Unmute ${p.name}` : `Mute ${p.name}`;
+      muteBtn.addEventListener('click', () => voiceClient?.setPeerMuted(p.agentId, !p.muted));
+
+      const vol = document.createElement('input');
+      vol.type = 'range';
+      vol.className = 'voice-vol';
+      vol.min = '0';
+      vol.max = '200';
+      vol.step = '5';
+      vol.value = String(Math.round((p.volume ?? 1) * 100));
+      vol.title = `Volume: ${vol.value}%`;
+      vol.addEventListener('input', () => {
+        vol.title = `Volume: ${vol.value}%`;
+        voiceClient?.setPeerVolume(p.agentId, Number(vol.value) / 100);
+      });
+
+      const soloBtn = document.createElement('button');
+      soloBtn.type = 'button';
+      soloBtn.className = 'tbtn voice-mini';
+      soloBtn.textContent = '◎';
+      soloBtn.title = `Solo ${p.name} (mute others / restore all)`;
+      soloBtn.addEventListener('click', () => voiceClient?.soloPeer(p.agentId));
+
+      row.append(muteBtn, vol, soloBtn);
+    }
     voiceRosterEl.appendChild(row);
   }
 }
@@ -10305,8 +11182,15 @@ function updateMicMeter(level) {
     const c = (v) => Math.round(v * 255);
     col = `rgb(${c(VV_BASE_BRIGHTNESS * (1 - f))},${c(VV_BASE_BRIGHTNESS + f * (1 - VV_BASE_BRIGHTNESS))},${c(VV_BASE_BRIGHTNESS * (1 - f))})`;
   }
-  micBtn.style.setProperty('--mic-lvl', String(lvl));
-  micBtn.style.setProperty('--mic-col', col);
+  if (micBtn) {
+    micBtn.style.setProperty('--mic-lvl', String(lvl));
+    micBtn.style.setProperty('--mic-col', col);
+  }
+  const qbSpeak = document.getElementById('qb-speak');
+  if (qbSpeak) {
+    qbSpeak.style.setProperty('--mic-lvl', String(lvl));
+    qbSpeak.style.setProperty('--mic-col', col);
+  }
 }
 
 function makeVoiceVisualizer() {
@@ -10360,10 +11244,13 @@ function updateVoiceVisualizers(nowMs) {
   // alone in the channel the server may never list us, and the local
   // analyser has no network lag. Same 0.30 speaking threshold as the client.
   const peers = vc.roster ? [...vc.roster.values()].filter((p) => p.agentId !== selfAgentId) : [];
+  const dcOpen = vc.dc?.readyState === 'open';
   if (selfAgentId) {
     const mic = vc.getMicLevel();
     _vvSelfLevel += ((mic == null ? 0 : mic) - _vvSelfLevel) * 0.35;
-    peers.push({ agentId: selfAgentId, level: _vvSelfLevel, speaking: !vc.micMuted && _vvSelfLevel > 0.3, muted: false });
+    if (dcOpen) {
+      peers.push({ agentId: selfAgentId, level: _vvSelfLevel, speaking: !vc.micMuted && _vvSelfLevel > 0.3, muted: false });
+    }
   }
   updateMicMeter(vc.micMuted ? 0 : _vvSelfLevel);
   for (const [id, v] of voiceVisualizers) {
@@ -10535,9 +11422,23 @@ function setVoiceAutoWanted(on) {
   try { localStorage.setItem(VOICE_AUTO_KEY, on ? '1' : '0'); } catch {}
 }
 let voiceAutoTried = false;
-function maybeAutoStartVoice() {
+let voiceAutoWaitTimer = null;
+function maybeAutoStartVoice(forceNow = false) {
   if (voiceAutoTried || !loggedIn || !voiceCaps.provision || !voiceCaps.signaling) return;
   if (!voiceAutoWanted() || !window.isSecureContext) return;
+  // Wait briefly for the first ParcelProperties event so ProvisionVoiceAccountRequest
+  // includes parcel_local_id on the very first attempt (matching C++ llvoicewebrtc.cpp).
+  // Without it, parcels with PF_USE_ESTATE_VOICE_CHAN off split viewers into parcel vs estate rooms.
+  if (!forceNow && currentParcelLocalId <= 0) {
+    if (!voiceAutoWaitTimer) {
+      voiceAutoWaitTimer = setTimeout(() => {
+        voiceAutoWaitTimer = null;
+        maybeAutoStartVoice(true);
+      }, 1500);
+    }
+    return;
+  }
+  if (voiceAutoWaitTimer) { clearTimeout(voiceAutoWaitTimer); voiceAutoWaitTimer = null; }
   voiceAutoTried = true;   // once per page: a failure shows "retry", no loop
   if (!voiceClient) voiceClient = makeVoiceClient();
   if (voiceClient.state === 'on' || voiceClient.state === 'joining') return;
@@ -10576,6 +11477,45 @@ if (voiceBtn) {
 if (micBtn) {
   micBtn.addEventListener('click', () => voiceClient?.toggleMic());
 }
+
+// Wire the sexy bottom quick-action bar (#quick-bar) for normal operations.
+document.getElementById('qb-chat')?.addEventListener('click', () => {
+  if (window.craftWindows && !window.craftWindows.isOpen('chatlog')) window.craftWindows.toggle('chatlog');
+  chatInput.focus();
+});
+document.getElementById('qb-speak')?.addEventListener('click', async () => {
+  if (!loggedIn) return;
+  if (!voiceClient) voiceClient = makeVoiceClient();
+  if (voiceClient.state === 'on') {
+    voiceClient.toggleMic();
+    refreshVoiceUI();
+    return;
+  }
+  if (voiceClient.state === 'joining') return;
+  setVoiceAutoWanted(true);
+  if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+    addChatLine('System', 'Voice needs microphone access: open the viewer over HTTPS (or localhost).');
+    return;
+  }
+  await voiceClient.start({ unmute: true });
+  refreshVoiceUI();
+});
+document.getElementById('qb-voice-list')?.addEventListener('click', () => {
+  window.craftWindows?.toggle('voice-roster');
+  renderVoiceRoster();
+});
+document.getElementById('qb-map')?.addEventListener('click', () => window.craftMap?.toggle());
+document.getElementById('qb-tp')?.addEventListener('click', () => showTpPrompt());
+document.getElementById('qb-people')?.addEventListener('click', () => window.craftWindows?.toggle('nearby-av'));
+document.getElementById('qb-rear')?.addEventListener('click', () => {
+  resetCameraView();
+  camPad.yaw = 0;
+  camPad.pitch = 0;
+  flashNotice('Camera: rear view');
+});
+document.getElementById('qb-fly')?.addEventListener('click', () => setFlying(!flying));
+document.getElementById('qb-inv')?.addEventListener('click', () => window.craftWindows?.toggle('inventory'));
+document.getElementById('qb-edit')?.addEventListener('click', () => window.craftEditor?.open(selectedLocalId));
 
 // Mic level: the bar along the Mic button, driven per frame from
 // updateVoiceVisualizers (see updateMicMeter).
@@ -10832,8 +11772,13 @@ for (const r of [{ name: 'Medieval Castle', x: 9997, y: 10002 }, { name: 'Mediev
 let regionSearchTimer = null;
 
 function rememberRegions(list) {
-  for (const r of list) knownRegions.set(r.name.toLowerCase(), r);
+  const curGrid = lastLoginRequest?.loginUri || (loginUriEl ? loginUriEl.value : '');
+  for (const r of list) {
+    knownRegions.set(r.name.toLowerCase(), r);
+    if (r?.name) rememberGridRegion(curGrid, r.name);
+  }
   try { localStorage.setItem(REGION_CACHE_KEY, JSON.stringify([...knownRegions.values()])); } catch {}
+  refreshRegionDatalist(curGrid);
 }
 
 // A chat line whose region names are links: click one to go there (same as
@@ -11107,6 +12052,8 @@ let cameraMode = 'rear'; // 'rear' (default over-the-shoulder) | 'front' (selfie
 function setFlying(on) {
   if (on === flying) return;
   flying = on;
+  const qbFly = document.getElementById('qb-fly');
+  if (qbFly) qbFly.classList.toggle('on', flying);
   addChatLine('System', flying ? 'Flying on.' : 'Flying off.');
 }
 
@@ -11596,12 +12543,68 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
+  if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.code === 'KeyM' && !e.repeat) {
+    if (loggedIn) {
+      window.craftMap?.toggle();   // ui/map.js: current grid map (10 sims/page)
+      e.preventDefault();
+      return;
+    }
+  }
+  if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.code === 'KeyF' && !e.repeat) {
+    if (loggedIn) {
+      if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+      window.craftWindows?.toggle('nearby-av');   // People: nearby avatars (TP/IM/Voice/See)
+      e.preventDefault();
+      return;
+    }
+  }
   if (isTypingTarget(document.activeElement)) {
     if (e.code === 'Escape') {
       document.activeElement.blur();
       e.preventDefault();
     }
     return;
+  }
+  // Ctrl+C (when nothing is selected): open chat log and focus chat input to speak.
+  // Keep standard browser copy whenever text is highlighted.
+  if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.code === 'KeyC') {
+    const sel = window.getSelection ? window.getSelection().toString() : '';
+    if (!sel && loggedIn) {
+      e.preventDefault();
+      if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+      if (window.craftWindows && !window.craftWindows.isOpen('chatlog')) window.craftWindows.toggle('chatlog');
+      chatInput.focus();
+      return;
+    }
+    return;
+  }
+  // Ctrl+B: standard SL rear third-person view behind the avatar.
+  if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.code === 'KeyB') {
+    if (loggedIn) {
+      e.preventDefault();
+      resetCameraView();
+      camPad.yaw = 0;
+      camPad.pitch = 0;
+      flashNotice('Camera: rear view');
+      return;
+    }
+  }
+  // Alt+T: quick same-sim teleport prompt (X Y [Z] or landmark/avatar name).
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyT' && !e.repeat) {
+    if (loggedIn) {
+      e.preventDefault();
+      showTpPrompt();
+      return;
+    }
+  }
+  // Alt+U: send /tut in public chat.
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyU' && !e.repeat) {
+    if (loggedIn) {
+      e.preventDefault();
+      send({ type: 'chat', message: '/tut', channel: 0 });
+      flashNotice('Sent /tut');
+      return;
+    }
   }
   // Plain M (not while typing) opens and closes the map: find a region (Hypergrid too) and teleport.
   if (e.code === 'KeyM' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && !e.repeat) {
@@ -11631,12 +12634,12 @@ window.addEventListener('keydown', (e) => {
     case 'Space': setMoveKey('space', true); if (!flying) jumpRequested = true; e.preventDefault(); break;
     case 'PageUp': case 'Numpad9': setMoveKey('space', true); if (!flying) setFlying(true); e.preventDefault(); break;
     case 'ShiftLeft': case 'ShiftRight': setMoveKey('shift', true); e.preventDefault(); break;
-    case 'AltLeft': case 'AltRight': altFocus = null; break;
+    case 'AltLeft': case 'AltRight': if (followAvatarLocalId == null) altFocus = null; break;
     case 'PageDown': case 'Numpad3': setMoveKey('pgdn', true); e.preventDefault(); break;
     case 'KeyF': setFlying(!flying); break;
     case 'KeyR': if (!e.ctrlKey && !e.metaKey) { refreshObjectTextures(); e.preventDefault(); } break;
     case 'KeyC': if (!e.ctrlKey && !e.metaKey) { toggleWireframe(scene); e.preventDefault(); } break;
-    case 'KeyH': { const hh = document.getElementById('hud-help'); if (hh) hh.open = !hh.open; e.preventDefault(); break; }
+    case 'KeyH': toggleHudHelp(); e.preventDefault(); break;
     case 'KeyI': if (!e.ctrlKey) { copyHintReport(); e.preventDefault(); } break;
     case 'KeyN': showNamePrompt(); e.preventDefault(); break;
     case 'KeyT': touchUnderPointer(); break;
@@ -11668,7 +12671,7 @@ window.addEventListener('keyup', (e) => {
     case 'KeyD': case 'ArrowRight': setMoveKey('d', false); break;
     case 'Space': case 'PageUp': case 'Numpad9': setMoveKey('space', false); break;
     case 'ShiftLeft': case 'ShiftRight': setMoveKey('shift', false); break;
-    case 'AltLeft': case 'AltRight': altFocus = null; break;
+    case 'AltLeft': case 'AltRight': if (followAvatarLocalId == null) altFocus = null; break;
     case 'PageDown': case 'Numpad3': setMoveKey('pgdn', false); break;
   }
 });
@@ -12729,6 +13732,7 @@ function resetCameraView() {
   cameraMode = 'rear';
   pitchEuler = CAM_RESET_PITCH;
   camDistance = CAM_DISTANCE_DEFAULT;
+  followAvatarLocalId = null;
   altFocus = null;
   pickDirty = true;
 }
@@ -13453,6 +14457,7 @@ function sendSceneDiag() {
   }
   send({ type: 'diag', text: JSON.stringify({
     build: APP_BUILD,
+    voice: voiceClient ? voiceClient.getDiag() : null,
     self: { pos: round1(selfAvatarMesh.position), wscale: meshWorldScale(selfAvatarMesh),
             vis: selfAvatarMesh.visible, rdy: !!selfAvatarMesh.userData.ready,
             err: selfAvatarMesh.userData.bodyError || null,
@@ -14355,6 +15360,17 @@ function animate(rafStamp, xrFrame) {
         const faceOffset = _animCamOff.set(0, 0, -1).applyEuler(_animEulerYaw.set(0, yawEuler, 0)).multiplyScalar(FRONT_DISTANCE);
         camera.position.copy(smoothLook).add(faceOffset);
       } else {
+        if (followAvatarLocalId != null) {
+          const avMesh = objectMeshes.get(followAvatarLocalId);
+          if (avMesh) {
+            if (!altFocus) altFocus = new THREE.Vector3();
+            altFocus.copy(avMesh.position);
+            altFocus.y += 0.6;
+          } else {
+            followAvatarLocalId = null;
+            altFocus = null;
+          }
+        }
         // Alt focus: the boom hangs from the pointed object, not the avatar,
         // so Alt+drag orbits around it. Otherwise the avatar anchor as usual.
         const boomAnchor = altFocus || smoothLook;

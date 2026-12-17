@@ -656,6 +656,8 @@ MSG = {
     "ObjectProperties": (FREQ_MEDIUM, 9),
     "TeleportLocationRequest": (FREQ_LOW, 63),
     "TeleportLocal": (FREQ_LOW, 64),
+    "StartLure": (FREQ_LOW, 70),
+    "TeleportLureRequest": (FREQ_LOW, 71),
     "TeleportFailed": (FREQ_LOW, 74),
     "MapBlockRequest": (FREQ_LOW, 407),
     "MapNameRequest": (FREQ_LOW, 408),
@@ -1315,9 +1317,7 @@ class Session:
 <member><name>options</name><value><array><data><value><string>inventory-root</string></value></data></array></value></member>
 </struct></value></param></params>
 </methodCall>"""
-        login_uri = (login_uri or "").strip()
-        if "://" not in login_uri:
-            login_uri = "http://" + login_uri   # "host:9203" alone would parse "host" as the scheme
+        login_uri = _resolve_grid_uri(login_uri)
         parsed_login = urllib.parse.urlsplit(login_uri)
         if not parsed_login.hostname:
             raise ValueError("login URI has no host name")
@@ -1380,7 +1380,12 @@ class Session:
             self.inventory_root = roots[0].get("folder_id") if roots else None
         except Exception:
             self.inventory_root = None
-        _map_grids.add(_map_grid_key(login_uri))
+        self._grid_key = _map_grid_key(login_uri)
+        _map_grids.add(self._grid_key)
+        if isinstance(start, str) and start.startswith("uri:"):
+            rname = start[4:].split("&", 1)[0].strip()
+            if rname:
+                _remember_grid_region(self._grid_key, rname)
         self.circuit_code = int(result["circuit_code"])
         sim_ip = result["sim_ip"]
         sim_port = int(result["sim_port"])
@@ -1446,7 +1451,7 @@ class Session:
             asyncio.ensure_future(self._negotiate_caps(seed_cap))
 
     CAPS_WANTED = ("GetTexture", "SetDisplayName", "GetDisplayNames", "GetMesh", "GetMesh2", "ViewerAsset",
-                   "ProvisionVoiceAccountRequest", "VoiceSignalingRequest",
+                   "ProvisionVoiceAccountRequest", "VoiceSignalingRequest", "ChatSessionRequest",
                    # No URL is needed from this one: merely REQUESTING the name
                    # makes the sim set CapsFlags.ObjectAnim, without which it
                    # never sends ObjectAnimation packets at all -- every animesh
@@ -1611,6 +1616,7 @@ class Session:
                 self.get_mesh_url = found.get("GetMesh2") or found.get("GetMesh") or found.get("ViewerAsset")
                 self.provision_voice_url = found.get("ProvisionVoiceAccountRequest")
                 self.voice_signaling_url = found.get("VoiceSignalingRequest")
+                self.chat_session_url = found.get("ChatSessionRequest")
                 self.fetch_inventory_url = found.get("FetchInventoryDescendents2")
                 self.viewer_asset_url = found.get("ViewerAsset")
                 self.update_nc_agent_url = found.get("UpdateNotecardAgentInventory")
@@ -1641,7 +1647,8 @@ class Session:
                     asyncio.ensure_future(self._resolve_display_names())
                 await self.to_browser({"type": "voice_caps",
                                        "provision": bool(self.provision_voice_url),
-                                       "signaling": bool(self.voice_signaling_url)})
+                                       "signaling": bool(self.voice_signaling_url),
+                                       "chatSession": bool(self.chat_session_url)})
                 return
             if retry_after is None:
                 _log("CAPS negotiation: sim answered 200 but offered none of the requested capabilities")
@@ -1813,7 +1820,8 @@ class Session:
         # bytes, so no voice session state lives here. Media flows browser <->
         # wolfvoice directly and never touches this process.
         urls = {"ProvisionVoiceAccountRequest": self.provision_voice_url,
-                "VoiceSignalingRequest": self.voice_signaling_url}
+                "VoiceSignalingRequest": self.voice_signaling_url,
+                "ChatSessionRequest": getattr(self, "chat_session_url", None)}
         cap_url = urls.get(cap)
         if not cap_url:
             await self.to_browser({"type": "voice_cap_response", "id": req_id,
@@ -2479,12 +2487,42 @@ class Session:
         pos += 12  # Position
         pos += 1   # Offline
         dialog = data[pos]; pos += 1
-        pos += 16  # ID
+        im_id = bytes_to_uuid(data[pos:pos + 16]); pos += 16  # ID (LureID / IM session)
         pos += 4   # Timestamp
         from_name, pos = self._read_variable(data, pos, 1)
         message, pos = self._read_variable(data, pos, 2)
         fname = from_name.rstrip(b"\x00").decode("utf-8", "replace")
         mtxt = message.rstrip(b"\x00").decode("utf-8", "replace")
+        if dialog == 22:   # IM_LURE_USER: inbound teleport offer
+            _log(f"tp offer in from={fname} lure={im_id[:8]} msg='{mtxt[:80]}'")
+            asyncio.ensure_future(self.to_browser({
+                "type": "tp_offer",
+                "from": fname,
+                "fromId": from_id,
+                "lureId": im_id,
+                "message": mtxt,
+            }))
+            return
+        if dialog == 26:   # IM_TELEPORT_REQUEST: someone asked for a TP to us
+            _log(f"tp request in from={fname} msg='{mtxt[:80]}'")
+            asyncio.ensure_future(self.to_browser({
+                "type": "tp_request",
+                "from": fname,
+                "fromId": from_id,
+                "sessionId": im_id,
+                "message": mtxt,
+            }))
+            return
+        if dialog in (23, 24):   # IM_LURE_ACCEPTED / IM_LURE_DECLINED
+            _log(f"tp lure reply dialog={dialog} from={fname}")
+            asyncio.ensure_future(self.to_browser({
+                "type": "tp_reply",
+                "from": fname,
+                "fromId": from_id,
+                "accepted": dialog == 23,
+                "message": mtxt,
+            }))
+            return
         if dialog in (13, 14):
             self.im_sessions[session_id] = {"peer": from_id, "name": fname or "Someone"}
             _log(f"im session invite dialog={dialog} from={fname} session={session_id[:8]}")
@@ -2597,12 +2635,14 @@ class Session:
     async def send_touch(self, local_id):
         _log(f"touch localId={local_id} agent {self.agent_id[:8] if self.agent_id else '?'}")
         agent = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
-        grab_body = agent + struct.pack("<I", local_id) + struct.pack("<fff", 0, 0, 0)
-        grab_body += struct.pack("<B", 0)  # 0 SurfaceInfo blocks
+        # One SurfaceInfo block (UV, ST, FaceIndex=0, Pos, Normal, Binormal) so
+        # scripts calling llDetectedTouchFace/Pos work on every OpenSim build.
+        surf = struct.pack("<B", 1) + struct.pack("<fff fff i fff fff fff",
+            0, 0, 0,  0, 0, 0,  0,  0, 0, 0,  0, 0, 1,  1, 0, 0)
+        grab_body = agent + struct.pack("<I", local_id) + struct.pack("<fff", 0, 0, 0) + surf
         await self.send("ObjectGrab", grab_body, reliable=True)
         await asyncio.sleep(0.15)
-        degrab_body = agent + struct.pack("<I", local_id)
-        degrab_body += struct.pack("<B", 0)
+        degrab_body = agent + struct.pack("<I", local_id) + surf
         await self.send("ObjectDeGrab", degrab_body, reliable=True)
         _log(f"touch done localId={local_id}")
 
@@ -2660,6 +2700,29 @@ class Session:
         body += struct.pack("<fff", x, y, z)          # Position
         body += struct.pack("<fff", 1.0, 0.0, 0.0)    # LookAt
         await self.send("TeleportLocationRequest", body, reliable=True)
+
+    async def send_start_lure(self, target_id, message=""):
+        """Offer a teleport to `target_id` (StartLure -> recipient sees IM_LURE_USER)."""
+        if not self.alive or not self.agent_id or not self.session_id or not self.sock:
+            raise RuntimeError("not logged in")
+        target_bytes = uuid_to_bytes(target_id)
+        msg = (str(message or "").strip() or "Join me here!")[:250]
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body += struct.pack("<B", 0)                              # Info.LureType (sim fills)
+        body += variable_field(msg.encode("utf-8") + b"\x00", 1)  # Info.Message
+        body += struct.pack("<B", 1) + target_bytes               # TargetData (count=1)
+        _log(f"start lure to={target_id[:8]} msg='{msg[:60]}'")
+        await self.send("StartLure", body, reliable=True)
+
+    async def send_teleport_lure_request(self, lure_id):
+        """Accept an incoming teleport offer (TeleportLureRequest, TELEPORT_FLAGS_VIA_LURE=4)."""
+        if not self.alive or not self.agent_id or not self.session_id or not self.sock:
+            raise RuntimeError("not logged in")
+        lure_bytes = uuid_to_bytes(lure_id)
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body += lure_bytes + struct.pack("<I", 4)                 # LureID + TELEPORT_FLAGS_VIA_LURE
+        _log(f"accept lure id={lure_id[:8]}")
+        await self.send("TeleportLureRequest", body, reliable=True)
 
     async def send_teleport_region(self, gx, gy, x, y, z):
         """Teleport to another region, in-session (no relogin).
@@ -3088,8 +3151,35 @@ class Session:
                         return
                     if ev.get("message") == "ParcelProperties":
                         self._handle_parcel_properties(ev.get("body") or {})
+                    elif ev.get("message") == "ChatterBoxInvitation":
+                        self._handle_chatterbox_invitation(ev.get("body") or {})
+                    elif ev.get("message") == "ChatterBoxSessionAgentListUpdates":
+                        body = ev.get("body") or {}
+                        asyncio.ensure_future(self.to_browser({
+                            "type": "voice_call_agents",
+                            "sessionId": str(body.get("session_id") or ""),
+                        }))
                 except Exception as e:
                     _log(f"event queue: {ev.get('message')} handling failed: {e}")
+
+    def _handle_chatterbox_invitation(self, body):
+        voice = body.get("voice")
+        if not isinstance(voice, dict):
+            return
+        sid = str(body.get("session_id") or "")
+        from_name = str(body.get("from_name") or body.get("session_name") or "Someone")
+        from_id = str(body.get("from_id") or "")
+        ch_uri = str(voice.get("channel_uri") or sid)
+        creds = str(voice.get("channel_credentials") or "")
+        _log(f"voice call invite from={from_name} session={sid[:8]} channel={ch_uri[:8]}")
+        asyncio.ensure_future(self.to_browser({
+            "type": "voice_call_invite",
+            "sessionId": sid,
+            "from": from_name,
+            "fromId": from_id,
+            "channelUri": ch_uri,
+            "credentials": creds,
+        }))
 
     def _handle_parcel_properties(self, body):
         pd = (body.get("ParcelData") or [{}])[0]
@@ -3295,6 +3385,8 @@ class Session:
                             "image": None if image == ZERO_UUID_STR else image})
         for r in regions:
             _log(f"map region '{r['name']}' at ({r['x']},{r['y']}) agents={r['agents']}")
+            if r.get("name"):
+                _remember_grid_region(getattr(self, "_grid_key", ""), r["name"])
         # Trailing Size block (OpenSim var regions): metres per side, per entry.
         sized = data[pos] if pos < len(data) else 0
         if sized == len(regions) and pos + 1 + 4 * sized <= len(data):
@@ -8414,13 +8506,62 @@ async def serve_upload_document(reader, headers, writer, path):
 _map_grids = set()
 MAP_TILE_MAX_BYTES = 2 * 1024 * 1024
 
+GRID_ALIASES = {
+    "craft": "http://craft-world.org:8002/",
+    "craft-world": "http://craft-world.org:8002/",
+    "craft-world:8002": "http://craft-world.org:8002/",
+    "http://craft-world:8002": "http://craft-world.org:8002/",
+    "craftsim": "http://craft.edu3d.it:9203/",
+    "edu3d": "http://craft.edu3d.it:9203/",
+    "osgrid": "http://login.osgrid.org/",
+    "kitely": "http://grid.kitely.com:8002/",
+    "wolf": "http://grid.wolfterritories.org:8002/",
+}
+
+_known_regions_by_grid = {
+    "craft.edu3d.it:9203": {"PKC", "pakkio2", "Nexus", "Sandbox"},
+    "craft-world.org:8002": {"Medieval Castle", "Medieval Gdr", "Craft", "Welcome"},
+}
+
+
+def _resolve_grid_uri(uri):
+    raw = (uri or "").strip()
+    key = raw.rstrip("/").lower()
+    if key in GRID_ALIASES:
+        return GRID_ALIASES[key]
+    if raw and "://" not in raw:
+        return "http://" + raw
+    return raw
+
+
+def _remember_grid_region(grid_key, name):
+    name = (name or "").strip()
+    if not grid_key or not name:
+        return
+    bucket = _known_regions_by_grid.setdefault(grid_key, set())
+    if len(bucket) < 500:
+        bucket.add(name)
+
 
 def _map_grid_key(uri):
-    """'http://Host:9203/' and 'host:9203' -> 'host:9203'."""
-    uri = (uri or "").strip().lower()
-    if "://" not in uri:
-        uri = "http://" + uri
+    """'http://Host:9203/' and 'craftsim' -> 'craft.edu3d.it:9203'."""
+    uri = _resolve_grid_uri(uri).lower()
     return urllib.parse.urlsplit(uri).netloc
+
+
+async def serve_known_regions(writer, path):
+    """GET /known_regions?grid=... -> sorted region names for autocomplete."""
+    parsed = urllib.parse.urlsplit(path)
+    qgrid = urllib.parse.parse_qs(parsed.query).get("grid", [""])[0]
+    gkey = _map_grid_key(qgrid)
+    names = sorted(_known_regions_by_grid.get(gkey, ()), key=str.lower)
+    body = json.dumps({"grid": gkey, "regions": names}).encode("utf-8")
+    writer.write(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+        + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+        + body
+    )
+    await writer.drain()
 
 
 def _fetch_map_tile(grid, x, y):
@@ -8492,6 +8633,8 @@ async def _serve_http(method, path, headers, reader, writer):
         await serve_inv_document(writer, path)
     elif method == "GET" and clean_path.startswith("/maptile/"):
         await serve_map_tile(writer, path)
+    elif method == "GET" and clean_path.rstrip("/") == "/known_regions":
+        await serve_known_regions(writer, path)
     elif clean_path.startswith("/texture/"):
         texture_id = clean_path[len("/texture/"):]
         try:
@@ -8601,7 +8744,8 @@ async def handle_ws_client(reader, writer):
             except json.JSONDecodeError:
                 _log(f"ws recv invalid json: {msg[:120]}")
                 continue
-            _log(f"ws recv type={cmd.get('type')} from {peer}")
+            if cmd.get("type") not in ("move", "diag"):
+                _log(f"ws recv type={cmd.get('type')} from {peer}")
             try:
                 await dispatch(session, cmd)
             except Exception as e:
@@ -8731,6 +8875,21 @@ async def dispatch(session: Session, cmd: dict):
         except (TypeError, ValueError, KeyError):
             return
         await session.send_teleport_region(gx, gy, x, y, z)
+    elif t == "tp_offer":
+        try:
+            await session.send_start_lure(cmd.get("targetId", ""), cmd.get("message", ""))
+        except Exception as e:
+            await session.to_browser({"type": "error", "message": f"Teleport offer failed: {e}"})
+    elif t == "tp_lure_accept":
+        try:
+            await session.send_teleport_lure_request(cmd.get("lureId", ""))
+        except Exception as e:
+            await session.to_browser({"type": "error", "message": f"Accept teleport failed: {e}"})
+    elif t == "tp_request":
+        try:
+            await session.send_im(cmd.get("targetId", ""), cmd.get("message") or "Can I teleport to you?", dialog=26)
+        except Exception as e:
+            await session.to_browser({"type": "error", "message": f"Teleport request failed: {e}"})
     elif t in ("obj_select", "obj_deselect"):
         if cmd.get("localId") is not None:
             await session.obj_select(cmd["localId"], t == "obj_select")

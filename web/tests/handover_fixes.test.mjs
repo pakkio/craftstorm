@@ -64,6 +64,23 @@ test('late capability response from a torn-down call is ignored', async () => {
   await assert.rejects(p, /torn down/);
 });
 
+test('voice rejoin works while joining and preserves multiagent P2P calls', async () => {
+  const voice = new VoiceClient({ onState() {}, send() {}, capsAvailable: () => true });
+  voice.state = 'joining';
+  voice.channelType = 'local';
+  let negotiations = 0;
+  voice._negotiate = async () => { negotiations++; };
+  voice.localStream = { getAudioTracks: () => [], getTracks: () => [] };
+  await voice.rejoin();
+  assert.equal(negotiations, 1);
+  assert.equal(voice.state, 'on');
+
+  // Walking across a parcel boundary during a P2P call must not drop the call.
+  voice.channelType = 'multiagent';
+  await voice.rejoin();
+  assert.equal(negotiations, 1);
+});
+
 // #12: small uniform scale must match three.js; #14: unbuilt heavy mesh falls
 // back to three.js instead of blocking on a synchronous BVH build.
 test('heavy sphere at scale 0.05 hits identically via BVH and three.js', () => {

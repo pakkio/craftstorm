@@ -32,6 +32,20 @@ function isUuid(s) {
   return typeof s === 'string' && UUID_RE.test(s) && s !== NIL_UUID;
 }
 
+// P2P session ID: exact 128-bit XOR of two agent UUIDs, matching
+// llimview.cpp LLIMMgr::computeSessionID and CraftSim's WebRtcVoiceRegionModule.
+export function uuidXor(a, b) {
+  const ha = String(a || '').replace(/-/g, '').toLowerCase();
+  const hb = String(b || '').replace(/-/g, '').toLowerCase();
+  if (ha.length !== 32 || hb.length !== 32) return '';
+  let out = '';
+  for (let i = 0; i < 32; i += 2) {
+    const v = (parseInt(ha.slice(i, i + 2), 16) ^ parseInt(hb.slice(i, i + 2), 16)) & 0xff;
+    out += v.toString(16).padStart(2, '0');
+  }
+  return `${out.slice(0, 8)}-${out.slice(8, 12)}-${out.slice(12, 16)}-${out.slice(16, 20)}-${out.slice(20)}`;
+}
+
 function xmlEscape(s) {
   return String(s)
     .replace(/&/g, '&amp;')
@@ -102,12 +116,17 @@ export class VoiceClient {
     this.deps = deps;
     this.state = 'off'; // off | joining | on | failed
     this.failMessage = '';
-    this.micMuted = false;
+    // Match desktop C++ viewer (LLVoiceWebRTCConnection::mMuted(true)):
+    // spatial voice auto-joins listening with mic muted until the user presses Speak.
+    this.micMuted = true;
+    this.channelType = 'local'; // 'local' (spatial) | 'multiagent' (P2P call)
+    this.callPeer = null;       // { id, name, sessionId, channelUri, credentials }
 
     this.pc = null;
     this.dc = null;
     this.localStream = null;
     this.viewerSession = null;
+    this.provisionedParcelId = 0;
     this.audioCtx = null;
     this.masterGain = null;
     this.remoteAudioEl = null;
@@ -116,14 +135,24 @@ export class VoiceClient {
 
     this.roster = new Map(); // agentId -> {agentId, name, speaking, muted, level}
     this.mutedPeers = new Set(); // agentIds the user muted (persist across rejoins)
+    this.peerVolumes = new Map(); // agentId -> gain 0..2 (default 1.0, Firestorm slider)
 
     this._capSeq = 0;
     this._pendingCaps = new Map(); // id -> {resolve, reject, timer, gen}
     this._generation = 0; // bumped on every teardown; stale async work is dropped
     this._pendingCandidates = [];
+    this._iceCompleted = false;
     this._iceTimer = null;
     this._posTimer = null;
+    this._statsTimer = null;
     this._lastPosJson = null;
+    this._gotServerMsg = false;
+    this._serverMsgCount = 0;
+    this._nonStrMsgCount = 0;
+    this._sentCount = 0;
+    this._lastServerSample = null;
+    this._lastStats = null;
+    this._candSummary = { host: 0, srflx: 0, relay: 0, mdns: 0 };
   }
 
   // Called from the app message pump for every voice_cap_response.
@@ -163,8 +192,15 @@ export class VoiceClient {
 
   isConnected() { return this.state === 'on'; }
 
-  async start() {
-    if (this.state === 'joining' || this.state === 'on') return;
+  async start(opts = {}) {
+    if (opts && opts.unmute) {
+      this.micMuted = false;
+      this._applyMicMute();
+    }
+    if (this.state === 'joining' || this.state === 'on') {
+      if (opts && opts.unmute) this.deps.onState();
+      return;
+    }
     this.state = 'joining';
     this.failMessage = '';
     this.deps.onState();
@@ -185,15 +221,17 @@ export class VoiceClient {
     } catch (e) {
       this.failMessage = (e && e.message) || 'voice failed';
       this.state = 'failed';
+      this._reportDiag('failed');
       await this._teardown(true);
     }
     this.deps.onState();
   }
 
-  // Parcel/region change: the room is keyed region-side, so re-provision to
-  // land in the right one. Silent unless it fails.
+  // Parcel/region change: the room is keyed region-side (and by parcel_local_id
+  // when PF_USE_ESTATE_VOICE_CHAN is off), so re-provision to land in the right one.
   async rejoin() {
-    if (this.state !== 'on') return;
+    if (this.state !== 'on' && this.state !== 'joining') return;
+    if (this.channelType !== 'local') return;
     const keepMuted = this.micMuted;
     await this._teardown(true);
     this.micMuted = keepMuted;
@@ -204,10 +242,71 @@ export class VoiceClient {
   }
 
   async stop() {
+    this.channelType = 'local';
+    this.callPeer = null;
     await this._teardown(false);
     this.state = 'off';
     this.failMessage = '';
     this.deps.onState();
+  }
+
+  // Real C++-compatible P2P voice call via ChatSessionRequest + multiagent provision.
+  // Works Web <-> Web and Web <-> Firestorm/CraftStorm C++.
+  async startCall({ peerId, peerName, sessionId, channelUri, credentials = '', incoming = false } = {}) {
+    if (!this.deps.capsAvailable()) {
+      throw new Error('region has not granted voice capabilities yet');
+    }
+    const sid = sessionId || uuidXor(this.deps.selfId, peerId);
+    if (!isUuid(sid)) throw new Error('cannot compute P2P voice session ID');
+
+    let uri = channelUri || sid;
+    let creds = credentials || '';
+
+    if (incoming) {
+      const accBody = '<?xml version="1.0"?><llsd><map>'
+        + '<key>method</key><string>accept invitation</string>'
+        + `<key>session-id</key><uuid>${xmlEscape(sid)}</uuid>`
+        + '</map></llsd>';
+      await this.callCap('ChatSessionRequest', accBody);
+    } else {
+      const startBody = '<?xml version="1.0"?><llsd><map>'
+        + '<key>method</key><string>start p2p voice</string>'
+        + `<key>session-id</key><uuid>${xmlEscape(sid)}</uuid>`
+        + `<key>params</key><uuid>${xmlEscape(peerId)}</uuid>`
+        + '</map></llsd>';
+      await this.callCap('ChatSessionRequest', startBody);
+
+      const callBody = '<?xml version="1.0"?><llsd><map>'
+        + '<key>method</key><string>call</string>'
+        + `<key>session-id</key><uuid>${xmlEscape(sid)}</uuid>`
+        + '</map></llsd>';
+      const callResp = await this.callCap('ChatSessionRequest', callBody);
+      if (callResp?.ok && callResp.body) {
+        const parsed = parseLlsdXml(callResp.body);
+        const vc = parsed && parsed.voice_credentials;
+        if (vc && typeof vc === 'object') {
+          if (vc.channel_uri) uri = String(vc.channel_uri);
+          if (vc.channel_credentials != null) creds = String(vc.channel_credentials);
+        }
+      }
+    }
+
+    await this._teardown(true);
+    this.channelType = 'multiagent';
+    this.callPeer = { id: peerId || '', name: peerName || 'Peer', sessionId: sid, channelUri: uri, credentials: creds };
+    this.micMuted = false;
+    this.state = 'off';
+    await this.start({ unmute: true });
+  }
+
+  async endCall() {
+    if (!this.callPeer) return;
+    this.channelType = 'local';
+    this.callPeer = null;
+    await this._teardown(true);
+    this.micMuted = true;
+    this.state = 'off';
+    await this.start();
   }
 
   setMicMuted(muted) {
@@ -222,16 +321,51 @@ export class VoiceClient {
     for (const t of this.localStream?.getAudioTracks() || []) t.enabled = !this.micMuted;
   }
 
+  getPeerVolume(agentId) {
+    if (this.mutedPeers.has(agentId)) return 0;
+    const v = this.peerVolumes.get(agentId);
+    return Number.isFinite(v) ? v : 1;
+  }
+
+  setPeerVolume(agentId, gain) {
+    if (!isUuid(agentId)) return;
+    const g = Math.max(0, Math.min(2, Number(gain)));
+    if (!Number.isFinite(g)) return;
+    const muted = g <= 0.001;
+    if (muted) this.mutedPeers.add(agentId);
+    else {
+      this.mutedPeers.delete(agentId);
+      this.peerVolumes.set(agentId, g);
+    }
+    const raw = Math.trunc((muted ? 0 : g) * PEER_GAIN_CONVERSION_FACTOR);
+    this._sendData({ ug: { [agentId]: raw }, m: { [agentId]: muted } });
+    const p = this.roster.get(agentId);
+    if (p) p.muted = muted;
+    this.deps.onState();
+  }
+
   setPeerMuted(agentId, muted) {
     if (!isUuid(agentId)) return;
+    const gain = muted ? 0 : (this.peerVolumes.get(agentId) || 1);
     if (muted) this.mutedPeers.add(agentId);
     else this.mutedPeers.delete(agentId);
-    const gain = muted ? 0 : 1;
     const raw = Math.trunc(gain * PEER_GAIN_CONVERSION_FACTOR);
     this._sendData({ ug: { [agentId]: raw }, m: { [agentId]: muted } });
     const p = this.roster.get(agentId);
     if (p) p.muted = muted;
     this.deps.onState();
+  }
+
+  soloPeer(agentId) {
+    if (!isUuid(agentId)) return;
+    const others = [...this.roster.keys()].filter((id) => id !== agentId && id !== this.deps.selfId);
+    const alreadySolo = others.length > 0 && others.every((id) => this.mutedPeers.has(id)) && !this.mutedPeers.has(agentId);
+    if (alreadySolo) {
+      for (const id of others) this.setPeerMuted(id, false);
+    } else {
+      this.setPeerMuted(agentId, false);
+      for (const id of others) this.setPeerMuted(id, true);
+    }
   }
 
   getPeers() {
@@ -243,6 +377,7 @@ export class VoiceClient {
         speaking: p.speaking,
         muted: p.muted,
         level: p.level,
+        volume: this.getPeerVolume(p.agentId),
         isSelf: p.agentId === this.deps.selfId,
       });
     }
@@ -267,33 +402,48 @@ export class VoiceClient {
   // ── negotiation ──
 
   async _negotiate() {
-    // No ICE servers: wolfvoice answers from a directly-attached public
-    // address, so its host candidate is routable and our peer-reflexive
-    // address is learned from the connectivity check.
+    // Use SimulatorFeatures "stun-servers" (just like Firestorm FIRE-36421 /
+    // llviewerregion.cpp:2720) so browsers behind NAT can reach wolfvoice/synthvoice.
     const gen = this._generation;
-    this.pc = new RTCPeerConnection({ iceServers: [] });
+    const iceServers = (this.deps.getIceServers && this.deps.getIceServers()) || [];
+    this.pc = new RTCPeerConnection({ iceServers });
     // Data channel BEFORE the offer so m=application is in it — wolfvoice
     // will not consider the session usable until SLData opens.
     this.dc = this.pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
     this.dc.onopen = () => this._onDataChannelOpen();
     this.dc.onmessage = (e) => this._onDataChannelMessage(e);
-    this.dc.onclose = () => vlog('[voice] data channel closed');
+    this.dc.onclose = () => { vlog('[voice] data channel closed'); this._reportDiag('dc_close'); };
+    this.dc.onerror = () => this._reportDiag('dc_error');
     for (const track of this.localStream.getAudioTracks()) this.pc.addTrack(track, this.localStream);
     this.pc.ontrack = (e) => this._attachRemoteAudio(e.streams[0] || new MediaStream([e.track]));
     this.pc.onicecandidate = (e) => this._onLocalCandidate(e.candidate);
     this.pc.onconnectionstatechange = () => this._onConnectionState();
+    this.pc.oniceconnectionstatechange = () => this._reportDiag('ice');
+    this.pc.onicegatheringstatechange = () => this._reportDiag('gather');
 
     const offer = await this.pc.createOffer({ offerToReceiveAudio: true });
     await this.pc.setLocalDescription(offer);
 
-    const body = '<?xml version="1.0"?><llsd><map>'
+    const isMulti = this.channelType === 'multiagent' && this.callPeer;
+    let body = '<?xml version="1.0"?><llsd><map>'
       + '<key>jsep</key><map>'
       + '<key>type</key><string>offer</string>'
       + `<key>sdp</key><string>${xmlEscape(offer.sdp)}</string>`
-      + '</map>'
-      + '<key>channel_type</key><string>local</string>'
-      + '<key>voice_server_type</key><string>webrtc</string>'
-      + '</map></llsd>';
+      + '</map>';
+    if (isMulti) {
+      this.provisionedParcelId = 0;
+      body += `<key>channel</key><string>${xmlEscape(this.callPeer.channelUri)}</string>`
+        + `<key>credentials</key><string>${xmlEscape(this.callPeer.credentials || '')}</string>`
+        + '<key>channel_type</key><string>multiagent</string>';
+    } else {
+      const parcelId = Number(this.deps.getParcelLocalId?.());
+      this.provisionedParcelId = (Number.isInteger(parcelId) && parcelId > 0) ? parcelId : 0;
+      if (this.provisionedParcelId > 0) {
+        body += `<key>parcel_local_id</key><integer>${this.provisionedParcelId}</integer>`;
+      }
+      body += '<key>channel_type</key><string>local</string>';
+    }
+    body += '<key>voice_server_type</key><string>webrtc</string></map></llsd>';
 
     const resp = await this.callCap('ProvisionVoiceAccountRequest', body);
     if (gen !== this._generation) throw new Error('voice superseded by stop/rejoin');
@@ -306,7 +456,61 @@ export class VoiceClient {
     this.viewerSession = String(reply.viewer_session);
     await this.pc.setRemoteDescription({ type: 'answer', sdp: String(sdp) });
     vlog(`[voice] session ${this.viewerSession} negotiated`);
+    this._reportDiag('negotiated');
     this._flushCandidates();
+  }
+
+  getDiag() {
+    return {
+      state: this.state,
+      channelType: this.channelType,
+      parcel: this.provisionedParcelId,
+      session: this.viewerSession ? this.viewerSession.slice(0, 8) : null,
+      pc: this.pc?.connectionState || null,
+      ice: this.pc?.iceConnectionState || null,
+      gather: this.pc?.iceGatheringState || null,
+      dc: this.dc?.readyState || null,
+      peers: this.roster.size,
+      roster: [...this.roster.keys()].map((k) => k.slice(0, 8)),
+      muted: this.micMuted,
+      origin: this._regionOrigin(),
+      cands: { ...this._candSummary },
+      sent: this._sentCount,
+      serverMsgs: this._serverMsgCount,
+      nonStrMsgs: this._nonStrMsgCount,
+      lastMsg: this._lastServerSample,
+      stats: this._lastStats,
+      fail: this.failMessage || null,
+    };
+  }
+
+  async _pollStats() {
+    if (!this.pc || typeof this.pc.getStats !== 'function') return;
+    try {
+      const rep = await this.pc.getStats();
+      const s = { outPkts: 0, outBytes: 0, inPkts: 0, inBytes: 0, dcSent: 0, dcRecv: 0, pair: null };
+      for (const r of rep.values()) {
+        if (r.type === 'outbound-rtp' && r.kind === 'audio') {
+          s.outPkts += r.packetsSent || 0;
+          s.outBytes += r.bytesSent || 0;
+        } else if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+          s.inPkts += r.packetsReceived || 0;
+          s.inBytes += r.bytesReceived || 0;
+        } else if (r.type === 'data-channel') {
+          s.dcSent += r.messagesSent || 0;
+          s.dcRecv += r.messagesReceived || 0;
+        } else if (r.type === 'candidate-pair' && (r.nominated || r.state === 'succeeded')) {
+          s.pair = `${r.state}:${r.bytesSent || 0}/${r.bytesReceived || 0}`;
+        }
+      }
+      this._lastStats = s;
+    } catch {}
+  }
+
+  _reportDiag(ev) {
+    try {
+      this.deps.onDiag?.({ ev, ...this.getDiag() });
+    } catch {}
   }
 
   _onConnectionState() {
@@ -319,7 +523,10 @@ export class VoiceClient {
     } else if (st === 'disconnected' || st === 'closed') {
       if (this.state === 'on') { this.state = 'failed'; this.failMessage = 'Voice connection lost.'; }
       this.deps.onState();
+    } else {
+      this.deps.onState();
     }
+    this._reportDiag('pc');
   }
 
   _attachRemoteAudio(stream) {
@@ -368,29 +575,41 @@ export class VoiceClient {
   // ── ICE trickle ──
 
   _onLocalCandidate(candidate) {
-    if (!candidate) {
-      // End of gathering: singular "candidate" key with completed flag
-      // (llvoicewebrtc.cpp:2510-2515); real candidates use plural "candidates".
-      this._postSignaling('<key>candidate</key><map><key>completed</key><boolean>1</boolean></map>');
+    if (!candidate || !candidate.candidate) {
+      // End of gathering: remember if viewerSession isn't assigned yet so
+      // _flushCandidates sends it right after setRemoteDescription.
+      this._iceCompleted = true;
+      this._flushCandidates();
       return;
     }
+    const cstr = String(candidate.candidate || '');
+    if (/\.local\b/i.test(cstr)) this._candSummary.mdns++;
+    if (/\btyp srflx\b/i.test(cstr)) this._candSummary.srflx++;
+    else if (/\btyp relay\b/i.test(cstr)) this._candSummary.relay++;
+    else if (/\btyp host\b/i.test(cstr)) this._candSummary.host++;
     this._pendingCandidates.push(candidate);
     if (this._iceTimer) return;
     this._iceTimer = setTimeout(() => { this._iceTimer = null; this._flushCandidates(); }, ICE_BATCH_MS);
   }
 
   _flushCandidates() {
-    if (!this.viewerSession || !this._pendingCandidates.length) return;
-    const batch = this._pendingCandidates.splice(0);
-    let xml = '<key>candidates</key><array>';
-    for (const c of batch) {
-      xml += '<map>'
-        + `<key>candidate</key><string>${xmlEscape(c.candidate)}</string>`
-        + `<key>sdpMid</key><string>${xmlEscape(c.sdpMid ?? '')}</string>`
-        + `<key>sdpMLineIndex</key><integer>${Number(c.sdpMLineIndex ?? 0)}</integer>`
-        + '</map>';
+    if (!this.viewerSession) return;
+    if (this._pendingCandidates.length) {
+      const batch = this._pendingCandidates.splice(0);
+      let xml = '<key>candidates</key><array>';
+      for (const c of batch) {
+        xml += '<map>'
+          + `<key>candidate</key><string>${xmlEscape(c.candidate)}</string>`
+          + `<key>sdpMid</key><string>${xmlEscape(c.sdpMid ?? '')}</string>`
+          + `<key>sdpMLineIndex</key><integer>${Number(c.sdpMLineIndex ?? 0)}</integer>`
+          + '</map>';
+      }
+      this._postSignaling(`${xml}</array>`);
     }
-    this._postSignaling(`${xml}</array>`);
+    if (this._iceCompleted) {
+      this._iceCompleted = false;
+      this._postSignaling('<key>candidate</key><map><key>completed</key><boolean>1</boolean></map>');
+    }
   }
 
   _postSignaling(innerXml) {
@@ -408,7 +627,11 @@ export class VoiceClient {
 
   _sendData(obj) {
     if (this.dc?.readyState !== 'open') return false;
-    try { this.dc.send(JSON.stringify(obj)); return true; }
+    try {
+      this.dc.send(JSON.stringify(obj));
+      this._sentCount++;
+      return true;
+    }
     catch (e) { console.warn('[voice] data channel send failed:', e); return false; }
   }
 
@@ -417,15 +640,27 @@ export class VoiceClient {
     this._ensureAudioGraph();
     this._sendData({ j: { p: true } }); // primary region join
     this._startPositionUpdates();
+    if (!this._statsTimer) {
+      this._statsTimer = setInterval(() => this._pollStats(), 3000);
+      this._pollStats();
+    }
     // Re-assert the user's mutes now that there is a channel to send them on.
     for (const agentId of this.mutedPeers) this.setPeerMuted(agentId, true);
+    this.deps.onState();
+    this._reportDiag('dc_open');
   }
 
   _onDataChannelMessage(e) {
-    if (typeof e.data !== 'string') return;
+    if (typeof e.data !== 'string') { this._nonStrMsgCount++; return; }
     let obj;
     try { obj = JSON.parse(e.data); } catch (err) { return; }
     if (!obj || typeof obj !== 'object') return;
+    this._serverMsgCount++;
+    this._lastServerSample = e.data.slice(0, 120);
+    if (!this._gotServerMsg) {
+      this._gotServerMsg = true;
+      this._reportDiag('dc_first_msg');
+    }
     let changed = false;
     for (const [agentId, entry] of Object.entries(obj)) {
       if (!isUuid(agentId) || !entry || typeof entry !== 'object') continue;
@@ -513,8 +748,17 @@ export class VoiceClient {
     }
     this._pendingCaps.clear();
     this._pendingCandidates.length = 0;
+    this._iceCompleted = false;
+    this._gotServerMsg = false;
+    this._serverMsgCount = 0;
+    this._nonStrMsgCount = 0;
+    this._sentCount = 0;
+    this._lastServerSample = null;
+    this._lastStats = null;
+    this._candSummary = { host: 0, srflx: 0, relay: 0, mdns: 0 };
     this._lastPosJson = null;
     if (this._posTimer) { clearInterval(this._posTimer); this._posTimer = null; }
+    if (this._statsTimer) { clearInterval(this._statsTimer); this._statsTimer = null; }
     if (this._iceTimer) { clearTimeout(this._iceTimer); this._iceTimer = null; }
     if (this.viewerSession) {
       const body = '<?xml version="1.0"?><llsd><map>'
@@ -526,6 +770,7 @@ export class VoiceClient {
       catch (e) { console.warn('[voice] logout POST failed:', e); }
       this.viewerSession = null;
     }
+    this.provisionedParcelId = 0;
     try { this.dc?.close(); } catch (e) {}
     this.dc = null;
     try { this.remoteSource?.disconnect(); } catch (e) {}

@@ -37,7 +37,7 @@
   }
 
   #login {
-    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    position: absolute; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center;
     background: radial-gradient(circle at 50% 40%, #22303c, #0a0e12);
     /* One of assets/login_bg/*.jpg (picked in the script after #login; Unsplash
        photos via picsum.photos, free licence). The scrim keeps the form legible. */
@@ -56,38 +56,28 @@
   #login button:hover { background: #46a06d; }
   #login-status { margin-top: 10px; font-size: 12px; color: #e88; min-height: 16px; }
 
-  #hud { position: absolute; top: 10px; left: 10px; font-size: 12px; color: #cde; background: rgba(0,0,0,.35); padding: 8px 10px; border-radius: 6px; pointer-events: none; display: none; min-width: 320px; }
+  /* Always-visible 2-row compact Info bar pinned top-left once logged in. */
+  #hud { position: absolute; top: 10px; left: 10px; font-size: 12px; color: #cde; background: rgba(0,0,0,.35); padding: 6px 10px; border-radius: 6px; pointer-events: auto; display: none; z-index: 42; max-width: calc(100vw - 20px); }
   #hud b { color: #fff; }
-  /* Five fixed rows, each answering one question, so a glance finds the
-     figure it wants instead of scanning one long run-on line. Monospace and
-     a fixed label column keep the numbers in a stable place as they change;
-     the detail that used to be inline lives in each row's tooltip. */
-  #hud-stats { font-size: 11px; color: #8fb; margin-top: 4px; font-family: monospace; line-height: 1.5; }
+  .hud-row { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; white-space: nowrap; }
+  .hud-row + .hud-row { margin-top: 4px; }
+  #hud-summary { display: flex; align-items: baseline; gap: 6px; font-size: 12px; line-height: 1.3; white-space: nowrap; font-variant-numeric: tabular-nums; flex: 1; min-width: 0; }
+  #hud-summary .sep { color: var(--faint); }
+  .hud-mini { padding: 2px 7px !important; font-size: 11px !important; line-height: 1.35; }
+  .hud-mini.on { background: var(--accent-strong) !important; border-color: var(--accent) !important; color: #fff !important; }
+  #hs-status { font-size: 11px; color: var(--warn); margin-left: 4px; }
+  #hs-status[hidden] { display: none; }
+  #hud-stats { font-size: 11px; color: #8fb; margin-top: 6px; font-family: monospace; line-height: 1.5; }
   #hud-stats .row { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
   #hud-stats .key { color: #8fa8bb; width: 4.6em; flex: none; letter-spacing: 1px; }
   #hud-stats .row[hidden] { display: none; }
   #hud-stats b { color: #cde; font-weight: 600; }
   #hud-stats .sep { color: #46596a; }
-  /* Hidden until real sun data exists to draw (see applySunUpdate) -- this
-     server may never send any, same as the digital Time: readout beside it
-     in #hud-stats's WHEN field, so both default to absent rather than a
-     fake/frozen face. */
-  /* Global canvas{width:100%;height:100%} (above) targets the main WebGL
-     canvas filling its container -- it also stretched this one's 34x34
-     pixel buffer to fill the whole HUD panel width. Pin its display size
-     back to its actual resolution. */
-  #hud-clock { width: 34px; height: 34px; margin-top: 4px; background: rgba(10,15,20,0.55); border: 1px solid rgba(255,224,138,0.35); border-radius: 50%; }
-  #hud-clock[hidden] { display: none; }
-  #hud-compass { position: relative; width: max-content; margin-top: 2px; font-family: monospace; }
-  #compass-tape { display: block; background: rgba(10,15,20,0.55); border: 1px solid rgba(100,160,200,0.25); border-radius: 4px; }
-  #hud-hdg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); font-size: 10px; color: #ffd166; letter-spacing: 1px; background: rgba(10,15,20,.65); padding: 0 4px; border-radius: 3px; white-space: nowrap; }
-  /* #hud is pointer-events:none so it never eats clicks meant for the world;
-     the slider has to opt back in or it cannot be dragged. */
-  #hud-draw, #hud-time { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
-  #hud-draw label, #hud-time label { font-size: 11px; color: #cde; }
-  #hud-time .tbtn { padding: 3px 8px; font-size: 11px; }
-  #hud-draw input[type=range] { flex: 1; max-width: 160px; accent-color: #6cf; cursor: pointer; }
-  #draw-distance-value { font-size: 11px; color: #8fb; min-width: 38px; font-family: monospace; }
+  #hud-draw, #hud-time { display: inline-flex; align-items: center; gap: 5px; }
+  #hud-draw label { font-size: 11px; color: var(--muted); }
+  #hud-time .tbtn { padding: 2px 6px; font-size: 11px; }
+  #hud-draw input[type=range] { width: 84px; accent-color: #6cf; cursor: pointer; }
+  #draw-distance-value { font-size: 11px; color: #8fb; min-width: 32px; text-align: right; font-family: monospace; }
 
   #chatlog {
     position: absolute; left: 10px; bottom: 54px; width: 380px; max-height: 220px; overflow-y: auto;
@@ -127,10 +117,52 @@
   #cons-input { padding: 8px; border-radius: 6px; border: 1px solid #354; background: rgba(14,20,24,.8); color: #eee; box-sizing: border-box; width: 100%; }
   #cons-input:focus { border-color: #f0aa3c; outline: none; }
 
-  #chatbar { position: absolute; left: 10px; bottom: 12px; width: 380px; display: none; gap: 6px; }
+  #chatbar { position: absolute; left: 10px; bottom: 12px; width: 310px; max-width: calc(100vw - 20px); display: none; gap: 6px; z-index: 44; }
   #chatbar input { flex: 1; padding: 8px; border-radius: 6px; border: 1px solid #354; background: rgba(14,20,24,.8); color: #eee; box-sizing: border-box; width: 100%; }
 
-  #toolbar { position: absolute; right: 10px; bottom: 12px; display: none; gap: 8px; flex-direction: row; }
+  /* Sexy floating pill bar for everyday operations (always visible once logged in). */
+  #quick-bar {
+    position: absolute; right: 12px; bottom: 12px; display: none; align-items: center; gap: 5px;
+    padding: 5px 7px; z-index: 44; max-width: calc(100vw - 340px); overflow-x: auto; scrollbar-width: none;
+    background: linear-gradient(180deg, rgba(20, 29, 41, .90), rgba(11, 17, 25, .92));
+    border: 1px solid rgba(120, 180, 240, .20); border-radius: 999px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .52), 0 1px 0 rgba(255, 255, 255, .07) inset;
+  }
+  #quick-bar::-webkit-scrollbar { display: none; }
+  .qbtn {
+    position: relative; display: inline-flex; align-items: center; gap: 5px;
+    padding: 6px 11px; border-radius: 999px; border: 1px solid transparent;
+    background: rgba(255, 255, 255, .04); color: var(--text);
+    font: 500 12px var(--font); cursor: pointer; white-space: nowrap;
+    transition: background .14s, border-color .14s, transform .08s, box-shadow .14s, color .14s;
+  }
+  .qbtn .qi { font-size: 13px; line-height: 1; }
+  .qbtn .qk { font: 500 9.5px var(--mono); color: var(--faint); margin-left: 1px; }
+  .qbtn:hover { background: rgba(74, 168, 255, .16); border-color: rgba(74, 168, 255, .38); transform: translateY(-1px); }
+  .qbtn:active { transform: translateY(0); }
+  .qbtn.on {
+    background: linear-gradient(180deg, #4aa8ff, #267fd6); border-color: rgba(140, 205, 255, .75);
+    color: #fff; box-shadow: 0 4px 14px rgba(47, 143, 232, .42);
+  }
+  .qbtn.on .qk { color: rgba(255, 255, 255, .82); }
+  .qbtn.talking {
+    background: linear-gradient(180deg, #3fd08b, #239b62); border-color: rgba(127, 240, 184, .8);
+    color: #fff; box-shadow: 0 0 16px rgba(63, 208, 139, .5);
+  }
+  .qbtn[disabled] { opacity: .4; cursor: not-allowed; transform: none; }
+  .qsep { width: 1px; height: 18px; background: var(--line-strong); margin: 0 2px; flex: none; }
+  #qb-speak {
+    --mic-lvl: 0; --mic-col: #5fd39a;
+    background-image: linear-gradient(var(--mic-col), var(--mic-col));
+    background-repeat: no-repeat; background-position: left bottom;
+    background-size: calc(var(--mic-lvl) * 100%) 3px;
+  }
+  @media (max-width: 980px) {
+    #chatbar { bottom: 62px; width: calc(100vw - 20px); }
+    #quick-bar { left: 10px; right: 10px; max-width: none; justify-content: center; }
+  }
+
+  #toolbar { position: absolute; right: 10px; bottom: 66px; display: none; gap: 8px; flex-direction: row; }
 
   #campad {
     position: absolute; right: 14px; bottom: 62px; display: none;
@@ -171,23 +203,25 @@
     background-size: calc(var(--mic-lvl) * 100%) 4px; }
   .tbtn[disabled] { opacity: .4; cursor: not-allowed; }
 
-  /* Voice roster: who is in the call, who is speaking. Rows are clickable
-     (mute/unmute that participant server-side, like Firestorm's volume). */
+  /* Voice roster: Firestorm-style Nearby Speakers with live level, mute, volume slider & Solo. */
   #voice-roster {
-    position: absolute; right: 10px; bottom: 52px; display: none;
-    min-width: 190px; max-width: 260px; max-height: 40vh; overflow-y: auto;
-    background: rgba(10,14,18,.88); border: 1px solid #345; border-radius: 8px;
-    padding: 8px 10px; font-size: 12px; color: #cde; z-index: 30;
+    position: absolute; right: 12px; bottom: 66px; display: none;
+    min-width: 270px; max-width: 340px; max-height: 44vh; overflow-y: auto;
+    background: rgba(10,14,18,.92); border: 1px solid #345; border-radius: 10px;
+    padding: 8px 10px; font-size: 12px; color: #cde; z-index: 46;
   }
-  .voice-roster-title { font-size: 11px; opacity: .7; margin-bottom: 6px; }
-  .voice-peer { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-radius: 4px; cursor: pointer; }
-  .voice-peer:hover { background: rgba(30,40,48,.9); }
+  .voice-roster-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .voice-roster-title { font-size: 11px; opacity: .8; }
+  .voice-peer { display: flex; align-items: center; gap: 6px; padding: 4px 5px; border-radius: 6px; }
+  .voice-peer:hover { background: rgba(255,255,255,.06); }
   .voice-peer .voice-dot { color: #557; font-size: 10px; }
   .voice-peer.speaking .voice-dot { color: #7fe0a8; }
-  .voice-peer .voice-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .voice-peer .voice-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .voice-peer.muted .voice-name { text-decoration: line-through; opacity: .6; }
-  .voice-peer .voice-level { color: #7fe0a8; font-size: 10px; letter-spacing: 1px; }
+  .voice-peer .voice-level { color: #7fe0a8; font-size: 10px; letter-spacing: 1px; min-width: 28px; text-align: right; }
   .voice-peer.muted .voice-level { color: #885; }
+  .voice-vol { width: 64px; cursor: pointer; }
+  .voice-mini { padding: 2px 6px !important; font-size: 10.5px !important; }
 
   #crosshair {
     position: absolute; top: 50%; left: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px;
@@ -222,27 +256,28 @@
   #target-hint .obj-dist { color: #8fb; font-size: 11px; margin-left: 5px; opacity: 0.9; }
   #target-hint .obj-actions { font-size: 11px; color: #bcd; margin-top: 3px; }
 
-  #name-prompt {
+  #name-prompt, #tp-prompt {
     position: absolute; left: 50%; bottom: 90px; transform: translateX(-50%);
     background: #1b232b; border: 1px solid #354; border-radius: 10px;
     padding: 14px 16px; box-shadow: 0 10px 40px rgba(0,0,0,.5);
-    display: none; text-align: center; min-width: 260px;
+    display: none; text-align: center; min-width: 260px; z-index: 65;
   }
-  #name-prompt p { margin: 0 0 8px; font-size: 13px; color: #cde; }
-  #name-prompt input { width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid #354; background: #0e1418; color: #eee; margin-bottom: 10px; }
-  #name-prompt .row { display: flex; gap: 8px; justify-content: center; }
-  #name-prompt button { padding: 8px 14px; border-radius: 6px; border: 1px solid #345; cursor: pointer; font-size: 12px; }
-  #name-prompt .cancel { background: rgba(20,28,34,.8); color: #cde; }
-  #name-prompt .cancel:hover { background: rgba(30,40,48,.9); }
-  #name-prompt .confirm { background: #3b8a5e; color: white; font-weight: 600; border-color: #3b8a5e; }
-  #name-prompt .confirm:hover { background: #46a06d; }
+  #name-prompt p, #tp-prompt p { margin: 0 0 8px; font-size: 13px; color: #cde; }
+  #name-prompt input, #tp-prompt input { width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid #354; background: #0e1418; color: #eee; margin-bottom: 10px; }
+  #name-prompt .row, #tp-prompt .row { display: flex; gap: 8px; justify-content: center; }
+  #name-prompt button, #tp-prompt button { padding: 8px 14px; border-radius: 6px; border: 1px solid #345; cursor: pointer; font-size: 12px; }
+  #name-prompt .cancel, #tp-prompt .cancel { background: rgba(20,28,34,.8); color: #cde; }
+  #name-prompt .cancel:hover, #tp-prompt .cancel:hover { background: rgba(30,40,48,.9); }
+  #name-prompt .confirm, #tp-prompt .confirm { background: #3b8a5e; color: white; font-weight: 600; border-color: #3b8a5e; }
+  #name-prompt .confirm:hover, #tp-prompt .confirm:hover { background: #46a06d; }
 
-  /* HUD help is collapsed by default: two full lines of key bindings used to
-     take half the screen. Click the summary (or press H) to open it. */
-  #hud-help { pointer-events: auto; margin-bottom: 4px; }
-  #hud-help summary { cursor: pointer; list-style-position: inside; }
-  #hud-help[open] > div { margin-top: 4px; max-width: 520px; }
-  #hud-res, #hud-lod { display: flex; align-items: center; gap: 8px; margin-top: 6px; pointer-events: auto; }
+  /* Popover drawers under the 2-row top Info bar (? and Advanced). */
+  #hud-help, #hud-more { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+  #hud-help[hidden], #hud-more[hidden] { display: none; }
+  #hud-help > div { max-width: 480px; white-space: normal; }
+  #hud-help > div + div { margin-top: 4px; }
+  #hud-res, #hud-lod { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+  #hud-res label, #hud-lod label { min-width: 68px; }
 
   /* ---- Modern theme ------------------------------------------------------
      One set of tokens, applied to every panel: dark translucent cards with a
@@ -263,25 +298,21 @@
   }
   body { font-family: var(--font); -webkit-font-smoothing: antialiased; }
 
-  #hud, #chatlog, #implog, #imtoast, #voice-roster, #name-prompt, #target-hint {
+  #hud, #chatlog, #implog, #imtoast, #voice-roster, #name-prompt, #tp-prompt, #target-hint {
     background: var(--card); color: var(--text);
     border: 1px solid var(--line); border-radius: var(--radius);
     box-shadow: var(--shadow); font-family: var(--font);
   }
-  #hud { padding: 10px 12px; min-width: 300px; }
+  #hud { padding: 6px 10px; }
   #hud b { color: var(--text); font-weight: 600; }
-  #hud-help summary { color: var(--text); font-weight: 600; font-size: 12px; letter-spacing: .2px; }
-  #hud-help summary .hint-key { color: var(--faint); font-weight: 500; }
-  #hud-help[open] > div { color: var(--muted); line-height: 1.5; font-size: 11.5px; }
+  #hud-help > div { color: var(--muted); line-height: 1.5; font-size: 11.5px; }
   #hud-help b { color: var(--accent); font-weight: 600; }
-  #hud-draw label, #hud-time label, #hud-res label, #hud-lod label { color: var(--muted); font-size: 11.5px; }
+  #hud-draw label, #hud-res label, #hud-lod label { color: var(--muted); font-size: 11px; }
   #draw-distance-value { color: var(--text); font-family: var(--mono); }
   #hud-stats { font-family: var(--mono); font-size: 11px; line-height: 1.6; color: var(--muted); }
   #hud-stats .key { color: var(--faint); letter-spacing: .8px; font-size: 10px; }
   #hud-stats b { color: var(--text); }
   #hud-stats .sep { color: var(--faint); }
-  #hud-clock, #compass-tape { background: rgba(255,255,255,.04); border-color: var(--line); }
-  #hud-hdg { color: var(--warn); background: rgba(13,19,27,.8); }
 
   input[type=range] { -webkit-appearance: none; appearance: none; height: 4px; border-radius: 4px; background: var(--line-strong); outline: none; }
   input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%; background: var(--accent); border: 2px solid var(--card-solid); box-shadow: 0 0 0 1px var(--accent); cursor: pointer; }
@@ -292,18 +323,18 @@
   }
   select option { background: var(--card-solid); color: var(--text); }
 
-  .tbtn, .cam-btn, #name-prompt button {
+  .tbtn, .cam-btn, #name-prompt button, #tp-prompt button {
     font: 500 12px var(--font); color: var(--text); background: rgba(13,19,27,.74);
     border: 1px solid var(--line); border-radius: var(--radius-sm);
     transition: background .12s, border-color .12s, transform .06s;
   }
   .tbtn { padding: 8px 12px; }
-  .tbtn:hover, .cam-btn:hover, #name-prompt .cancel:hover { background: rgba(30,42,56,.94); border-color: var(--line-strong); }
+  .tbtn:hover, .cam-btn:hover, #name-prompt .cancel:hover, #tp-prompt .cancel:hover { background: rgba(30,42,56,.94); border-color: var(--line-strong); }
   .tbtn:active, .cam-btn:active { background: var(--accent-strong); border-color: var(--accent); color: #fff; transform: translateY(1px); }
   .tbtn:focus-visible, .cam-btn:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .tbtn[disabled] { opacity: .4; }
-  #name-prompt .confirm { background: var(--accent-strong); border-color: var(--accent); color: #fff; font-weight: 600; }
-  #name-prompt .confirm:hover { background: var(--accent); }
+  #name-prompt .confirm, #tp-prompt .confirm { background: var(--accent-strong); border-color: var(--accent); color: #fff; font-weight: 600; }
+  #name-prompt .confirm:hover, #tp-prompt .confirm:hover { background: var(--accent); }
 
   #chatlog, #implog { padding: 8px 12px; line-height: 1.45; }
   #chatlog .name { color: var(--ok); }
@@ -313,7 +344,7 @@
   #implog .im-head { color: var(--muted); border-bottom-color: var(--line); }
   #imtoast { border-color: rgba(167,139,250,.5); }
   #imtoast b { color: #b79cff; }
-  #chatbar input, #name-prompt input {
+  #chatbar input, #name-prompt input, #tp-prompt input {
     background: var(--card); color: var(--text); border: 1px solid var(--line-strong);
     border-radius: var(--radius-sm); padding: 9px 12px; font: 13px var(--font);
   }
@@ -343,6 +374,24 @@
   #login input:focus, #login select:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px rgba(74,168,255,.2); }
   #login button { background: linear-gradient(180deg, var(--accent), var(--accent-strong)); border-radius: 10px; padding: 11px; font: 600 14px var(--font); box-shadow: 0 6px 16px rgba(47,143,232,.35); }
   #login button:hover { filter: brightness(1.08); background: linear-gradient(180deg, var(--accent), var(--accent-strong)); }
+  .grid-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  #login .grid-chip {
+    width: auto; margin: 0; padding: 3px 9px; border-radius: 999px; font: 500 11px var(--font);
+    background: rgba(255, 255, 255, .07); color: var(--muted); border: 1px solid var(--line-strong); box-shadow: none;
+  }
+  #login .grid-chip:hover { color: var(--text); background: rgba(74, 168, 255, .18); border-color: rgba(74, 168, 255, .45); filter: none; }
+  #login .grid-chip.on { background: var(--accent-strong); border-color: var(--accent); color: #fff; }
+  #grid-alias-hint { font-size: 11px; color: var(--ok); margin-top: 3px; font-family: var(--mono); }
+  #grid-alias-hint:empty { display: none; }
+  .ac-wrap { position: relative; }
+  .ac-menu {
+    position: absolute; left: 0; right: 0; top: calc(100% + 2px); z-index: 30;
+    background: var(--card-solid); border: 1px solid var(--line-strong); border-radius: 8px;
+    box-shadow: var(--shadow); max-height: 160px; overflow-y: auto; display: none;
+  }
+  .ac-menu.show { display: block; }
+  .ac-item { padding: 6px 10px; font-size: 12.5px; color: var(--text); cursor: pointer; }
+  .ac-item:hover, .ac-item.sel { background: var(--accent-strong); color: #fff; }
   #login-status { color: var(--bad); }
   #login-build { color: var(--faint) !important; }
   #login form, #chatlog, #implog, #voice-roster { scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.22) transparent; }
@@ -464,19 +513,54 @@
   .ed-primary { background: var(--accent-strong) !important; border-color: var(--accent) !important; color: #fff !important; }
   .ed-status { margin-top: 6px; color: var(--muted); font-size: 11px; font-family: var(--mono); min-height: 14px; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  /* ---- Nearby avatars panel (Ctrl+F / People) + incoming TP toast ---- */
+  #nearby-av {
+    position: absolute; left: 16px; top: 82px; width: 410px; max-width: calc(100vw - 32px);
+    max-height: min(68vh, 520px); display: none; flex-direction: column; z-index: 46;
+    background: var(--card); color: var(--text); border: 1px solid var(--line);
+    border-radius: var(--radius); box-shadow: var(--shadow); padding: 8px 12px 10px; --win-pt: 8px;
+  }
+  .av-pending { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+  .av-pending:empty { display: none; margin: 0; }
+  .av-offer { background: rgba(74, 168, 255, .14); border: 1px solid rgba(74, 168, 255, .42); border-radius: 8px; padding: 7px 9px; font-size: 12px; }
+  .av-offer-txt { margin-bottom: 6px; color: var(--text); }
+  .av-offer-btns { display: flex; gap: 6px; }
+  .av-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; scrollbar-width: thin; }
+  .av-row { display: flex; align-items: center; gap: 6px; padding: 5px 6px; border-radius: 8px; background: rgba(255,255,255,.03); border: 1px solid transparent; }
+  .av-row.viewing { border-color: rgba(74, 168, 255, .45); background: rgba(74, 168, 255, .10); }
+  .av-meta { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px; }
+  .av-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .av-dist { font-size: 11px; color: var(--muted); font-family: var(--mono); flex: none; }
+  .av-tag { font-size: 10px; color: var(--warn); background: rgba(242,184,75,.14); padding: 1px 5px; border-radius: 4px; flex: none; }
+  .av-acts { display: flex; gap: 4px; flex: none; }
+  .av-btn { padding: 3px 6px !important; font-size: 11px !important; }
+  .av-btn.hi { background: var(--accent-strong) !important; border-color: var(--accent) !important; color: #fff !important; }
+  .av-empty { color: var(--muted); font-size: 12px; padding: 10px 4px; }
+  .av-imbar { display: none; align-items: center; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .av-imbar.show { display: flex; }
+  .av-imbar input { flex: 1; min-width: 0; font: 12.5px var(--font); color: var(--text); background: rgba(255,255,255,.06); border: 1px solid var(--line-strong); border-radius: 6px; padding: 6px 8px; }
+  .av-imbar input:focus { outline: none; border-color: var(--accent); }
+  #tp-toast {
+    position: absolute; right: 14px; top: 82px; width: 300px; max-width: calc(100vw - 28px);
+    display: none; flex-direction: column; gap: 6px; z-index: 95;
+    background: var(--card-solid); color: var(--text); border: 1px solid rgba(74, 168, 255, .55);
+    border-radius: var(--radius); box-shadow: var(--shadow); padding: 10px 12px; font-size: 12.5px;
+  }
+  #tp-toast.show { display: flex; }
+
   /* ---- Windows (see ui/windows.js) ---------------------------------------
      Closed = display:none, open = forced visible, both !important so they win
      over app.js's own inline display toggles. Headers are pseudo-elements so a
      panel rebuilt with innerHTML keeps its header. */
   .win-closed { display: none !important; }
-  #hud.win-open, #chatlog.win-open, #implog.win-open, #voice-roster.win-open { display: block !important; }
-  #toolbar.win-open, #campad.win-open, #inventory.win-open, #editor.win-open { display: flex !important; }
-  #hud.win { pointer-events: auto; }          /* so its header can be dragged */
+  body:not(.logged-in) .win, body:not(.logged-in) #hud, body:not(.logged-in) #quick-bar, body:not(.logged-in) #chatbar, body:not(.logged-in) #tp-toast { display: none !important; }
+  body.logged-in #chatlog.win-open, body.logged-in #implog.win-open, body.logged-in #voice-roster.win-open { display: block !important; }
+  body.logged-in #toolbar.win-open, body.logged-in #campad.win-open, body.logged-in #inventory.win-open, body.logged-in #editor.win-open, body.logged-in #nearby-av.win-open { display: flex !important; }
   .win-dragging { user-select: none; opacity: .92; }
   .win-over-handle { cursor: grab; }
   .win-dragging, .win-dragging.win-over-handle { cursor: grabbing; }
 
-  #hud, #voice-roster { --win-pt: 10px; }
+  #voice-roster { --win-pt: 10px; }
   #chatlog, #implog { --win-pt: 8px; }
   .win-bar::before {
     content: attr(data-win-title);
@@ -503,6 +587,9 @@
     position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
     display: none; gap: 4px; padding: 4px; z-index: 90;
     background: var(--card); border: 1px solid var(--line); border-radius: 999px; box-shadow: var(--shadow);
+  }
+  @media (max-width: 1120px) {
+    #win-dock { top: 72px; }
   }
   #win-dock.show { display: flex; }
   .dock-btn {
@@ -532,59 +619,71 @@
   </div>
 </div>
 
+<div id="tp-prompt">
+  <p id="tp-prompt-title">Teleport in this region (X Y [Z] or place/name):</p>
+  <input id="tp-prompt-input" maxlength="80" placeholder="e.g. 128 128 30 or syra" autocomplete="off">
+  <div class="row">
+    <button class="cancel" id="tp-prompt-cancel" type="button">Cancel</button>
+    <button class="confirm" id="tp-prompt-confirm" type="button">Teleport</button>
+  </div>
+</div>
+
 <div id="hud">
-  <details id="hud-help">
-    <summary>Controls <span class="hint-key">(H)</span></summary>
-  <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk &nbsp; <b>Shift</b> run &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>Space</b> jump &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
-  <div><b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> set display name &nbsp; Hover or click object: <b>T/E/RightClick</b> touch, <b>Click</b> object: touch or see texture, <b>G</b> sit &nbsp; <b>Y</b> teleport to the spot under the pointer (green ring; <code>/tphint off</code> hides it), <b>DoubleClick</b> teleport &nbsp; <b>C</b> wireframe &nbsp; <b>R</b> reload textures of hovered object &nbsp; <b>Shift+A</b> inspect own avatar &nbsp; <b>P</b> performance probe (<b>Shift+P</b> copy report) &nbsp; <b>F9</b> benchmark &nbsp; <b>I</b> copy hovered object's details &nbsp; <b>Ctrl+I</b> inventory &nbsp; <b>M</b> map (find a region, Hypergrid too, and teleport) &nbsp; <b>Ctrl+E</b> edit hovered object &nbsp; <b>Chat:</b> <code>/tp X Y | name</code>, <code>/im name msg</code></div>
-  </details>
-  <div id="hud-draw">
-    <label for="draw-distance">Draw distance</label>
-    <input id="draw-distance" type="range" min="10" max="256" step="1" value="128">
-    <span id="draw-distance-value">128m</span>
+  <div class="hud-row">
+    <div id="hud-summary"><span id="hs-where">—</span></div>
+    <button id="hud-help-btn" class="tbtn hud-mini" type="button" title="Controls & shortcuts (H)">?</button>
+    <button id="hud-tut-btn" class="tbtn hud-mini" type="button" title="Tutorial (/tut, Alt+U)">Tut</button>
+    <button id="hud-more-btn" class="tbtn hud-mini" type="button" title="Resolution, Detail & technical stats">⚙</button>
   </div>
-  <div id="hud-res" title="Render resolution. Auto lowers it when frames are slow (the default); pick a fixed value for a sharper picture at the cost of speed.">
-    <label for="res-select">Resolution</label>
-    <select id="res-select">
-      <option value="auto">Auto (adapts to speed)</option>
-      <option value="0.75">0.75x</option>
-      <option value="1">1x (sharp)</option>
-      <option value="native">Native (sharpest, slowest)</option>
-    </select>
+  <div class="hud-row">
+    <div id="hud-draw">
+      <label for="draw-distance">Draw</label>
+      <input id="draw-distance" type="range" min="10" max="256" step="1" value="128">
+      <span id="draw-distance-value">128m</span>
+    </div>
+    <!-- This grid's OpenSim build ships no sun module, so the day/night sync
+         never receives a clock to follow. This drives the exact same path a
+         real sun update would, so the lighting and sun/moon work off it. -->
+    <div id="hud-time">
+      <button id="set-afternoon" class="tbtn" type="button" title="Set sky to 3 pm (local only)">3pm</button>
+      <button id="set-noon" class="tbtn" type="button" title="Set sky to noon (local only)">Noon</button>
+      <button id="set-night" class="tbtn" type="button" title="Set sky to night (local only)">Night</button>
+    </div>
+    <span id="hs-status" hidden></span>
   </div>
-  <div id="hud-lod" title="Object detail (LOD): how far away meshes, sculpts and prims keep full geometry and textures stay sharp, and how small a distant object may get before it is hidden. Higher looks better and costs more. Bigger objects keep their detail proportionally farther.">
-    <label for="lod-select">Detail</label>
-    <select id="lod-select">
-      <option value="0.5">Low (0.5)</option>
-      <option value="1">Medium (1)</option>
-      <option value="1.5">High (1.5)</option>
-      <option value="2">Very high (2)</option>
-      <option value="3">Ultra (3)</option>
-      <option value="4">Max (4)</option>
-    </select>
+  <div id="hud-help" hidden>
+    <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk &nbsp; <b>Shift</b> run &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>Space</b> jump &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
+    <div><b>Ctrl+C</b> chat &nbsp; <b>Ctrl+F</b> nearby avatars (TP/IM/Voice/See) &nbsp; <b>Ctrl+M</b>/<b>M</b> map &nbsp; <b>Alt+T</b> teleport here &nbsp; <b>Ctrl+B</b> rear view &nbsp; <b>Alt+U</b> <code>/tut</code> &nbsp; <b>Home</b> front view &nbsp; <b>End</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> display name &nbsp; <b>T/E/RightClick</b> touch &nbsp; <b>G</b> sit &nbsp; <b>Y</b> TP to pointer &nbsp; <b>C</b> wireframe &nbsp; <b>R</b> reload textures &nbsp; <b>Ctrl+I</b> inventory &nbsp; <b>Ctrl+E</b> edit &nbsp; <b>Chat:</b> <code>/tp X Y | name</code>, <code>/im name msg</code></div>
   </div>
-  <!-- This grid's OpenSim build ships no sun module, so the day/night sync
-       never receives a clock to follow. This drives the exact same path a
-       real sun update would, so the lighting, sun/moon and clock all work
-       off it. -->
-  <div id="hud-time">
-    <label>Time of day</label>
-    <button id="set-afternoon" class="tbtn" type="button" title="Set the sky and lighting to 3 pm (local only, this grid has no day/night cycle)">3pm</button>
-    <button id="set-noon" class="tbtn" type="button" title="Set the sky and lighting to noon (local only)">Noon</button>
-    <button id="set-night" class="tbtn" type="button" title="Set the sky and lighting to night (local only)">Night</button>
+  <div id="hud-more" hidden>
+    <div id="hud-res" title="Render resolution. Auto lowers it when frames are slow (the default); pick a fixed value for a sharper picture at the cost of speed.">
+      <label for="res-select">Resolution</label>
+      <select id="res-select">
+        <option value="auto">Auto (adapts to speed)</option>
+        <option value="0.75">0.75x</option>
+        <option value="1">1x (sharp)</option>
+        <option value="native">Native (sharpest, slowest)</option>
+      </select>
+    </div>
+    <div id="hud-lod" title="Object detail (LOD): how far away meshes, sculpts and prims keep full geometry and textures stay sharp, and how small a distant object may get before it is hidden. Higher looks better and costs more. Bigger objects keep their detail proportionally farther.">
+      <label for="lod-select">Detail</label>
+      <select id="lod-select">
+        <option value="0.5">Low (0.5)</option>
+        <option value="1">Medium (1)</option>
+        <option value="1.5">High (1.5)</option>
+        <option value="2">Very high (2)</option>
+        <option value="3">Ultra (3)</option>
+        <option value="4">Max (4)</option>
+      </select>
+    </div>
+    <!-- Technical telemetry: populated only while Advanced is open. -->
+    <div id="hud-stats">
+      <div class="row"><span class="key">WORLD</span><span class="val" id="hs-world">—</span></div>
+      <div class="row"><span class="key">FRAME</span><span class="val" id="hs-frame">—</span></div>
+      <div class="row"><span class="key">STREAM</span><span class="val" id="hs-stream">—</span></div>
+      <div class="row" id="hs-notes-row" hidden><span class="key">NOTE</span><span class="val" id="hs-notes"></span></div>
+    </div>
   </div>
-  <!-- Each row's text is set on its own .val span (never innerHTML on the
-       block), so the rows, their labels and the clock canvas below survive
-       every refresh instead of being torn down and rebuilt 10x a second. -->
-  <div id="hud-stats">
-    <div class="row"><span class="key">WHERE</span><span class="val" id="hs-where">—</span></div>
-    <div class="row"><span class="key">WORLD</span><span class="val" id="hs-world">—</span></div>
-    <div class="row"><span class="key">FRAME</span><span class="val" id="hs-frame">—</span></div>
-    <div class="row"><span class="key">STREAM</span><span class="val" id="hs-stream">—</span></div>
-    <div class="row" id="hs-notes-row" hidden><span class="key">NOTE</span><span class="val" id="hs-notes"></span></div>
-  </div>
-  <canvas id="hud-clock" width="34" height="34" hidden></canvas>
-  <div id="hud-compass"><canvas id="compass-tape" width="110" height="20"></canvas><span id="hud-hdg">—</span></div>
 </div>
 
  <div id="chatlog"></div>
@@ -596,7 +695,21 @@
   <input id="cons-input" placeholder="e.g. how many users are online?" maxlength="500" autocomplete="off">
  </div>
 <div id="chatbar">
-  <input id="chat-input" placeholder="Press Enter to chat..." maxlength="250">
+  <input id="chat-input" placeholder="Press Enter or Ctrl+C to chat..." maxlength="250">
+</div>
+<div id="quick-bar" role="toolbar" aria-label="Quick actions">
+  <button class="qbtn" id="qb-chat" type="button" title="Chat (Ctrl+C)"><span class="qi">💬</span>Chat</button>
+  <button class="qbtn" id="qb-speak" type="button" title="Speak — click to talk / mute (spatial voice like CraftStorm C++)"><span class="qi">🎙</span><span id="qb-speak-lbl">Speak</span></button>
+  <button class="qbtn" id="qb-voice-list" type="button" title="Nearby Speakers & voice volume"><span class="qi">🔊</span></button>
+  <span class="qsep"></span>
+  <button class="qbtn" id="qb-map" type="button" title="World Map (Ctrl+M)"><span class="qi">🗺</span>Map</button>
+  <button class="qbtn" id="qb-tp" type="button" title="Teleport on this sim (Alt+T)"><span class="qi">📍</span>TP</button>
+  <button class="qbtn" id="qb-people" type="button" title="Nearby Avatars: Send/Req TP, IM, Voice, See (Ctrl+F)"><span class="qi">👥</span>People</button>
+  <span class="qsep"></span>
+  <button class="qbtn" id="qb-rear" type="button" title="Standard rear camera view (Ctrl+B)"><span class="qi">👁</span>Rear</button>
+  <button class="qbtn" id="qb-fly" type="button" title="Toggle flight (F)"><span class="qi">🪽</span>Fly</button>
+  <button class="qbtn" id="qb-inv" type="button" title="Inventory (Ctrl+I)"><span class="qi">🎒</span>Inv</button>
+  <button class="qbtn" id="qb-edit" type="button" title="Edit hovered object (Ctrl+E)"><span class="qi">🔧</span>Edit</button>
 </div>
 <!-- On-screen camera pad: mouse-look needs pointer lock, which is awkward on a
      trackpad and impossible on touch. Hold a button to pan continuously. -->
@@ -624,7 +737,7 @@
   <button class="tbtn" id="speak-btn" title="Read incoming chat aloud, NPC messages included (text-to-speech, in the browser).">🔊 Leggi: off</button>
   <button class="tbtn" id="voice-btn" disabled title="Join voice chat with people nearby (needs login; uses your microphone)">🎤 Voice</button>
   <button class="tbtn" id="mic-btn" style="display:none" title="Mute or unmute your microphone in voice chat">🎙 Mic on</button>
-  <button class="tbtn" id="map-btn" title="Teleport to another region (sim): type its name. Also the M key.">🗺 Map</button>
+  <button class="tbtn" id="map-btn" title="Teleport to another region (sim): browse current grid or search by name. Also Ctrl+M or M.">🗺 Map</button>
   <button class="tbtn" id="npc-btn" title="Teleport to one of the story NPCs (Syra, Theron, Elira...)">📍 NPC</button>
   <button class="tbtn" id="audio-btn" title="Volume: master, object sounds, ambient wind, parcel music, voice">🔊 Sound</button>
 </div>
@@ -633,6 +746,16 @@
 <div id="npc-panel"></div>
 <div id="inventory" aria-label="Inventory"></div>
 <div id="editor" aria-label="Edit object"></div>
+<div id="nearby-av" aria-label="Nearby avatars">
+  <div class="av-pending" id="av-pending"></div>
+  <div class="av-list" id="av-list"></div>
+  <div class="av-imbar" id="av-imbar">
+    <input id="av-im-input" maxlength="250" placeholder="Send IM…" autocomplete="off">
+    <button id="av-im-mic" class="tbtn av-btn" type="button" title="Dictate IM with microphone">🎤</button>
+    <button id="av-im-send" class="tbtn av-btn hi" type="button">Send</button>
+  </div>
+</div>
+<div id="tp-toast" aria-live="polite"></div>
 
 <script>
   // Random login backdrop; if the file is missing the gradient above still shows.
@@ -646,8 +769,23 @@
   <form id="login-form">
     <h1>CraftStorm Web Viewer</h1>
     <p class="hint">Minimal HTML5 client for the CraftSim grid</p>
-    <label>Login URI</label>
-    <input id="login-uri" value="http://craft.edu3d.it:9203/">
+    <label for="login-uri">Grid / Login URI</label>
+    <input id="login-uri" list="grid-presets" value="http://craft.edu3d.it:9203/" placeholder="craft, craftsim, or http://host:port/" autocomplete="off">
+    <datalist id="grid-presets">
+      <option value="craft" label="Craft-World (http://craft-world.org:8002/)">
+      <option value="craftsim" label="CraftSim (http://craft.edu3d.it:9203/)">
+      <option value="osgrid" label="OSGrid (http://login.osgrid.org/)">
+      <option value="kitely" label="Kitely (http://grid.kitely.com:8002/)">
+      <option value="http://craft-world.org:8002/">
+      <option value="http://craft.edu3d.it:9203/">
+    </datalist>
+    <div class="grid-chips" id="grid-chips">
+      <button type="button" class="grid-chip" data-grid="craft" title="http://craft-world.org:8002/">craft</button>
+      <button type="button" class="grid-chip" data-grid="craftsim" title="http://craft.edu3d.it:9203/">craftsim</button>
+      <button type="button" class="grid-chip" data-grid="osgrid" title="http://login.osgrid.org/">osgrid</button>
+      <button type="button" class="grid-chip" data-grid="kitely" title="http://grid.kitely.com:8002/">kitely</button>
+    </div>
+    <div id="grid-alias-hint"></div>
     <label>First name</label>
     <input id="first" value="Admin">
     <label>Last name</label>
@@ -666,8 +804,11 @@
       <input type="checkbox" id="touch-silhouette" style="width:auto;margin:0;">
       Highlight touchable objects (Ctrl+H toggles)
     </label>
-    <label>Region</label>
-    <input id="region-name" list="region-presets" placeholder="e.g. PKC or pakkio2" value="PKC" style="width:100%;box-sizing:border-box;padding:8px;border-radius:6px;border:1px solid #354;background:#0e1418;color:#eee;">
+    <label for="region-name">Region</label>
+    <div class="ac-wrap">
+      <input id="region-name" list="region-presets" placeholder="Start typing region name…" value="PKC" autocomplete="off" style="width:100%;box-sizing:border-box;padding:8px;border-radius:6px;border:1px solid #354;background:#0e1418;color:#eee;">
+      <div id="region-ac" class="ac-menu" role="listbox"></div>
+    </div>
     <datalist id="region-presets">
       <option value="PKC">
       <option value="pakkio2">
@@ -715,10 +856,10 @@
        shipped, which is exactly how a v2.0.13 banner came to be read off
        lines all labelled app.js?v=2.5.0 It is also the only defence left
        if a caching proxy is ever put in front of the bridge. -->
-  <script type="module" src="ui/windows.js?v=2.4.2"></script>
+  <script type="module" src="ui/windows.js?v=2.6.1"></script>
   <script type="module" src="ui/inventory.js?v=2.4.2"></script>
   <script type="module" src="ui/editor.js?v=2.4.2"></script>
-  <script type="module" src="ui/map.js?v=5"></script>
-  <script type="module" src="app.js?v=2.5.0"></script>
+  <script type="module" src="ui/map.js?v=7"></script>
+  <script type="module" src="app.js?v=2.6.7"></script>
 </body>
 </html>

@@ -38,10 +38,12 @@ This repository contains the official source code for the Firestorm viewer.
   logs `trackURL` / `trackLocation` lines (region, origin, size) to help with map problems on large regions. Code:
   `llinspectremoteobject.cpp` (`showObjectMenu`), `menu_object_name.xml`, the `objectim` handlers in `fschathistory.cpp` and
   `llchathistory.cpp`.
-- **Web client login URL and shortcuts:** the login form is pre-filled from `?grid=<login URI>&first=&last=&region=&x=&y=&z=`,
-  and `start=last|home|custom` picks the start location (`start=last` ignores region and coordinates); the password is never
-  read from the URL. The login URI may be written without `http://` (the bridge adds it). **`M` opens and closes the map**
-  (find a region, teleport; it is ignored while typing in a text box); `Ctrl+M` no longer does anything.
+- **Web client login URL, grid aliases, region autocomplete, top Info bar, quick bar, and shortcuts (v2.6.0):**
+  - The login form remembers the last chosen grid in `localStorage`, supports aliases and quick-pick chips (`craft` → `http://craft-world.org:8002/`, `craftsim` → `http://craft.edu3d.it:9203/`, `osgrid`, `kitely`, `wolf`), and provides live region-name autocompletion from per-grid seeds, browser history, and `GET /known_regions?grid=...`.
+  - Query params `?grid=<alias or URI>&first=&last=&region=&x=&y=&z=` and `start=last|home|custom` pre-fill the login form (password is never read from the URL; `http://` is added automatically).
+  - **Always-visible 2-row top Info bar:** shows region, rounded coordinates, heading, `?` (Controls/shortcuts), `Tut` (`/tut`), `⚙` (Resolution, Detail/LOD, and technical stats), Draw distance slider, and Time of day (`3pm` / `Noon` / `Night`).
+  - **Bottom quick-action bar & C++-style spatial voice:** always-visible buttons for Chat, **Speak** (auto-joins spatial voice muted like the C++ viewer, click to talk with live mic level bar), Nearby Speakers (per-peer mute, 0–200% volume slider, and Solo), Map, TP, People, Rear camera, Fly, Inventory, and Edit.
+  - **Shortcuts:** `Ctrl+C` (when no text is selected) opens Chat and focuses the input; `Ctrl+F` opens **People** (nearby avatars with Send TP / Req & Accept TP / IM / Voice IM / See camera focus); `Ctrl+M` or `M` opens the current-grid **Map** paged at 10 sims with Prev/Next and region autocomplete; `Alt+T` opens the same-sim Teleport prompt (`X Y [Z]` or landmark/avatar); `Ctrl+B` restores the standard SL rear camera view; `Alt+U` sends `/tut`. (Note: `Alt+T` / `Alt+U` avoid browsers' reserved `Ctrl+T` new-tab lock.)
 - **Block mode for the create tool** (native viewer, off by default): with `CraftStormBlockMode` on, a cube from the create tool
   becomes a grid-aligned block of `CraftStormBlockSize` metres, placed in the cell next to the clicked face or on the ground.
   `CraftStormBlockAutoLink` (on by default) links each new block into the build it was placed against, keeping that build's
@@ -51,9 +53,7 @@ This repository contains the official source code for the Firestorm viewer.
 - **Goose** (`goose/`): fast decoders for binary LLSD and the inventory cache. The inventory-cache decoder is wired into
   `LLInventoryModel::loadFromFile`; the LLSD one is not wired into the viewer. Measurements and the reasons are in
   [goose/FINDINGS.md](goose/FINDINGS.md).
-- **Web client map and click menu:** a picture map (Map button, or `M`) shows the grid's map tiles, which the bridge serves, and
-  teleports between regions; double-clicking in the world teleports to where you point. The click menu of an object has
-  *TP here* (teleport to the clicked point); clicking terrain or water offers only *TP here*.
+- **Web client map and click menu:** a picture map (Map button, `Ctrl+M`, or `M`) defaults to the current grid, paginates 10 sims per page with Prev/Next, offers region-name autocomplete, serves map tiles via the bridge, and teleports between regions; double-clicking in the world or `Y` teleports to where you point. The click menu of an object has *TP here* (teleport to the clicked point); clicking terrain or water offers only *TP here*.
 - **Windows installer:** needs NSIS 3 (`makensis` on the PATH or in `C:\Program Files (x86)\NSIS`) and the CMake option
   `PACKAGE=ON`; the `llpackage` target runs `viewer_manifest.py`, which copies the files and runs NSIS, and writes
   `newview/Release/*_Setup.exe` (unsigned unless signing is configured). The manifest must list every file the viewer

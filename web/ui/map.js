@@ -8,10 +8,24 @@
 
 const DEFAULT_GRID = 'craft.edu3d.it:9203/';
 const GRID_KEY = 'craftstorm.mapGrid';
+const PAGE_SIZE = 10;
+const GRID_ALIASES = {
+  craft: 'craft-world.org:8002',
+  'craft-world': 'craft-world.org:8002',
+  'craft-world:8002': 'craft-world.org:8002',
+  craftsim: 'craft.edu3d.it:9203',
+  edu3d: 'craft.edu3d.it:9203',
+  osgrid: 'login.osgrid.org',
+  kitely: 'grid.kitely.com:8002',
+  wolf: 'grid.wolfterritories.org:8002',
+};
 
-let root, gridBox, findBox, list, status, coordBox;
+let root, gridBox, findBox, findListEl, list, status, coordBox, pager, prevBtn, nextBtn, pageInfo;
 let lastSearchGrid = '';
 const nearby = new Map();   // "x,y" -> region, this grid's picture list
+let allRegions = [];
+let page = 0;
+let lastSliceKey = '';
 let showingNearby = false;
 let autoJump = false;
 
@@ -22,9 +36,10 @@ function el(tag, cls, text) {
   return e;
 }
 
-// "http://Host:9203/" -> "host:9203"
+// "http://Host:9203/" -> "host:9203" (also resolves aliases like "craft", "craftsim")
 function normGrid(v) {
-  return (v || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+  const s = (v || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+  return GRID_ALIASES[s] || s;
 }
 function loginGrid() {
   const li = document.getElementById('login-uri');
@@ -93,16 +108,66 @@ function card(r) {
   return c;
 }
 
-function showResults(regions) {
+function renderPage(force = false) {
+  const total = allRegions.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  page = Math.max(0, Math.min(page, totalPages - 1));
+  const start = page * PAGE_SIZE;
+  const slice = allRegions.slice(start, start + PAGE_SIZE);
+  const key = slice.map((r) => `${r.x},${r.y},${r.name},${r.agents || 0}`).join('|');
+
+  if (force || key !== lastSliceKey) {
+    lastSliceKey = key;
+    list.innerHTML = '';
+    for (const r of slice) list.appendChild(card(r));
+    if (force) list.scrollTop = 0;
+  }
+
+  if (pager) {
+    pager.style.display = total > PAGE_SIZE ? 'flex' : 'none';
+    prevBtn.disabled = page <= 0;
+    nextBtn.disabled = page >= totalPages - 1;
+    pageInfo.textContent = total
+      ? `Page ${page + 1} / ${totalPages} (${start + 1}–${start + slice.length} of ${total})`
+      : '';
+  }
+}
+
+function syncRegionAutocomplete(regions) {
+  if (!findListEl) return;
+  const seen = new Map();
+  for (const r of regions || []) {
+    const n = (typeof r === 'string' ? r : r?.name || '').trim();
+    if (n && !seen.has(n.toLowerCase())) seen.set(n.toLowerCase(), n);
+  }
+  findListEl.innerHTML = '';
+  for (const name of [...seen.values()].sort((a, b) => a.localeCompare(b))) {
+    const opt = el('option');
+    opt.value = name;
+    findListEl.appendChild(opt);
+  }
+}
+
+function showResults(regions, resetPage = true) {
+  allRegions = [...regions].sort((a, b) => a.name.localeCompare(b.name));
+  syncRegionAutocomplete(allRegions);
+  if (resetPage) page = 0;
+  renderPage(resetPage);
+}
+
+function clearResults() {
+  allRegions = [];
+  page = 0;
+  lastSliceKey = '';
   list.innerHTML = '';
-  for (const r of [...regions].sort((a, b) => a.name.localeCompare(b.name))) list.appendChild(card(r));
+  if (pager) pager.style.display = 'none';
 }
 
 function browse() {
   nearby.clear();
   showingNearby = true;
-  list.innerHTML = '';
-  setStatus('Loading regions…');
+  clearResults();
+  setStatus('Loading regions on current grid…');
   window.craftSend?.({ type: 'map_browse' });
 }
 
@@ -117,7 +182,7 @@ function find() {
   const query = q ? qualify(grid, q) : grid;
   if (query.length < 3) { setStatus('The grid only searches names of 3+ letters.'); return; }
   setStatus(`Searching ${grid || 'this grid'}…`);
-  list.innerHTML = '';
+  clearResults();
   window.craftSend?.({ type: 'map_search', name: query });
   clearTimeout(find.t);
   find.t = setTimeout(() => setStatus('No answer from the grid (it matches names that start with the text).'), 5000);
@@ -133,6 +198,8 @@ function jump(r, point) {
 }
 
 function open() {
+  const lg = loginGrid();
+  if (lg) gridBox.value = lg;
   root.style.display = 'flex';
   findBox.focus();
   findBox.select();
@@ -148,21 +215,37 @@ function build() {
   root.style.cssText = 'display:none;position:fixed;top:60px;left:50%;transform:translateX(-50%);width:min(900px,94vw);' +
     'max-height:82vh;flex-direction:column;gap:6px;padding:10px;z-index:60;background:#0e1418ee;color:#ddd;' +
     'border:1px solid #354;border-radius:8px;font:13px sans-serif;';
-  const head = el('div', null, 'Map — find a region and teleport (M or Esc closes)');
+  const head = el('div', null, 'Map — current grid (Ctrl+M, M or Esc closes)');
   head.style.cssText = 'font-weight:bold;display:flex;justify-content:space-between;';
   const x = el('button', 'tbtn', '✕'); x.addEventListener('click', close); head.appendChild(x);
 
   const inputCss = 'width:100%;box-sizing:border-box;padding:6px;border-radius:6px;border:1px solid #354;background:#0a1014;color:#eee;';
   gridBox = el('input'); gridBox.style.cssText = inputCss; gridBox.title = 'Hypergrid address, host:port';
   let saved = null; try { saved = localStorage.getItem(GRID_KEY); } catch {}
-  gridBox.value = saved || DEFAULT_GRID;
+  gridBox.value = loginGrid() || saved || DEFAULT_GRID;
   findBox = el('input'); findBox.style.cssText = inputCss; findBox.placeholder = 'Region name (3+ letters), Enter to find';
+  findListEl = el('datalist'); findListEl.id = 'map-region-ac';
+  findBox.setAttribute('list', 'map-region-ac');
   coordBox = el('input'); coordBox.style.cssText = inputCss; coordBox.placeholder = 'Optional landing X Y Z (default 128 128 30)';
   const find_btn = el('button', 'tbtn', 'Find'); find_btn.addEventListener('click', find);
   const go_btn = el('button', 'tbtn', 'Find and go');
   go_btn.title = 'Search, and teleport to the first match';
   go_btn.addEventListener('click', () => { autoJump = true; find(); });
   const btns = el('div'); btns.style.cssText = 'display:flex;gap:6px;'; btns.append(find_btn, go_btn);
+  pager = el('div');
+  pager.style.cssText = 'display:none;align-items:center;justify-content:space-between;gap:8px;';
+  prevBtn = el('button', 'tbtn', '◀ Prev');
+  prevBtn.type = 'button';
+  prevBtn.addEventListener('click', () => { if (page > 0) { page--; renderPage(true); } });
+  pageInfo = el('span');
+  pageInfo.style.cssText = 'color:#9ab;font-size:12px;';
+  nextBtn = el('button', 'tbtn', 'Next ▶');
+  nextBtn.type = 'button';
+  nextBtn.addEventListener('click', () => {
+    const totalPages = Math.max(1, Math.ceil(allRegions.length / PAGE_SIZE));
+    if (page < totalPages - 1) { page++; renderPage(true); }
+  });
+  pager.append(prevBtn, pageInfo, nextBtn);
   list = el('div'); list.style.cssText = 'overflow:auto;min-height:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;';
   status = el('div', null, ''); status.style.cssText = 'color:#9ab;font-size:12px;min-height:1em;';
 
@@ -171,9 +254,10 @@ function build() {
       e.stopPropagation();   // typing must not trigger the game's hotkeys
       if (e.key === 'Enter') find();
       else if (e.key === 'Escape') close();
+      else if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.code === 'KeyM') { e.preventDefault(); close(); }
     });
   }
-  root.append(head, el('label', null, 'Grid'), gridBox, el('label', null, 'Find'), findBox, coordBox, btns, status, list);
+  root.append(head, el('label', null, 'Grid'), gridBox, el('label', null, 'Find'), findBox, findListEl, coordBox, btns, status, pager, list);
   document.body.appendChild(root);
 }
 
@@ -194,7 +278,7 @@ function init() {
   window.addEventListener('craft-mapbrowse', (e) => {
     if (!showingNearby || root.style.display !== 'flex') return;
     for (const r of e.detail || []) if (r.x || r.y) nearby.set(`${r.x},${r.y}`, r);
-    showResults(nearby.values());
+    showResults(nearby.values(), false);
     setStatus(`${nearby.size} region(s) — click a spot on a picture to land there.`);
   });
   window.craftMap = { open, close, toggle };

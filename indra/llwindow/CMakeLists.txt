@@ -62,7 +62,7 @@ set(llwindow_LINK_LIBRARIES
         )
 
 if(LINUX)
-  set(llwindow_LINK_LIBRARIES ${llwindow_LINK_LIBRARIES} ll::fontconfig)
+  set(llwindow_LINK_LIBRARIES ${llwindow_LINK_LIBRARIES} ll::fontconfig ll::freetype)
 endif()
 
 # Libraries on which this library depends, needed for Linux builds

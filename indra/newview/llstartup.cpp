@@ -28,6 +28,10 @@
 
 #include "llappviewer.h"
 #include "llstartup.h"
+#include "llcallbacklist.h"
+#if LL_LINUX
+void ll_end_startup_backdrop();   // llwindow/llwindowsdl2.cpp
+#endif
 
 #if LL_VELOPACK && LL_WINDOWS
 #include "llvelopack.h"
@@ -1386,6 +1390,10 @@ bool idle_startup()
         // Hide the splash screen
         LL_DEBUGS("AppInit") << "Hide the splash screen and show window" << LL_ENDL;
         LLSplashScreen::hide();
+#if LL_LINUX
+        // <FS> Craftstorm: the login page releases the startup picture; this covers a start that never loads it
+        doAfterInterval([]() { ll_end_startup_backdrop(); }, 15.f);
+#endif
         // Push our window frontmost
         gViewerWindow->getWindow()->show();
 

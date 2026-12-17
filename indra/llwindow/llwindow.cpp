@@ -371,6 +371,8 @@ void LLSplashScreen::show()
         gSplashScreenp = new LLSplashScreenWin32;
 #elif LL_DARWIN
         gSplashScreenp = new LLSplashScreenMacOSX;
+#elif LL_SDL2 && !LL_MESA_HEADLESS
+        gSplashScreenp = new LLSplashScreenSDL; // <FS> Craftstorm: startup splash on Linux
 #endif
         if (gSplashScreenp)
         {

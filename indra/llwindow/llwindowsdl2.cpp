@@ -40,6 +40,13 @@
 #include "lldir.h"
 #include "llfindlocale.h"
 #include "llframetimer.h"
+// <FS> Craftstorm: startup splash
+#include "llfile.h"
+#include "llimage.h"
+#include "llimagejpeg.h"
+#include <ft2build.h>
+#include FT_FREETYPE_H
+// </FS>
 
 // if there is a better methood to get at the settings from llwindow/ let me know! -Zi
 #include "llcontrol.h"
@@ -663,6 +670,23 @@ void LLWindowSDL::tryFindFullscreenSize( int &width, int &height )
     }
 }
 
+// <FS> Craftstorm: while the startup splash is up the main window stays hidden. Otherwise it opens over
+// the splash, black, as soon as it is created (keeping the splash on top is not honoured everywhere).
+static SDL_Window* sSplashWindow = nullptr;
+static SDL_Window* sHiddenMainWindow = nullptr;
+static std::string sStartupPhoto;         // photo of the startup splash; the login screen uses the same one
+static bool sStartupBackdropUp = false;   // the splash, enlarged, is standing in for the main window
+static void destroyStartupSplash();
+std::string ll_startup_backdrop_name() { return sStartupPhoto; }
+void ll_end_startup_backdrop()
+{
+    if (sStartupBackdropUp)
+    {
+        destroyStartupSplash();
+    }
+}
+// </FS>
+
 bool LLWindowSDL::createContext(int x, int y, int width, int height, int bits, bool fullscreen, bool enable_vsync)
 {
     //bool          glneedsinit = false;
@@ -750,10 +774,12 @@ bool LLWindowSDL::createContext(int x, int y, int width, int height, int bits, b
 
     // <FS:Zi> Make shared context work on Linux for multithreaded OpenGL
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
-    mWindow = SDL_CreateWindow( mWindowTitle.c_str(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, width, height, mSDLFlags );
+    mWindow = SDL_CreateWindow( mWindowTitle.c_str(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, width, height,
+                                sSplashWindow ? ((mSDLFlags & ~SDL_WINDOW_SHOWN) | SDL_WINDOW_HIDDEN) : mSDLFlags );
 
     if( mWindow )
     {
+        sHiddenMainWindow = sSplashWindow ? mWindow : nullptr;
         mContext = SDL_GL_CreateContext( mWindow );
 
         if( mContext == 0 )
@@ -2355,10 +2381,180 @@ void LLWindowSDL::hideCursorUntilMouseMove()
     }
 }
 
-//
-// LLSplashScreenSDL - I don't think we'll bother to implement this; it's
-// fairly obsolete at this point.
-//
+// <FS> Craftstorm: the Linux startup splash, matching the Windows one: a login splash photo
+// (skins/default/html/en-us/splash/bg/<name>.jpg) with the CRAFTSTORM mark and the status line.
+// Drawn in software into its own borderless window; without the photo the navy backdrop is drawn alone.
+namespace
+{
+    const int SPLASH_WIDTH = 760;
+    const int SPLASH_HEIGHT = 428;
+
+    SDL_Surface* sSplashBackdrop = nullptr;   // navy, photo and scrim, composed once
+    FT_Library   sSplashFreeType = nullptr;
+    std::string  sSplashMessage = "Loading ...";
+    const Uint32 SPLASH_MINIMUM_MS = 5000;    // the startup splash stays at least this long
+    Uint32       sSplashShownAt = 0;
+    bool         sSplashHeld = false;         // the minimum applies to the first (startup) splash only
+
+    SDL_Surface* composeSplashBackdrop(int width, int height)
+    {
+        SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, width, height, 32, SDL_PIXELFORMAT_ARGB8888);
+        if (!out)
+        {
+            return nullptr;
+        }
+        SDL_FillRect(out, nullptr, SDL_MapRGB(out->format, 44, 62, 80)); // #2c3e50
+
+        static const char* const names[] = { "skye", "fjord", "canyon", "waterfall", "himalaya", "coast", "valley", "storm", "space" };
+        const size_t count = LL_ARRAY_SIZE(names);
+        size_t first = static_cast<size_t>(SDL_GetPerformanceCounter() % count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (sStartupPhoto == names[i])
+            {
+                first = i;
+            }
+        }
+        const std::string delim = gDirUtilp->getDirDelimiter();
+        const std::string dir = gDirUtilp->getDefaultSkinDir() + delim + "html" + delim + "en-us" + delim + "splash" + delim + "bg" + delim;
+
+        LLPointer<LLImageRaw> raw = new LLImageRaw;
+        bool loaded = false;
+        for (size_t i = 0; i < count && !loaded; ++i)
+        {
+            const std::string path = dir + names[(first + i) % count] + ".jpg";
+            if (LLFile::isfile(path))
+            {
+                LLPointer<LLImageJPEG> jpeg = new LLImageJPEG;
+                loaded = jpeg->load(path) && jpeg->decode(raw, 0.f) && raw->getData() && raw->getComponents() >= 3;
+                if (loaded)
+                {
+                    sStartupPhoto = names[(first + i) % count];
+                }
+            }
+        }
+
+        const int w = loaded ? raw->getWidth() : 0;
+        const int h = loaded ? raw->getHeight() : 0;
+        const int comps = loaded ? raw->getComponents() : 0;
+        // "cover": scale to fill, crop the overflow evenly.
+        const float scale = loaded ? llmax((float)width / w, (float)height / h) : 0.f;
+        for (int y = 0; y < height; ++y)
+        {
+            U32* row = reinterpret_cast<U32*>(static_cast<U8*>(out->pixels) + y * out->pitch);
+            // A scrim keeps the lettering readable on any photo.
+            const float alpha = 0.35f + 0.25f * y / height;
+            for (int x = 0; x < width; ++x)
+            {
+                float rgb[3] = { 44.f, 62.f, 80.f };
+                if (loaded)
+                {
+                    const int sx = llclamp((int)((x - width * 0.5f) / scale + w * 0.5f), 0, w - 1);
+                    const int sy = llclamp((int)((y - height * 0.5f) / scale + h * 0.5f), 0, h - 1);
+                    // LLImageRaw rows run bottom-up.
+                    const U8* p = raw->getData() + ((h - 1 - sy) * w + sx) * comps;
+                    rgb[0] = p[0]; rgb[1] = p[1]; rgb[2] = p[2];
+                }
+                const U8 r = (U8)(rgb[0] * (1.f - alpha) + 10.f * alpha);
+                const U8 g = (U8)(rgb[1] * (1.f - alpha) + 18.f * alpha);
+                const U8 b = (U8)(rgb[2] * (1.f - alpha) + 28.f * alpha);
+                row[x] = SDL_MapRGB(out->format, r, g, b);
+            }
+        }
+        return out;
+    }
+
+    void drawSplashText(SDL_Surface* dst, const char* font, const std::string& text, int size, SDL_Color color, int center_y)
+    {
+        if (!sSplashFreeType)
+        {
+            return;
+        }
+        const std::string path = gDirUtilp->getAppRODataDir() + gDirUtilp->getDirDelimiter() + "fonts" + gDirUtilp->getDirDelimiter() + font;
+        FT_Face face = nullptr;
+        if (FT_New_Face(sSplashFreeType, path.c_str(), 0, &face))
+        {
+            return;
+        }
+        FT_Set_Pixel_Sizes(face, 0, size);
+        const LLWString wide = utf8str_to_wstring(text);
+
+        int width = 0;
+        for (llwchar c : wide)
+        {
+            if (!FT_Load_Char(face, c, FT_LOAD_DEFAULT))
+            {
+                width += face->glyph->advance.x >> 6;
+            }
+        }
+
+        int pen = (dst->w - width) / 2;
+        const int baseline = center_y + size / 3;
+        for (llwchar c : wide)
+        {
+            if (FT_Load_Char(face, c, FT_LOAD_RENDER))
+            {
+                continue;
+            }
+            const FT_Bitmap& bitmap = face->glyph->bitmap;
+            for (int y = 0; y < (int)bitmap.rows; ++y)
+            {
+                const int dy = baseline - face->glyph->bitmap_top + y;
+                if (dy < 0 || dy >= dst->h)
+                {
+                    continue;
+                }
+                U32* row = reinterpret_cast<U32*>(static_cast<U8*>(dst->pixels) + dy * dst->pitch);
+                for (int x = 0; x < (int)bitmap.width; ++x)
+                {
+                    const int dx = pen + face->glyph->bitmap_left + x;
+                    const int a = bitmap.buffer[y * bitmap.pitch + x];
+                    if (dx < 0 || dx >= dst->w || !a)
+                    {
+                        continue;
+                    }
+                    U8 r, g, b;
+                    SDL_GetRGB(row[dx], dst->format, &r, &g, &b);
+                    row[dx] = SDL_MapRGB(dst->format,
+                                         (U8)((color.r * a + r * (255 - a)) / 255),
+                                         (U8)((color.g * a + g * (255 - a)) / 255),
+                                         (U8)((color.b * a + b * (255 - a)) / 255));
+                }
+            }
+            pen += face->glyph->advance.x >> 6;
+        }
+        FT_Done_Face(face);
+    }
+
+    void paintSplash()
+    {
+        if (!sSplashWindow || !sSplashBackdrop)
+        {
+            return;
+        }
+        SDL_Surface* frame = SDL_ConvertSurface(sSplashBackdrop, sSplashBackdrop->format, 0);
+        if (!frame)
+        {
+            return;
+        }
+        const float k = llmin(1.8f, llmin((float)frame->w / SPLASH_WIDTH, (float)frame->h / SPLASH_HEIGHT));
+        const int mark_y = (int)(frame->h * 0.40f);
+        drawSplashText(frame, "DejaVuSans-Bold.ttf", "CRAFTSTORM", (int)(76 * k), { 236, 240, 241, 255 }, mark_y);
+        drawSplashText(frame, "DejaVuSans.ttf", "Craft-World Viewer", (int)(22 * k), { 93, 173, 226, 255 }, mark_y + (int)(78 * k));
+        drawSplashText(frame, "DejaVuSans.ttf", sSplashMessage, (int)(15 * k), { 236, 240, 241, 255 }, frame->h - (int)(30 * k));
+
+        // The compositor may not have mapped the window yet: pump, then copy the finished frame.
+        SDL_PumpEvents();
+        if (SDL_Surface* screen = SDL_GetWindowSurface(sSplashWindow))
+        {
+            SDL_BlitScaled(frame, nullptr, screen, nullptr);
+            SDL_UpdateWindowSurface(sSplashWindow);
+        }
+        SDL_PumpEvents();
+        SDL_FreeSurface(frame);
+    }
+}
+
 LLSplashScreenSDL::LLSplashScreenSDL()
 {
 }
@@ -2369,15 +2565,106 @@ LLSplashScreenSDL::~LLSplashScreenSDL()
 
 void LLSplashScreenSDL::showImpl()
 {
+    destroyStartupSplash(); // never two splash windows
+    if (gSavedSettings.getBOOL("SDL2IMEEnabled"))
+    {
+        SDL_SetHint(SDL_HINT_IME_INTERNAL_EDITING, "1"); // must be set before video starts, as in createContext
+    }
+    // A plain software surface, so the splash leaves the GL setup of the main window alone.
+    SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0)
+    {
+        LL_WARNS("Window") << "No startup splash: " << SDL_GetError() << LL_ENDL;
+        return;
+    }
+    sSplashWindow = SDL_CreateWindow("Craftstorm", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                     SPLASH_WIDTH, SPLASH_HEIGHT, SDL_WINDOW_BORDERLESS | SDL_WINDOW_SHOWN | SDL_WINDOW_ALWAYS_ON_TOP);
+    if (!sSplashWindow)
+    {
+        LL_WARNS("Window") << "No startup splash: " << SDL_GetError() << LL_ENDL;
+        return;
+    }
+    if (FT_Init_FreeType(&sSplashFreeType))
+    {
+        sSplashFreeType = nullptr;
+    }
+    sSplashBackdrop = composeSplashBackdrop(SPLASH_WIDTH, SPLASH_HEIGHT);
+    paintSplash();
+    SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, nullptr); // the splash has its surface; leave later windows alone
+    sSplashShownAt = SDL_GetTicks();
 }
 
 void LLSplashScreenSDL::updateImpl(const std::string& mesg)
 {
+    sSplashMessage = mesg;
+    paintSplash();
 }
 
 void LLSplashScreenSDL::hideImpl()
 {
+    // The main window opens within a second or so; without this the photo is gone before it can be seen.
+    if (sSplashWindow && !sSplashHeld)
+    {
+        sSplashHeld = true;
+        while (SDL_GetTicks() - sSplashShownAt < SPLASH_MINIMUM_MS)
+        {
+            SDL_RaiseWindow(sSplashWindow);
+            paintSplash();
+            SDL_Delay(100);
+        }
+
+        // Grow to the size of the main window, which stays hidden until the login page has drawn
+        // (ll_end_startup_backdrop); otherwise it shows black while the browser starts.
+        if (sHiddenMainWindow)
+        {
+            int width = 0, height = 0;
+            SDL_GetWindowSize(sHiddenMainWindow, &width, &height);
+            if (SDL_Surface* large = composeSplashBackdrop(width, height))
+            {
+                SDL_FreeSurface(sSplashBackdrop);
+                sSplashBackdrop = large;
+                SDL_SetWindowSize(sSplashWindow, width, height);
+                SDL_SetWindowPosition(sSplashWindow, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                SDL_SetWindowPosition(sHiddenMainWindow, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                for (int i = 0; i < 5; ++i)
+                {
+                    paintSplash();
+                    SDL_Delay(50);
+                }
+                sStartupBackdropUp = true;
+                return;
+            }
+        }
+    }
+    destroyStartupSplash();
 }
+
+static void destroyStartupSplash()
+{
+    sStartupBackdropUp = false;
+    if (sSplashBackdrop)
+    {
+        SDL_FreeSurface(sSplashBackdrop);
+        sSplashBackdrop = nullptr;
+    }
+    if (sSplashFreeType)
+    {
+        FT_Done_FreeType(sSplashFreeType);
+        sSplashFreeType = nullptr;
+    }
+    if (sSplashWindow)
+    {
+        SDL_DestroyWindow(sSplashWindow);
+        sSplashWindow = nullptr;
+    }
+    if (sHiddenMainWindow)
+    {
+        SDL_ShowWindow(sHiddenMainWindow);
+        SDL_RaiseWindow(sHiddenMainWindow);
+        sHiddenMainWindow = nullptr;
+    }
+}
+// </FS>
 
 S32 OSMessageBoxSDL(const std::string& text, const std::string& caption, U32 type)
 {

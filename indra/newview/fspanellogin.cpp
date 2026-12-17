@@ -884,6 +884,11 @@ void FSPanelLogin::setAlwaysRefresh(bool refresh)
 
 
 
+#if LL_LINUX
+void ll_end_startup_backdrop();          // llwindow/llwindowsdl2.cpp
+std::string ll_startup_backdrop_name();
+#endif
+
 #if LL_WINDOWS
 void ll_end_startup_backdrop();   // llwindow/llwindowwin32.cpp: lets the startup picture go
 #endif
@@ -894,8 +899,9 @@ void ll_end_startup_backdrop();   // llwindow/llwindowwin32.cpp: lets the startu
 static std::string sEventsPageUrl;
 static bool sEventsFetchStarted = false;
 static LLTimer sSplashShown;   // restarted when the splash is first put up
+static std::string sSplashPhoto;   // backdrop photo of this run, shared by the splash and the events page
 
-static std::string eventsPageHtml(const std::string& site_url, const std::string& page)
+static std::string eventsPageHtml(const std::string& site_url, const std::string& page, const std::string& photo_url)
 {
     const size_t cards = page.find("<div class='stats-container'>");
     if (cards == std::string::npos)
@@ -918,11 +924,22 @@ static std::string eventsPageHtml(const std::string& site_url, const std::string
     std::string root = site_url.substr(0, site_url.find("/pages/"));
     LLStringUtil::replaceString(body, "../../", root + "/");
 
+    // The splash photo stays behind the calendar, under a scrim.
+    const std::string backdrop = photo_url.empty() ? std::string()
+        : "html{min-height:100vh;background:linear-gradient(rgba(10,18,28,.35),rgba(10,18,28,.6)),"
+          "url(\"" + photo_url + "\") center/cover fixed #2c3e50}"
+          // The calendar is a narrow, see-through column, so the photo shows around it.
+          ".stats-container{background:transparent!important;box-shadow:none!important;max-width:640px!important}"
+          ".stats-card{background:rgba(255,255,255,.82)!important}";
+
     return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Next events</title><style>"
            "html,body{margin:0;background:#2c3e50;color:#ecf0f1;font-family:'Segoe UI',Arial,sans-serif}"
            "h1{margin:0;padding:14px 24px;font-size:22px;letter-spacing:.08em;text-transform:uppercase;"
-           "background:#34495e;border-bottom:3px solid #3498db}"
+           "background:rgba(52,73,94,.85);border-bottom:3px solid #3498db}"
            ".page{padding:0 24px 24px;max-width:1000px;margin:0 auto}"
+           // The login fields are drawn over the bottom of the page: the calendar scrolls above them.
+           "body{position:fixed;top:0;left:0;right:0;bottom:170px;overflow-y:auto;background:transparent!important}" +
+           backdrop +
            "</style></head><body><h1>Craft&#8209;World &middot; next events</h1><div class=\"page\">" +
            body + "</div></body></html>";
 }
@@ -941,7 +958,17 @@ static void fetchEventsPage()
         {
             const LLSD::Binary& raw = data[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS_RAW].asBinary();
             std::string page(raw.begin(), raw.end());
-            std::string html = eventsPageHtml(site_url, page);
+            std::string photo_url;
+            const std::string delim = gDirUtilp->getDirDelimiter();
+            const std::string photo = gDirUtilp->getDefaultSkinDir() + delim + "html" + delim + "en-us"
+                + delim + "splash" + delim + "bg" + delim + sSplashPhoto + ".jpg";
+            if (!sSplashPhoto.empty() && LLFile::isfile(photo))
+            {
+                photo_url = "file:///" + photo;
+                LLStringUtil::replaceChar(photo_url, '\\', '/');
+                LLStringUtil::replaceString(photo_url, " ", "%20");
+            }
+            std::string html = eventsPageHtml(site_url, page, photo_url);
             if (html.empty())
             {
                 LL_WARNS("AppInit") << "Events page has no event list; keeping the splash" << LL_ENDL;
@@ -1003,8 +1030,15 @@ void FSPanelLogin::loadLoginPage()
             static const char* const sSplashBackgrounds[] = {"skye", "fjord", "canyon", "waterfall", "himalaya", "coast", "valley", "storm", "space"};
             // Picked once per run: loadLoginPage() can be called again and a new
             // URL each time would reload the page (and swap the photo) needlessly.
+#if LL_LINUX
+            static const std::string sStartupName = ll_startup_backdrop_name();
+            static const std::string sSplashBackground = !sStartupName.empty()
+                ? sStartupName : std::string(sSplashBackgrounds[ll_rand(LL_ARRAY_SIZE(sSplashBackgrounds))]);
+#else
             static const char* const sSplashBackground = sSplashBackgrounds[ll_rand(LL_ARRAY_SIZE(sSplashBackgrounds))];
+#endif
             splash_url += std::string("?bg=") + sSplashBackground;
+            sSplashPhoto = sSplashBackground;
             LLMediaCtrl* splash_browser = sInstance->getChild<LLMediaCtrl>("login_html");
             // Once the events page is built it replaces the splash (and stays if this is called again).
             const std::string& target = sEventsPageUrl.empty() ? splash_url : sEventsPageUrl;
@@ -1015,6 +1049,9 @@ void FSPanelLogin::loadLoginPage()
                 {
                     sSplashShown.reset();
                 }
+#if LL_LINUX
+                splash_browser->addObserver(sInstance);
+#endif
                 splash_browser->navigateTo(target, HTTP_CONTENT_TEXT_HTML);
             }
             fetchEventsPage();
@@ -1116,6 +1153,13 @@ void FSPanelLogin::loadLoginPage()
 
 void FSPanelLogin::handleMediaEvent(LLPluginClassMedia* /*self*/, EMediaEvent event)
 {
+#if LL_LINUX
+    // <FS> Craftstorm: the page has loaded; give it a moment to draw, then drop the startup picture
+    if (event == MEDIA_EVENT_NAVIGATE_COMPLETE)
+    {
+        doAfterInterval([]() { ll_end_startup_backdrop(); }, 1.f);
+    }
+#endif
 }
 
 //---------------------------------------------------------------------------

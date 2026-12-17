@@ -10,7 +10,7 @@ import { createWorldAudio, DEFAULT_LEVELS } from './assets/world_audio.js';
 import { intersectObjectsAccelerated, queueGeometryBVH, cancelGeometryBVH, bvhBuildStats } from './assets/bvh.js';
 import { createGPUTimer } from './assets/gpu_timer.js';
 import { BenchRecorder, formatBenchSummary, BENCH_DEFAULT_SECONDS } from './assets/benchmark.js';
-import { spinStep, isSpinning } from './assets/object_spin.js';
+import { spinStep, isSpinning } from './assets/object_spin.js?v=2.6.8';
 import { texAnimFrame, isTexAnimActive, texAnimFaceIndices } from './assets/texture_anim.js';
 import { sampleJoint, blendRotations, blendPositions } from './assets/anim_clip.js';
 import { createAnimTarget, reconcileTracks, jointContributors, targetJoints } from './assets/anim_state.js';
@@ -42,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.7 (2026-12-17) - Fix parcel voice room race & parcel-boundary rejoin";
+const APP_BUILD = "v2.6.8 (2026-12-17) - Fix llTargetOmega spin axis order (parent/world frame)";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin

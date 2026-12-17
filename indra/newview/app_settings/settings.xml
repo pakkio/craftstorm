@@ -18802,13 +18802,13 @@ Change of this parameter will affect the layout of buttons in notification toast
     <key>CraftStormHighlightClickable</key>
     <map>
       <key>Comment</key>
-      <string>Always highlight clickable (touch-handler) objects</string>
+      <string>Outline clickable (touch-handler) objects. Off by default; toggle with Ctrl+Shift+K (View menu)</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
-      <integer>1</integer>
+      <integer>0</integer>
     </map>
     <key>scripttouchbeacon</key>
     <map>

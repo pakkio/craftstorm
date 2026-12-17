@@ -81,4 +81,12 @@
      max="1"
      min="0"
      translation_id="QP Color Under Cursor" />
+    <entries
+     control_name="CraftStormHighlightClickable"
+     control_type="4"
+     increment="0"
+     integer="0"
+     label="Outline Touchable (Ctrl+Shift+K)"
+     max="1"
+     min="0" />
 </quickprefs>

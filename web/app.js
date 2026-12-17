@@ -11591,6 +11591,11 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === 'KeyH') {
+    setClickableSilhouetteEnabled(!clickableSilhouetteEnabled, true);   // touchable highlight
+    e.preventDefault();
+    return;
+  }
   if (isTypingTarget(document.activeElement)) {
     if (e.code === 'Escape') {
       document.activeElement.blur();
@@ -12434,11 +12439,29 @@ function clearClickableSilhouette() {
   _currentSilhouettedMesh = null;
 }
 
-// Off: the cyan rim on clickable objects is not wanted; the frame around the view stays.
-const CLICKABLE_SILHOUETTE_ENABLED = false;
+// The cyan rim on touchable objects is hidden by default (the frame around the
+// view stays). Opt in with the "Highlight touchable objects" login checkbox, or
+// toggle live with Ctrl+H; the choice is kept in localStorage.
+const CLICKABLE_SILHOUETTE_KEY = 'craftstorm.touchSilhouette';
+let clickableSilhouetteEnabled = false;
+try { clickableSilhouetteEnabled = localStorage.getItem(CLICKABLE_SILHOUETTE_KEY) === 'on'; } catch {}
+const silhouetteBoxEl = document.getElementById('touch-silhouette');
+if (silhouetteBoxEl) {
+  silhouetteBoxEl.checked = clickableSilhouetteEnabled;
+  silhouetteBoxEl.addEventListener('change', () => setClickableSilhouetteEnabled(silhouetteBoxEl.checked));
+}
+function setClickableSilhouetteEnabled(on, announce) {
+  clickableSilhouetteEnabled = !!on;
+  try { localStorage.setItem(CLICKABLE_SILHOUETTE_KEY, on ? 'on' : 'off'); } catch {}
+  if (silhouetteBoxEl) silhouetteBoxEl.checked = clickableSilhouetteEnabled;
+  _currentSilhouettedMesh = null;               // force a rebuild on the next hover
+  clearClickableSilhouette();
+  if (on) updateClickableSilhouette(selectedLocalId);
+  if (announce) flashNotice(on ? 'Touchable highlight on (Ctrl+H)' : 'Touchable highlight off (Ctrl+H)');
+}
 
 function updateClickableSilhouette(localId) {
-  if (!CLICKABLE_SILHOUETTE_ENABLED) { clearClickableSilhouette(); return; }
+  if (!clickableSilhouetteEnabled) { clearClickableSilhouette(); return; }
   const st = localId != null ? objectState.get(localId) : null;
   const isClickable = isClickableObject(st, localId);
   const targetMesh = (isClickable && localId != null) ? objectMeshes.get(localId) : null;

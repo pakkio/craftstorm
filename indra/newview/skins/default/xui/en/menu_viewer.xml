@@ -477,6 +477,18 @@
 		</menu_item_check>   
 
 		<menu_item_check
+		 label="Outline Touchable Objects"
+		 name="CraftStormHighlightClickable"
+		 shortcut="control|shift|K">
+			<menu_item_check.on_check
+			 function="CheckControl"
+			 parameter="CraftStormHighlightClickable" />
+			<menu_item_check.on_click
+			 function="ToggleControl"
+			 parameter="CraftStormHighlightClickable" />
+		</menu_item_check>
+
+		<menu_item_check
 		 label="Camera Controls"
 		 name="Camera Controls"
 		 shortcut="control|K">

@@ -1375,6 +1375,15 @@
          top_pad="8"
          follows="left|top"
          height="16"
+         label="Outline touchable objects (Ctrl+Shift+K toggles)"
+         tool_tip="Draws a thin blue outline around objects with a touch handler. Also available in the View menu."
+         name="CraftStormHighlightClickable"
+         control_name="CraftStormHighlightClickable"
+         width="190"/>
+        <check_box
+         top_pad="8"
+         follows="left|top"
+         height="16"
          label="Highlight boundary of currently selected parcel"
          name="RenderParcelSelection"
          control_name="RenderParcelSelection"

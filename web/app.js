@@ -42,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.15 (2026-12-18) - Hover text in its llSetText colour, fixed screen size like Firestorm";
+const APP_BUILD = "v2.6.16 (2026-12-18) - Friends on Ctrl+F, nearby people on Ctrl+P, find and online filter";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -9624,11 +9624,15 @@ function handleBridgeMessage(msg) {
       if (DEBUG_LOG) console.log('[bridge avatar_tex]', msg);
       applyAvatarTextures(msg);
       break;
+    case 'friends':
+      setFriends(msg.friends);
+      break;
     case 'display_name': {
       if (!msg.avatarId) break;
       const label = (msg.displayName || msg.legacyName || '').trim();
       if (!label) break;
       displayNames.set(msg.avatarId, label);
+      if (friendsList.some((f) => f.id === msg.avatarId)) refreshFriends();
       if (msg.isSelf) { setSelfName(label); break; }
       // The tag is usually already up with the legacy name by the time the
       // capability answers, so rebuild it in place.
@@ -9863,6 +9867,7 @@ const avImInputEl = document.getElementById('av-im-input');
 const avImMicBtn = document.getElementById('av-im-mic');
 const avImSendBtn = document.getElementById('av-im-send');
 const tpToastEl = document.getElementById('tp-toast');
+const avFindEl = document.getElementById('av-find');
 const pendingTpOffers = new Map();     // lureId -> { lureId, from, fromId, message }
 const pendingTpRequests = new Map();   // fromId -> { fromId, from, message }
 const pendingVoiceCalls = new Map();   // sessionId -> { sessionId, from, fromId, channelUri, credentials }
@@ -10144,7 +10149,7 @@ function onIncomingTpOffer(msg) {
   if (!msg.lureId) return;
   const offer = { lureId: msg.lureId, from: msg.from || 'Someone', fromId: msg.fromId || '', message: msg.message || '' };
   pendingTpOffers.set(offer.lureId, offer);
-  addChatLine('System', `${offer.from} offered you a teleport${offer.message ? `: ${offer.message}` : ''} (open Ctrl+F or use Accept TP).`);
+  addChatLine('System', `${offer.from} offered you a teleport${offer.message ? `: ${offer.message}` : ''} (open Ctrl+P or use Accept TP).`);
   renderTpToast();
   refreshNearbyAvatars();
 }
@@ -10156,6 +10161,20 @@ function onIncomingTpRequest(msg) {
   addChatLine('System', `${req.from} requested a teleport to you${req.message ? `: ${req.message}` : ''}.`);
   renderTpToast();
   refreshNearbyAvatars();
+}
+
+// Find box shared by People (Ctrl+P) and Friends (Ctrl+F): rows are
+// filtered to names containing the text and the match is highlighted.
+function peopleFindQuery(el) {
+  return (el && el.value || '').trim().toLowerCase();
+}
+function highlightInto(el, text, q) {
+  el.replaceChildren();
+  const i = q ? text.toLowerCase().indexOf(q) : -1;
+  if (i < 0) { el.textContent = text; return; }
+  const m = document.createElement('mark');
+  m.textContent = text.slice(i, i + q.length);
+  el.append(text.slice(0, i), m, text.slice(i + q.length));
 }
 
 function refreshNearbyAvatars() {
@@ -10217,12 +10236,13 @@ function refreshNearbyAvatars() {
     avPendingEl.appendChild(card);
   }
 
-  const avs = listNearbyAvatars();
+  const avQ = peopleFindQuery(avFindEl);
+  const avs = listNearbyAvatars().filter((av) => !avQ || av.label.toLowerCase().includes(avQ));
   avListEl.replaceChildren();
   if (!avs.length) {
     const empty = document.createElement('div');
     empty.className = 'av-empty';
-    empty.textContent = 'No other avatars nearby.';
+    empty.textContent = avQ ? `Nobody nearby matches "${avQ}".` : 'No other avatars nearby.';
     avListEl.appendChild(empty);
     return;
   }
@@ -10233,7 +10253,7 @@ function refreshNearbyAvatars() {
     meta.className = 'av-meta';
     const nm = document.createElement('span');
     nm.className = 'av-name';
-    nm.textContent = av.label;
+    highlightInto(nm, av.label, avQ);
     nm.title = av.label;
     const ds = document.createElement('span');
     ds.className = 'av-dist';
@@ -10325,6 +10345,161 @@ if (avImSendBtn && avImInputEl) {
   });
 }
 if (avImMicBtn) avImMicBtn.addEventListener('click', startImDictation);
+if (avFindEl) avFindEl.addEventListener('input', () => refreshNearbyAvatars());
+
+// --------------------------------------------------------------------
+// Friends panel (Ctrl+F): buddy list from the login reply, online state from
+// the sim's Online/OfflineNotification, names from UUIDNameReply or display
+// names. Find box, highlight, "Online" filter (remembered per browser).
+// --------------------------------------------------------------------
+const friendsPanelEl = document.getElementById('friends-panel');
+const frListEl = document.getElementById('fr-list');
+const frFindEl = document.getElementById('fr-find');
+const frOnlineEl = document.getElementById('fr-online-only');
+const frCountEl = document.getElementById('fr-count');
+const frImBarEl = document.getElementById('fr-imbar');
+const frImInputEl = document.getElementById('fr-im-input');
+const frImSendBtn = document.getElementById('fr-im-send');
+const FR_ONLINE_KEY = 'craftstorm-friends-online-only';
+let friendsList = [];          // [{ id, name, online }]
+let friendsLoadedAt = 0;
+let friendImTarget = null;     // { fullId, label, isNPC: false }
+if (frOnlineEl) { try { frOnlineEl.checked = localStorage.getItem(FR_ONLINE_KEY) === '1'; } catch {} }
+
+// Friend entering / leaving the grid, in local chat: italic, green when
+// they come online, grey-orange when they leave.
+function addPresenceLine(name, online) {
+  if (!chatlog) return;
+  const div = document.createElement('div');
+  div.className = 'presence-line ' + (online ? 'presence-on' : 'presence-off');
+  div.textContent = `${name} ${online ? 'is online' : 'is offline'}.`;
+  chatlog.appendChild(div);
+  chatlog.scrollTop = chatlog.scrollHeight;
+}
+
+function friendLabel(f) {
+  return (displayNames.get(f.id) || f.name || '').trim() || `(${String(f.id).slice(0, 8)}…)`;
+}
+
+function setFriends(list) {
+  const prev = new Map(friendsList.map((f) => [f.id, !!f.online]));
+  const now = performance.now();
+  if (!friendsLoadedAt) friendsLoadedAt = now;
+  friendsList = Array.isArray(list) ? list.filter((f) => f && f.id) : [];
+  // Firestorm-style "X is online" notices, but not for the burst of
+  // notifications the sim sends right after login.
+  if (now - friendsLoadedAt > 10000) {
+    for (const f of friendsList) {
+      if (prev.has(f.id) && prev.get(f.id) !== !!f.online) {
+        addPresenceLine(friendLabel(f), !!f.online);
+      }
+    }
+  }
+  refreshFriends();
+}
+
+function refreshFriends() {
+  if (!frListEl) return;
+  const q = peopleFindQuery(frFindEl);
+  const onlineOnly = !!frOnlineEl?.checked;
+  const all = friendsList.map((f) => ({ ...f, label: friendLabel(f) }));
+  const onlineCount = all.filter((f) => f.online).length;
+  if (frCountEl) frCountEl.textContent = `${onlineCount}/${all.length} online`;
+  const rows = all
+    .filter((f) => (!onlineOnly || f.online) && (!q || f.label.toLowerCase().includes(q)))
+    .sort((x, y) => (Number(!!y.online) - Number(!!x.online)) || x.label.localeCompare(y.label));
+  frListEl.replaceChildren();
+  if (!rows.length) {
+    const empty = document.createElement('div');
+    empty.className = 'av-empty';
+    empty.textContent = !all.length ? (friendsLoadedAt ? 'No friends on this grid yet.' : 'Friends list not loaded yet (log in again).')
+      : q ? `No friend matches "${q}".` : 'No friends online.';
+    frListEl.appendChild(empty);
+    return;
+  }
+  for (const f of rows) {
+    const target = { fullId: f.id, label: f.label, isNPC: false };
+    const row = document.createElement('div');
+    row.className = 'av-row' + (f.online ? '' : ' offline');
+    const meta = document.createElement('div');
+    meta.className = 'av-meta';
+    const dot = document.createElement('span');
+    dot.className = 'fr-dot' + (f.online ? ' on' : '');
+    dot.title = f.online ? 'Online' : 'Offline';
+    const nm = document.createElement('span');
+    nm.className = 'av-name';
+    highlightInto(nm, f.label, q);
+    nm.title = f.label;
+    meta.append(dot, nm);
+    const acts = document.createElement('div');
+    acts.className = 'av-acts';
+    const imBtn = document.createElement('button');
+    imBtn.type = 'button'; imBtn.className = 'tbtn av-btn'; imBtn.textContent = 'IM';
+    imBtn.title = f.online ? `Send instant message to ${f.label}` : `Send an offline IM to ${f.label}`;
+    imBtn.addEventListener('click', () => {
+      friendImTarget = target;
+      if (!frImBarEl || !frImInputEl) return;
+      frImBarEl.classList.add('show');
+      frImInputEl.placeholder = `IM to ${f.label}…`;
+      frImInputEl.focus();
+    });
+    const sendTpBtn = document.createElement('button');
+    sendTpBtn.type = 'button'; sendTpBtn.className = 'tbtn av-btn'; sendTpBtn.textContent = 'Send TP';
+    sendTpBtn.title = `Offer teleport to ${f.label}`;
+    sendTpBtn.disabled = !f.online;
+    sendTpBtn.addEventListener('click', () => {
+      send({ type: 'tp_offer', targetId: f.id, message: 'Join me here!' });
+      const msg = `Teleport offer sent to ${f.label}.`;
+      addChatLine('System', msg);
+      flashNotice(msg);
+    });
+    const reqTpBtn = document.createElement('button');
+    reqTpBtn.type = 'button'; reqTpBtn.className = 'tbtn av-btn'; reqTpBtn.textContent = 'Req TP';
+    reqTpBtn.title = `Request teleport from ${f.label}`;
+    reqTpBtn.disabled = !f.online;
+    reqTpBtn.addEventListener('click', () => {
+      send({ type: 'tp_request', targetId: f.id, message: 'Can I teleport to you?' });
+      const msg = `Teleport request sent to ${f.label}.`;
+      addChatLine('System', msg);
+      flashNotice(msg);
+    });
+    acts.append(imBtn, sendTpBtn, reqTpBtn);
+    row.append(meta, acts);
+    frListEl.appendChild(row);
+  }
+}
+
+function togglePeopleWindow(id, findEl) {
+  const w = window.craftWindows;
+  if (!w) return;
+  w.toggle(id);
+  if (w.isOpen(id)) { if (findEl) { findEl.focus(); findEl.select(); } }
+  else if (findEl && document.activeElement === findEl) findEl.blur();
+}
+
+if (friendsPanelEl) friendsPanelEl.addEventListener('win-open', () => refreshFriends());
+if (frFindEl) frFindEl.addEventListener('input', () => refreshFriends());
+if (frOnlineEl) {
+  frOnlineEl.addEventListener('change', () => {
+    try { localStorage.setItem(FR_ONLINE_KEY, frOnlineEl.checked ? '1' : '0'); } catch {}
+    refreshFriends();
+  });
+}
+if (frImSendBtn && frImInputEl) {
+  const submitFriendIm = () => {
+    if (!friendImTarget) return;
+    const text = frImInputEl.value.trim();
+    if (!text) return;
+    sendImToTarget(friendImTarget, text);
+    frImInputEl.value = '';
+  };
+  frImSendBtn.addEventListener('click', submitFriendIm);
+  frImInputEl.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); submitFriendIm(); }
+    else if (e.key === 'Escape') { frImInputEl.blur(); }
+  });
+}
 
 // Resolve a person (avatar or NPC) to a UUID from streamed state: display
 // names first, then avatar first/last names. Returns {uuid, label, isNPC}.
@@ -11702,6 +11877,7 @@ document.getElementById('qb-voice-list')?.addEventListener('click', () => {
 document.getElementById('qb-map')?.addEventListener('click', () => window.craftMap?.toggle());
 document.getElementById('qb-tp')?.addEventListener('click', () => showTpPrompt());
 document.getElementById('qb-people')?.addEventListener('click', () => window.craftWindows?.toggle('nearby-av'));
+document.getElementById('qb-friends')?.addEventListener('click', () => window.craftWindows?.toggle('friends-panel'));
 document.getElementById('qb-rear')?.addEventListener('click', () => {
   resetCameraView();
   camPad.yaw = 0;
@@ -12745,10 +12921,13 @@ window.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.code === 'KeyF' && !e.repeat) {
+  // As in Firestorm: Ctrl+F friends, Ctrl+P nearby people (instead of the
+  // browser's find / print). Both open with the find box focused.
+  if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && (e.code === 'KeyF' || e.code === 'KeyP') && !e.repeat) {
     if (loggedIn) {
       if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
-      window.craftWindows?.toggle('nearby-av');   // People: nearby avatars (TP/IM/Voice/See)
+      if (e.code === 'KeyF') togglePeopleWindow('friends-panel', frFindEl);
+      else togglePeopleWindow('nearby-av', avFindEl);
       e.preventDefault();
       return;
     }

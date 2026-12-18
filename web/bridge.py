@@ -353,6 +353,66 @@ def _text_color(raw):
     return [raw[0], raw[1], raw[2], round((255 - raw[3]) / 255.0, 3)]
 
 
+def _parse_buddy_list(raw):
+    """Login reply "buddy-list" (array of {buddy_id, buddy_rights_has,
+    buddy_rights_given}) -> {uuid: {"name": "", "online": False, ...}}."""
+    out = {}
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        bid = str(item.get("buddy_id") or "").strip().lower()
+        if not bid:
+            continue
+        def _int(v):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return 0
+        out[bid] = {"name": "", "online": False,
+                    "rightsHas": _int(item.get("buddy_rights_has")),
+                    "rightsGiven": _int(item.get("buddy_rights_given"))}
+    return out
+
+
+def _parse_agent_block_list(data, pos):
+    """Online/OfflineNotification body: U8 count, then that many UUIDs."""
+    out = []
+    if pos >= len(data):
+        return out
+    n = data[pos]
+    pos += 1
+    for _ in range(n):
+        if pos + 16 > len(data):
+            break
+        out.append(bytes_to_uuid(bytes(data[pos:pos + 16])))
+        pos += 16
+    return out
+
+
+def _parse_uuid_name_reply(data, pos):
+    """UUIDNameReply body: U8 count, then {ID, FirstName(var1), LastName(var1)}."""
+    out = []
+    if pos >= len(data):
+        return out
+    n = data[pos]
+    pos += 1
+    for _ in range(n):
+        if pos + 16 > len(data):
+            break
+        aid = bytes_to_uuid(bytes(data[pos:pos + 16]))
+        pos += 16
+        parts = []
+        for _k in range(2):
+            if pos >= len(data):
+                return out
+            ln = data[pos]
+            pos += 1
+            parts.append(bytes(data[pos:pos + ln]).rstrip(b"\x00").decode("utf-8", "replace").strip())
+            pos += ln
+        out.append((aid, " ".join(p for p in parts if p)))
+    return out
+
+
 def _login_credential(passwd):
     """What a viewer keeps to log in again without the password: "$1$" + the
     MD5 of the password, the form Firestorm saves and every OpenSim login
@@ -645,6 +705,11 @@ MSG = {
     "AgentUpdate": (FREQ_HIGH, 4),
     "ChatFromViewer": (FREQ_LOW, 80),
     "ChatFromSimulator": (FREQ_LOW, 139),
+    # Friends list: names and online state (message_template.msg).
+    "UUIDNameRequest": (FREQ_LOW, 235),
+    "UUIDNameReply": (FREQ_LOW, 236),
+    "OnlineNotification": (FREQ_LOW, 322),
+    "OfflineNotification": (FREQ_LOW, 323),
     "LoadURL": (FREQ_LOW, 194),           # llLoadURL from a script (e.g. after a touch)
     "ScriptDialog": (FREQ_LOW, 190),      # llDialog / llTextBox
     "ScriptDialogReply": (FREQ_LOW, 191),
@@ -1246,6 +1311,7 @@ class Session:
         self.inventory_root = None
         self.inv_items = {}      # item_id -> full LLSD item, needed to rez/wear it
         self.display_names = {}            # agent uuid -> display name
+        self.friends = {}                  # buddy uuid -> {name, online, rights}
         self._pending_display_names = set()
         self._display_name_task = None
         # Session-owned background tasks (capability proxies). A slow voice
@@ -1335,7 +1401,7 @@ class Session:
 <member><name>version</name><value>0.1</value></member>
 <member><name>platform</name><value>Web</value></member>
 <member><name>mac</name><value>00:00:00:00:00:00</value></member>
-<member><name>options</name><value><array><data><value><string>inventory-root</string></value></data></array></value></member>
+<member><name>options</name><value><array><data><value><string>inventory-root</string></value><value><string>buddy-list</string></value></data></array></value></member>
 </struct></value></param></params>
 </methodCall>"""
         login_uri = _resolve_grid_uri(login_uri)
@@ -1401,6 +1467,7 @@ class Session:
             self.inventory_root = roots[0].get("folder_id") if roots else None
         except Exception:
             self.inventory_root = None
+        self.friends = _parse_buddy_list(result.get("buddy-list"))
         self._grid_key = _map_grid_key(login_uri)
         _map_grids.add(self._grid_key)
         if isinstance(start, str) and start.startswith("uri:"):
@@ -1467,6 +1534,15 @@ class Session:
         self._recv_task = asyncio.ensure_future(self._recv_loop())
         await self._handshake()
         self._send_task = asyncio.ensure_future(self._agent_update_loop())
+        # Friends: the login reply only carries ids. Names come from
+        # UUIDNameReply (and display names), online state from the sim's
+        # OnlineNotification / OfflineNotification once we are in the region.
+        _log(f"friends: {len(self.friends)} in buddy list")
+        self._push_friends()
+        if self.friends:
+            asyncio.ensure_future(self.request_friend_names())
+            for fid in self.friends:
+                self.queue_display_name(fid)
         self._visibility_task = asyncio.ensure_future(self._visibility_loop())
 
         seed_cap = result.get("seed_capability")
@@ -2592,6 +2668,39 @@ class Session:
             "message": mtxt,
         }))
 
+    # ---------------- friends ----------------
+    def _push_friends(self):
+        friends = [{"id": fid, "name": f.get("name") or "", "online": bool(f.get("online"))}
+                   for fid, f in self.friends.items()]
+        asyncio.ensure_future(self.to_browser({"type": "friends", "friends": friends}))
+
+    def _handle_friend_presence(self, data, pos, online):
+        changed = False
+        for fid in _parse_agent_block_list(data, pos):
+            f = self.friends.get(fid)
+            if f is not None and f.get("online") != online:
+                f["online"] = online
+                changed = True
+        if changed:
+            self._push_friends()
+
+    def _handle_uuid_name_reply(self, data, pos):
+        changed = False
+        for aid, name in _parse_uuid_name_reply(data, pos):
+            f = self.friends.get(aid)
+            if f is not None and name and f.get("name") != name:
+                f["name"] = name
+                changed = True
+        if changed:
+            self._push_friends()
+
+    async def request_friend_names(self):
+        ids = list(self.friends)
+        for i in range(0, len(ids), 50):
+            batch = ids[i:i + 50]
+            body = bytes([len(batch)]) + b"".join(uuid_to_bytes(x) for x in batch)
+            await self.send("UUIDNameRequest", body, reliable=True)
+
     async def send_agent_update(self):
         import math
         yaw = self.yaw
@@ -3050,6 +3159,10 @@ class Session:
                 asyncio.ensure_future(self.send("CompletePingCheck", bytes([ping_id])))
             elif name == "ChatFromSimulator":
                 self._handle_chat(data, pos)
+            elif name in ("OnlineNotification", "OfflineNotification"):
+                self._handle_friend_presence(data, pos, name == "OnlineNotification")
+            elif name == "UUIDNameReply":
+                self._handle_uuid_name_reply(data, pos)
             elif name == "LoadURL":
                 self._handle_load_url(data, pos)
             elif name == "ScriptDialog":

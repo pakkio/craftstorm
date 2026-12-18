@@ -82,7 +82,7 @@ function init() {
     for (const w of wins) {
       const r = w.el.style;
       out[w.def.id] = {
-        open: w.open,
+        open: w.def.kind === 'self' ? undefined : w.open,
         x: r.left ? parseFloat(r.left) : undefined,
         y: r.top ? parseFloat(r.top) : undefined,
         w: r.width ? parseFloat(r.width) : undefined,
@@ -110,6 +110,7 @@ function init() {
     el.style.top = `${y}px`;
     el.style.right = 'auto';
     el.style.bottom = 'auto';
+    if (el.classList.contains('win-self')) el.style.transform = 'none';
   }
 
   // Stacking: one list, last = front. Every raise renumbers the windows from
@@ -167,7 +168,11 @@ function init() {
     const r = w.el.getBoundingClientRect();
     const dx = e.clientX - r.left, dy = e.clientY - r.top;
     // The resize corner wins even over a child sitting under it.
-    if (w.def.kind === 'bar' && dx >= r.width - RESIZE && dy >= r.height - RESIZE) return 'resize';
+    if ((w.def.kind === 'bar' || w.def.kind === 'self') && dx >= r.width - RESIZE && dy >= r.height - RESIZE) return 'resize';
+    if (w.def.kind === 'self') {
+      if (!w.handle || !w.handle.contains(e.target)) return null;
+      return e.target.closest('button, input, select, textarea, a') ? null : 'drag';
+    }
     if (e.target !== w.el) return null;   // a child (button, input, text) got it
     if (w.def.kind === 'bar') {
       if (dy > BAR_H) return null;
@@ -256,6 +261,21 @@ function init() {
     // True while a window owns the keyboard (see setFocus).
     hasFocus() { if (focused && !focused.open) setFocus(null); return !!focused; },
     blur() { setFocus(null); },
+    raise(el) { if (wins.some((x) => x.el === el)) raise(el); },
+    // A panel that shows/hides itself (the map): it gets dragging by `handle`,
+    // the resize corner, focus and z-order, and its position/size are kept.
+    adopt(el, { title = el.id, handle = null } = {}) {
+      if (!el || wins.some((x) => x.el === el)) return;
+      const w = { def: { id: el.id, title, kind: 'self', dock: false }, el, btn: null, handle };
+      Object.defineProperty(w, 'open', { get: () => el.isConnected && getComputedStyle(el).display !== 'none' });
+      wins.push(w);
+      el.classList.add('win', 'win-self');
+      const saved = load()[el.id] || {};
+      if (Number.isFinite(saved.x) && Number.isFinite(saved.y)) place(el, saved.x, saved.y);
+      if (Number.isFinite(saved.w) && Number.isFinite(saved.h)) size(el, saved.w, saved.h);
+      el.addEventListener('pointerdown', (e) => onDown(e, w));
+      raise(el);
+    },
   };
   // Opening from the dock fires the same event.
   for (const w of wins) w.btn?.addEventListener('click', () => { if (w.open) w.el.dispatchEvent(new CustomEvent('win-open')); });

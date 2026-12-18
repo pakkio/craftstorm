@@ -201,6 +201,7 @@ function open() {
   const lg = loginGrid();
   if (lg) gridBox.value = lg;
   root.style.display = 'flex';
+  window.craftWindows?.raise?.(root);
   findBox.focus();
   findBox.select();
   browse();
@@ -216,7 +217,7 @@ function build() {
     'max-height:82vh;flex-direction:column;gap:6px;padding:10px;z-index:60;background:#0e1418ee;color:#ddd;' +
     'border:1px solid #354;border-radius:8px;font:13px sans-serif;';
   const head = el('div', null, 'Map — current grid (Ctrl+M, M or Esc closes)');
-  head.style.cssText = 'font-weight:bold;display:flex;justify-content:space-between;';
+  head.style.cssText = 'font-weight:bold;display:flex;justify-content:space-between;cursor:grab;user-select:none;';
   const x = el('button', 'tbtn', '✕'); x.addEventListener('click', close); head.appendChild(x);
 
   const inputCss = 'width:100%;box-sizing:border-box;padding:6px;border-radius:6px;border:1px solid #354;background:#0a1014;color:#eee;';
@@ -282,6 +283,10 @@ function init() {
     setStatus(`${nearby.size} region(s) — click a spot on a picture to land there.`);
   });
   window.craftMap = { open, close, toggle };
+  // Join the window system (ui/windows.js): drag by the title, resize corner,
+  // focus and z-order like the other windows.
+  const adopt = () => window.craftWindows?.adopt?.(root, { title: 'Map', handle: root.firstChild });
+  if (window.craftWindows) adopt(); else window.addEventListener('load', adopt, { once: true });
   document.getElementById('map-btn')?.addEventListener('click', toggle);
 }
 

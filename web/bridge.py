@@ -1752,6 +1752,8 @@ class Session:
                             self._note_object_media(o)
                 if self.sim_features_url:
                     asyncio.ensure_future(self._send_sim_features(self.sim_features_url))
+                if self.update_appearance_url:
+                    asyncio.ensure_future(self._request_server_bake())
                 if self.event_queue_url and not getattr(self, "_eq_task", None):
                     self._eq_task = asyncio.ensure_future(self._event_queue_loop())
                 _log(f"appearance caps: UpdateAvatarAppearance={bool(self.update_appearance_url)} "
@@ -1905,6 +1907,25 @@ class Session:
         status = resp.status
         conn.close()
         return status, payload
+
+    async def _request_server_bake(self, delay=3.0):
+        """Ask the sim to bake our outfit (Server-Side Baking), as an SSB
+        viewer does after login. The browser never composites or uploads
+        bakes, so without this the account keeps whatever its last real
+        viewer left behind -- or the default "not baked" texture, which is
+        what a web-only account showed on its face. cof_version 0 skips the
+        sim's outfit-version check: we don't track the outfit folder."""
+        await asyncio.sleep(delay)
+        url = self.update_appearance_url
+        if not url or not self.alive:
+            return
+        try:
+            loop = asyncio.get_event_loop()
+            status, payload = await loop.run_in_executor(
+                None, self._cap_post_blocking, url, llsd.format_xml({"cof_version": 0}))
+            _log(f"server bake requested: HTTP {status} {payload[:80]!r}")
+        except Exception as e:
+            _log(f"server bake request failed: {e!r}")
 
     async def send_physics_shape(self, full_id):
         """Tell the browser one object's physics shape type (0 prim, 1 none,

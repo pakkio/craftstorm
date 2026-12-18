@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.3 (2026-12-18) - Linden grass on the ground like Firestorm";
+const APP_BUILD = "v2.7.4 (2026-12-18) - Name tags with group title, closer to the head";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -3528,7 +3528,10 @@ function makeLabelSprite(text, opts = {}) {
   const lineH = Math.round(fontPx * 1.25);
 
   _labelMeasureCtx.font = font;
-  const lines = wrapLabelLines(_labelMeasureCtx, text, opts.wrapPx || LABEL_WRAP_PX);
+  // opts.head: extra lines drawn above the text in opts.headColor (an avatar's
+  // group title over its name, as Firestorm's name tags do).
+  const headLines = opts.head ? wrapLabelLines(_labelMeasureCtx, opts.head, opts.wrapPx || LABEL_WRAP_PX) : [];
+  const lines = headLines.concat(wrapLabelLines(_labelMeasureCtx, text, opts.wrapPx || LABEL_WRAP_PX));
   let textW = 0;
   for (const l of lines) textW = Math.max(textW, _labelMeasureCtx.measureText(l).width);
 
@@ -3567,10 +3570,11 @@ function makeLabelSprite(text, opts = {}) {
   ctx.lineWidth = Math.max(2, fontPx * 0.17);
   ctx.strokeStyle = 'rgba(0,0,0,0.85)';
   let y = padY + lineH / 2;
-  for (const l of lines) {
+  for (let li = 0; li < lines.length; li++) {
+    const l = lines[li];
     if (l) {
       ctx.strokeText(l, baseW / 2, y);
-      ctx.fillStyle = opts.color || '#ffffff';
+      ctx.fillStyle = li < headLines.length ? (opts.headColor || '#ffd27f') : (opts.color || '#ffffff');
       ctx.fillText(l, baseW / 2, y);
     }
     y += lineH;
@@ -3617,8 +3621,14 @@ function updateLabelScale(sprite, dist /*, maxGrowth: unused, kept for callers *
   sprite.scale.set(base.x * k / px, base.y * k / py, 1);
 }
 
-function makeNameSprite(text) {
-  return makeLabelSprite(text, { fontPx: 26, wrapPx: 360 });
+// Avatar tags sit on their bottom edge (center y 0) just above the head, so a
+// second line (the group title) grows upwards instead of into the face.
+const NAME_TAG_LIFT = 0.28;          // metres above eye height
+const GROUP_TITLE_COLOR = '#ffd27f';
+function makeNameSprite(text, title = '') {
+  const s = makeLabelSprite(text, { fontPx: 26, wrapPx: 360, head: title || '', headColor: GROUP_TITLE_COLOR });
+  s.center.set(0.5, 0);
+  return s;
 }
 // The grid hands pooled guests an auto-generated identity ("Guest User7",
 // display name "Guest User") and reports is_display_name_default = false for
@@ -3638,11 +3648,15 @@ function selfTagLabel(name) {
 
 let selfNameSprite = makeNameSprite(RENAME_HINT);
 scene.add(selfNameSprite);
-function setSelfName(name) {
+let selfTagName = RENAME_HINT, selfTagTitle = '';
+function setSelfName(name, title = selfTagTitle) {
+  const label = selfTagLabel(name);
+  if (label === selfTagName && (title || '') === selfTagTitle && selfNameSprite) return;
+  selfTagName = label; selfTagTitle = title || '';
   scene.remove(selfNameSprite);
   selfNameSprite.material.map.dispose();
   selfNameSprite.material.dispose();
-  selfNameSprite = makeNameSprite(selfTagLabel(name));
+  selfNameSprite = makeNameSprite(label, selfTagTitle);
   scene.add(selfNameSprite);
 }
 
@@ -8199,11 +8213,15 @@ function upsertObject(msg) {
     const legacy = `${msg.firstName || ''} ${msg.lastName || ''}`.trim();
     const name = displayNames.get(msg.fullId) || legacy;
     const existing = avatarNameSprites.get(msg.localId);
-    if (!existing || existing.name !== name) {
+    const groupTitle = typeof msg.title === 'string' ? msg.title
+      : (existing?.title ?? objectState.get(msg.localId)?.title ?? '');
+    if (msg.isSelf) {
+      setSelfName(name, groupTitle);
+    } else if (!existing || existing.name !== name || existing.title !== groupTitle) {
       if (existing) { scene.remove(existing.sprite); existing.sprite.material.map.dispose(); existing.sprite.material.dispose(); }
-      const sprite = makeNameSprite(name);
+      const sprite = makeNameSprite(name, groupTitle);
       scene.add(sprite);
-      avatarNameSprites.set(msg.localId, { sprite, name });
+      avatarNameSprites.set(msg.localId, { sprite, name, title: groupTitle });
     }
   }
 
@@ -8216,7 +8234,7 @@ function upsertObject(msg) {
   const name = msg.name || prev?.name || cachedProp?.name || null;
   const desc = msg.desc || prev?.desc || cachedProp?.desc || null;
   const text = msg.text || prev?.text || null;
-  const title = msg.title || prev?.title || null;
+  const title = (isAvatar && typeof msg.title === 'string') ? msg.title : (msg.title || prev?.title || null);
   const firstName = msg.firstName || prev?.firstName || null;
   const lastName = msg.lastName || prev?.lastName || null;
   objectState.set(msg.localId, {
@@ -9857,10 +9875,11 @@ function handleBridgeMessage(msg) {
         if (!st.isAvatar || st.fullId !== msg.avatarId) continue;
         const existing = avatarNameSprites.get(lid);
         if (existing && existing.name === label) continue;
+        const groupTitle = existing?.title ?? st.title ?? '';
         if (existing) { scene.remove(existing.sprite); existing.sprite.material.map.dispose(); existing.sprite.material.dispose(); }
-        const sprite = makeNameSprite(label);
+        const sprite = makeNameSprite(label, groupTitle);
         scene.add(sprite);
-        avatarNameSprites.set(lid, { sprite, name: label });
+        avatarNameSprites.set(lid, { sprite, name: label, title: groupTitle });
       }
       break;
     }
@@ -16033,7 +16052,7 @@ function animate(rafStamp, xrFrame) {
       HEIGHT_REC.sample([performance.now(), selfDisplayPos.y, playerPos.y, haveServerPos ? serverPlayerPos.y : null,
         coll.floorY ?? null, groundY, coll.floorLid ?? null, isMoving ? 1 : 0, playerPos.x, playerPos.z]);
     }
-    selfNameSprite.position.set(selfDisplayPos.x, selfDisplayPos.y + EYE_HEIGHT + 0.55, selfDisplayPos.z);
+    selfNameSprite.position.set(selfDisplayPos.x, selfDisplayPos.y + EYE_HEIGHT + NAME_TAG_LIFT, selfDisplayPos.z);
     updateLabelScale(selfNameSprite, selfNameSprite.position.distanceTo(camera.position));
     if (selfAvatarMesh.userData.ready) {
       const mode = flying ? 'fly' : (isMoving ? (selfRunning ? 'run' : 'walk') : 'idle');
@@ -16174,7 +16193,7 @@ function animate(rafStamp, xrFrame) {
       // Above the shed/LOD `continue`s below: a tag that stops following its
       // avatar because posing was shed is worse than a stale walk cycle.
       if (ns) {
-        ns.sprite.position.set(mesh.position.x, mesh.position.y + EYE_HEIGHT + 0.55, mesh.position.z);
+        ns.sprite.position.set(mesh.position.x, mesh.position.y + EYE_HEIGHT + NAME_TAG_LIFT, mesh.position.z);
         updateLabelScale(ns.sprite, ns.sprite.position.distanceTo(camera.position));
       }
       // Shed throttles other-avatar posing to every 12th frame (far ones at

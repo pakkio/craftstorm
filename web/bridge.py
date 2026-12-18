@@ -5272,6 +5272,8 @@ class Session:
                     if first or last:
                         obj["firstName"] = first
                         obj["lastName"] = last
+                    # Active group title ("" once the avatar hides it).
+                    obj["title"] = nvs.get("Title") or ""
                 else:
                     if nvs.get("Title"): obj["title"] = nvs["Title"]
                     if nvs.get("AttachName"): obj["name"] = nvs["AttachName"]

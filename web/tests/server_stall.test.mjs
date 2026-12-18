@@ -44,3 +44,29 @@ test('standing still never stalls', () => {
   for (let t = 0; t < 10000; t += DT) assert.equal(stepServerStall(st, at(0), player, false, t), false);
   assert.equal(player.x, 5);
 });
+
+test('late position reports are lag, not a wall: no clamp', () => {
+  const st = createServerStall(), player = at(0);
+  // The sim reported x=0 once, then nothing for 3 s while we walked on.
+  let began = 0;
+  for (let i = 0; i < 30; i++) {
+    const t = i * DT;
+    player.x += SPEED * DT / 1000;
+    if (stepServerStall(st, at(0), player, true, t, 1)) began++;
+  }
+  assert.equal(began, 0);
+  assert.ok(Math.abs(player.x - SPEED * 3) < 1e-6);
+});
+
+test('reports that keep coming from the same place are a wall: clamp', () => {
+  const st = createServerStall(), player = at(0);
+  let began = 0, seq = 0;
+  for (let i = 0; i < 40; i++) {
+    const t = i * DT;
+    if (i % 2 === 0) seq++;            // a report every 200 ms, never moving
+    player.x += SPEED * DT / 1000;
+    if (stepServerStall(st, at(0), player, true, t, seq)) began++;
+  }
+  assert.equal(began, 1);
+  assert.ok(player.x <= STALL_LEAD + 1e-9);
+});

@@ -27,7 +27,7 @@ import { sculptGridPositions, computeIndexedNormals, boundingSphereOfPositions }
 import { buildVolumePositions, finishVolumePositions, estimateVolumeTris } from './assets/volume_build.js';
 import { bindShapeRootQuaternion } from './assets/anim_root.js';
 import { createFlySpeedEstimator, observeFlySample, resetFlySpeed } from './assets/fly_speed.js';
-import { createServerStall, stepServerStall } from './assets/server_stall.js';
+import { createServerStall, stepServerStall } from './assets/server_stall.js?v=2.6.19';
 import { restFromBind } from './assets/anim_rest.js';
 import { slAffineToThree } from './assets/anim_frame.js';
 import { pbrFaces, pbrSignature, resolvePbr, isIdentityTransform, khrUvMatrix, fillSkyEquirect,
@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.18 (2026-12-18) - Ctrl+H history, group notices, clickable links";
+const APP_BUILD = "v2.6.19 (2026-12-18) - no pushback when sim position reports are late";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -1203,6 +1203,7 @@ let lastBlockLid = null, lastBlockDirX = 0, lastBlockDirZ = 0;
 // standing. Written by the animate loop.
 let moveDirX = 0, moveDirZ = 0, moveSpeedNow = 0, lastMoveT = 0, lastFlyVertT = 0, flyVertSpeedNow = 0;
 const serverStall = createServerStall();
+let serverPosSeq = 0;   // one per self_pos report, for serverStall
 // Objects the sim does not collide with (physics shape "None") must not stop us
 // here either. Asked once per object, only for one that has just blocked us.
 const physicsShapeAsked = new Map();   // fullId -> localId
@@ -9527,6 +9528,7 @@ function handleBridgeMessage(msg) {
       sampleFlySpeed(p);
       sampleRunSpeed(p);
       serverPlayerPos.copy(p);
+      serverPosSeq++;
       haveServerPos = true;
       if (customStartPos) {
         playerPos.copy(customStartPos);
@@ -15646,7 +15648,7 @@ function animate(rafStamp, xrFrame) {
     // The sim is holding us against something we walk through: stop here
     // rather than walk on and be pulled back (assets/server_stall.js).
     if (haveServerPos && !selfSitting &&
-        stepServerStall(serverStall, serverPlayerPos, playerPos, isMoving, performance.now())) {
+        stepServerStall(serverStall, serverPlayerPos, playerPos, isMoving, performance.now(), serverPosSeq)) {
       send({ type: 'diag', text: JSON.stringify({ serverStall: serverPlayerPos.toArray().map(n => +n.toFixed(1)) }) });
     }
     if (_inputLagT0 && coll.move.lengthSq() > 0) {

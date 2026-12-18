@@ -42,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.12 (2026-12-18) - Saved accounts on the login page (one-click login)";
+const APP_BUILD = "v2.6.13 (2026-12-18) - Log out button; saved accounts on the login page";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -10517,6 +10517,17 @@ function renderSavedAccounts() {
   }
 }
 queueMicrotask(renderSavedAccounts);
+
+// Log out: closing the socket is a logout for the bridge (it sends the sim a
+// LogoutRequest). Drop the login first so no auto-reconnect starts, then
+// reload for a clean page with the login form and the saved-account pills.
+document.getElementById('hud-logout-btn')?.addEventListener('click', () => {
+  lastLoginRequest = null;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  loggedIn = false;
+  try { bridge.close(); } catch {}
+  setTimeout(() => location.reload(), 300);
+});
 
 // Remember-last-location (opt-in): while logged in, the sim's own position
 // for us is saved every few seconds; with the checkbox on, the next login

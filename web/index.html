@@ -381,6 +381,8 @@
   }
   #login .grid-chip:hover { color: var(--text); background: rgba(74, 168, 255, .18); border-color: rgba(74, 168, 255, .45); filter: none; }
   #login .grid-chip.on { background: var(--accent-strong); border-color: var(--accent); color: #fff; }
+  #hud-logout-btn { background: rgba(210, 60, 60, .75); border-color: rgba(240, 110, 110, .8); color: #fff; font-weight: 600; }
+  #hud-logout-btn:hover { background: rgba(230, 70, 70, .95); }
   .saved-accounts:empty { display: none; }
   .saved-accounts { margin: 0 0 10px; }
   .account-pill { display: inline-flex; align-items: center; }
@@ -640,6 +642,7 @@
     <button id="hud-help-btn" class="tbtn hud-mini" type="button" title="Controls & shortcuts (H)">?</button>
     <button id="hud-tut-btn" class="tbtn hud-mini" type="button" title="Tutorial (/tut, Alt+U)">Tut</button>
     <button id="hud-more-btn" class="tbtn hud-mini" type="button" title="Resolution, Detail & technical stats">⚙</button>
+    <button id="hud-logout-btn" class="tbtn hud-mini" type="button" title="Log out and go back to the login page">Log out</button>
   </div>
   <div class="hud-row">
     <div id="hud-draw">
@@ -870,6 +873,6 @@
   <script type="module" src="ui/inventory.js?v=2.4.2"></script>
   <script type="module" src="ui/editor.js?v=2.4.2"></script>
   <script type="module" src="ui/map.js?v=7"></script>
-  <script type="module" src="app.js?v=2.6.12"></script>
+  <script type="module" src="app.js?v=2.6.13"></script>
 </body>
 </html>

@@ -1,3 +1,5 @@
+import { linkify } from './linkify.js?v=2.6.18';
+
 export function createImPanel({ document, nearestAvatarDistance, onReply }) {
   let toastTimer = null;
   let hasContent = false;
@@ -69,7 +71,7 @@ export function createImPanel({ document, nearestAvatarDistance, onReply }) {
         const to = document.createElement('span');
         to.className = 'im-out';
         to.textContent = `To ${targetLabel}: `;
-        div.append(to, document.createTextNode(text));
+        div.append(to, linkify(text, document));
       } else {
         const who = document.createElement('span');
         who.className = 'im-name';
@@ -80,7 +82,7 @@ export function createImPanel({ document, nearestAvatarDistance, onReply }) {
           who.style.cursor = 'pointer';
           who.addEventListener('click', () => { setReplyTarget(sender); replyInput?.focus(); });
         }
-        div.append(who, document.createTextNode(text));
+        div.append(who, linkify(text, document));
       }
       if (replyBar && replyBar.parentNode === log) log.insertBefore(div, replyBar);
       else log.appendChild(div);

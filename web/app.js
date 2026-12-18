@@ -18,7 +18,8 @@ import { BridgeClient } from './runtime/bridge_client.js';
 import { VoiceClient } from './voice/voice_client.js?v=2.6.7';
 import { parseChatCommand } from './input/chat_commands.js';
 import { createTouchControls, wantsTouchUI, LOOK_RATE } from './input/touch_controls.js';
-import { createImPanel } from './ui/im_panel.js?v=2.6.17';
+import { createImPanel } from './ui/im_panel.js?v=2.6.18';
+import { linkify } from './ui/linkify.js?v=2.6.18';
 import { createScriptDialogs } from './ui/script_dialogs.js';
 import { createObjectRegistry } from './scene/object_registry.js';
 import { sculptGridResolution } from './assets/sculpt_grid.js';
@@ -42,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.17 (2026-12-18) - Reply box in the IM panel";
+const APP_BUILD = "v2.6.18 (2026-12-18) - Ctrl+H history, group notices, clickable links";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -9813,6 +9814,9 @@ function handleBridgeMessage(msg) {
       }
       break;
     }
+    case 'group_notice':
+      addGroupNotice(msg);
+      break;
     case 'tp_offer': {
       onIncomingTpOffer(msg);
       break;
@@ -9853,7 +9857,10 @@ const imPanel = createImPanel({ document, nearestAvatarDistance: nearestAvDist,
 // (see case 'im'). /im answers inside the session when one is known.
 const imSessions = new Map();
 function refreshImPanel() { imPanel.refresh(); }
-function addImLine(from, text, outgoing, targetLabel) { imPanel.addLine(from, text, outgoing, targetLabel); }
+function addImLine(from, text, outgoing, targetLabel) {
+  imPanel.addLine(from, text, outgoing, targetLabel);
+  historyAdd('im', outgoing ? `To ${targetLabel}` : (from || 'Someone'), text);
+}
 
 // --------------------------------------------------------------------
 // Nearby avatars panel (Ctrl+F / People):
@@ -10374,6 +10381,7 @@ function addPresenceLine(name, online) {
   const div = document.createElement('div');
   div.className = 'presence-line ' + (online ? 'presence-on' : 'presence-off');
   div.textContent = `${name} ${online ? 'is online' : 'is offline'}.`;
+  historyAdd('sys', '', div.textContent);
   chatlog.appendChild(div);
   chatlog.scrollTop = chatlog.scrollHeight;
 }
@@ -11157,9 +11165,133 @@ function addChatLine(from, text) {
   nameSpan.className = 'name';
   nameSpan.textContent = from + ': ';
   div.appendChild(nameSpan);
-  div.appendChild(document.createTextNode(text));
+  div.appendChild(linkify(text));
   chatlog.appendChild(div);
   chatlog.scrollTop = chatlog.scrollHeight;
+  historyAdd(from === 'System' ? 'sys' : 'chat', from, text);
+}
+
+// --------------------------------------------------------------------
+// History (Ctrl+H, like Firestorm's conversation log): local chat, IMs and
+// group notices with time, kept in this browser (last 2000 lines), with a
+// find box, filters and Copy. Text is selectable and links are clickable.
+// --------------------------------------------------------------------
+var HISTORY_KEY = 'craftstorm-history';
+var HISTORY_MAX = 2000;
+var historyLines = [];
+try { historyLines = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]') || []; } catch { historyLines = []; }
+var historyKind = 'all';
+var historySaveTimer = 0;
+var histWinEl = document.getElementById('history-win');
+var histLogEl = document.getElementById('hist-log');
+var histFindEl = document.getElementById('hist-find');
+
+function historyAdd(kind, who, text) {
+  if (!Array.isArray(historyLines)) historyLines = [];
+  const line = { t: Date.now(), k: kind, w: String(who || ''), x: String(text || '') };
+  historyLines.push(line);
+  if (historyLines.length > HISTORY_MAX) historyLines.splice(0, historyLines.length - HISTORY_MAX);
+  clearTimeout(historySaveTimer);
+  historySaveTimer = setTimeout(() => {
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(historyLines)); } catch {}
+  }, 1000);
+  if (window.craftWindows?.isOpen('history-win') && historyMatches(line, historyFilter())) {
+    const stick = histLogEl.scrollTop + histLogEl.clientHeight >= histLogEl.scrollHeight - 30;
+    histLogEl.appendChild(historyRow(line));
+    if (stick) histLogEl.scrollTop = histLogEl.scrollHeight;
+  }
+}
+function historyFilter() { return (histFindEl?.value || '').trim().toLowerCase(); }
+function historyMatches(l, q) {
+  if (historyKind !== 'all' && l.k !== historyKind && !(historyKind === 'chat' && l.k === 'sys')) return false;
+  return !q || l.w.toLowerCase().includes(q) || l.x.toLowerCase().includes(q);
+}
+function historyTime(t) {
+  const d = new Date(t);
+  const today = new Date().toDateString() === d.toDateString();
+  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return today ? hm : `${d.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${hm}`;
+}
+function historyRow(l) {
+  const div = document.createElement('div');
+  div.className = 'k-' + l.k;
+  const t = document.createElement('span');
+  t.className = 'hist-t';
+  t.textContent = `[${historyTime(l.t)}]`;
+  div.append(t);
+  if (l.w) {
+    const w = document.createElement('span');
+    w.className = 'hist-who';
+    w.textContent = l.w + ':';
+    div.append(w);
+  }
+  div.append(linkify(l.x));
+  return div;
+}
+function renderHistory() {
+  if (!histLogEl) return;
+  const q = historyFilter();
+  histLogEl.replaceChildren(...historyLines.filter((l) => historyMatches(l, q)).map(historyRow));
+  histLogEl.scrollTop = histLogEl.scrollHeight;
+}
+if (histWinEl) histWinEl.addEventListener('win-open', () => renderHistory());
+if (histFindEl) {
+  histFindEl.addEventListener('input', () => renderHistory());
+  histFindEl.addEventListener('keydown', (e) => e.stopPropagation());
+}
+document.getElementById('hist-tabs')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-k]');
+  if (!btn) return;
+  historyKind = btn.dataset.k;
+  for (const b of btn.parentNode.children) b.classList.toggle('on', b === btn);
+  renderHistory();
+});
+document.getElementById('hist-copy')?.addEventListener('click', async () => {
+  const q = historyFilter();
+  const text = historyLines.filter((l) => historyMatches(l, q))
+    .map((l) => `[${historyTime(l.t)}] ${l.w ? l.w + ': ' : ''}${l.x}`).join('\n');
+  try { await navigator.clipboard.writeText(text); flashNotice('History copied to the clipboard'); }
+  catch { flashNotice('Copy failed -- select the text and press Ctrl+C'); }
+});
+document.getElementById('hist-clear')?.addEventListener('click', () => {
+  historyLines = [];
+  try { localStorage.removeItem(HISTORY_KEY); } catch {}
+  renderHistory();
+});
+
+// SLURL links in chat/IM/history/notices teleport like Firestorm does.
+window.addEventListener('craft-slurl', (e) => {
+  const d = e.detail || {};
+  if (!d.region) return;
+  addChatLine('System', `Teleporting to ${d.region}${d.x != null ? ` (${d.x}, ${d.y}, ${d.z ?? ''})` : ''}…`);
+  handleRegionTeleport({ region: d.region, x: d.x, y: d.y, z: d.z });
+});
+
+function addGroupNotice(msg) {
+  const subject = msg.subject || '(no subject)';
+  const div = document.createElement('div');
+  div.className = 'group-notice';
+  const head = document.createElement('div');
+  head.className = 'gn-head';
+  head.textContent = `Group notice from ${msg.from || 'someone'}`;
+  const subj = document.createElement('div');
+  subj.className = 'gn-subj';
+  subj.textContent = subject;
+  const body = document.createElement('div');
+  body.className = 'gn-body';
+  body.append(linkify(msg.message || ''));
+  div.append(head, subj, body);
+  if (msg.attachment) {
+    const att = document.createElement('div');
+    att.className = 'gn-att';
+    att.textContent = `Attachment: ${msg.attachment} (open it in Firestorm)`;
+    div.append(att);
+  }
+  chatlog.appendChild(div);
+  chatlog.scrollTop = chatlog.scrollHeight;
+  if (window.craftWindows && !window.craftWindows.isOpen('chatlog')) window.craftWindows.toggle('chatlog');
+  flashNotice(`Group notice: ${subject}`);
+  historyAdd('notice', msg.from || 'Group', `${subject}\n${msg.message || ''}${msg.attachment ? `\n[attachment: ${msg.attachment}]` : ''}`);
 }
 
 // --------------------------------------------------------------------
@@ -12910,8 +13042,15 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === 'KeyH') {
-    setClickableSilhouetteEnabled(!clickableSilhouetteEnabled, true);   // touchable highlight
+  // Ctrl+H: chat / IM / notice history (Firestorm's conversation log).
+  // The touchable highlight moved to Ctrl+Shift+H.
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyH') {
+    if (e.shiftKey) setClickableSilhouetteEnabled(!clickableSilhouetteEnabled, true);
+    else if (loggedIn && !e.repeat) {
+      if (document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+      window.craftWindows?.toggle('history-win');
+      if (window.craftWindows?.isOpen('history-win')) histFindEl?.focus();
+    }
     e.preventDefault();
     return;
   }
@@ -13835,7 +13974,7 @@ function setClickableSilhouetteEnabled(on, announce) {
   _currentSilhouettedMesh = null;               // force a rebuild on the next hover
   clearClickableSilhouette();
   if (on) updateClickableSilhouette(selectedLocalId);
-  if (announce) flashNotice(on ? 'Touchable highlight on (Ctrl+H)' : 'Touchable highlight off (Ctrl+H)');
+  if (announce) flashNotice(on ? 'Touchable highlight on (Ctrl+Shift+H)' : 'Touchable highlight off (Ctrl+Shift+H)');
 }
 
 function updateClickableSilhouette(localId) {

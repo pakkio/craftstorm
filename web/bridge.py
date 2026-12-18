@@ -353,6 +353,23 @@ def _text_color(raw):
     return [raw[0], raw[1], raw[2], round((255 - raw[3]) / 255.0, 3)]
 
 
+def _parse_group_notice(message, bucket):
+    """IM_GROUP_NOTICE: Message is "subject|body"; BinaryBucket is
+    U8 has_attachment, U8 asset type, 16-byte group id, then the attachment
+    name (zero terminated)."""
+    subject, sep, body = (message or "").partition("|")
+    if not sep:
+        subject, body = "", message or ""
+    group_id = ""
+    attachment = ""
+    if len(bucket) >= 18:
+        group_id = bytes_to_uuid(bucket[2:18])
+        if bucket[0]:
+            attachment = bucket[18:].split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+    return {"subject": subject.strip(), "message": body.strip(),
+            "groupId": group_id, "attachment": attachment}
+
+
 def _parse_buddy_list(raw):
     """Login reply "buddy-list" (array of {buddy_id, buddy_rights_has,
     buddy_rights_given}) -> {uuid: {"name": "", "online": False, ...}}."""
@@ -2655,6 +2672,20 @@ class Session:
                 "message": "",
                 "sessionId": session_id,
                 "left": True,
+            }))
+            return
+        if dialog in (32, 33):   # IM_GROUP_NOTICE / IM_GROUP_NOTICE_REQUESTED
+            try:
+                bucket, _ = self._read_variable(data, pos, 2)
+            except Exception:
+                bucket = b""
+            note = _parse_group_notice(mtxt, bytes(bucket))
+            _log(f"group notice from={fname} group={note['groupId'][:8]} subject='{note['subject'][:80]}'")
+            asyncio.ensure_future(self.to_browser({
+                "type": "group_notice",
+                "from": fname,
+                "fromId": from_id,
+                **note,
             }))
             return
         if dialog != 0 or from_group:

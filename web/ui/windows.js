@@ -20,6 +20,7 @@ const WINDOWS = [
   { id: 'voice-roster', title: 'Voice',     kind: 'bar', dock: false },
   { id: 'nearby-av',    title: 'People',    kind: 'bar', dock: false },
   { id: 'friends-panel', title: 'Friends',  kind: 'bar', dock: false },
+  { id: 'history-win',  title: 'History',  kind: 'bar', dock: false },
   { id: 'toolbar',      title: 'Tools',     kind: 'row', dock: true },
   { id: 'campad',       title: 'Camera',    kind: 'col', dock: true },
   { id: 'inventory',    title: 'Inventory', kind: 'bar', dock: false },

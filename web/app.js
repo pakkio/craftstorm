@@ -4,7 +4,7 @@ import { isWireframe, setWireframe, toggleWireframe } from './wireframe.js';
 import { textureEdgeForPriority } from './assets/texture_lod.js';
 import { createTextureBlobStore } from './assets/idb_texture_store.js';
 import { buildTextureUrl, detectWebPSupport } from './assets/texture_format.js';
-import { estimateScreenPx, tinyVisibility, meshLodLevel, MESH_LOD_NAMES } from './assets/screen_lod.js?v=2.6.21';
+import { estimateScreenPx, tinyVisibility, meshLodLevel, MESH_LOD_NAMES } from './assets/screen_lod.js?v=2.7.0';
 import { filterPickRoots } from './assets/raycast_budget.js';
 import { createWorldAudio, DEFAULT_LEVELS } from './assets/world_audio.js';
 import { intersectObjectsAccelerated, queueGeometryBVH, cancelGeometryBVH, bvhBuildStats } from './assets/bvh.js';
@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.21 (2026-12-18) - Firestorm mesh LOD (4 levels by screen size)";
+const APP_BUILD = "v2.7.0 (2026-12-18) - Firestorm mesh LOD, friends, history, saved accounts, Linden trees";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin

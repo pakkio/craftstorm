@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.19 (2026-12-18) - no pushback when sim position reports are late";
+const APP_BUILD = "v2.6.20 (2026-12-18) - gentle catch-up when the sim is ahead";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -1285,8 +1285,16 @@ function maybeSnapToServer(serverPos) {
   // each tick instead of jumping, so it converges in a few ticks without the
   // jarring yank. Teleport-scale gaps still snap outright.
   if (dist < SERVER_SNAP_TELEPORT_DISTANCE) {
-    playerPos.x += (serverPos.x - playerPos.x) * 0.5;
-    playerPos.z += (serverPos.z - playerPos.z) * 0.5;
+    // The sim ahead of us along our walk means we fell behind (slow frames
+    // lose time): catch up gently instead of lurching 3-4 m forward per tick.
+    let k = 0.5;
+    if (moveSpeedNow > 0 && performance.now() - lastMoveT < 1200) {
+      const ax = serverPos.x - playerPos.x, az = serverPos.z - playerPos.z;
+      const ahead = ax * moveDirX + az * moveDirZ;
+      if (ahead > 0 && Math.abs(ax * moveDirZ - az * moveDirX) <= SERVER_SNAP_DISTANCE) k = 0.2;
+    }
+    playerPos.x += (serverPos.x - playerPos.x) * k;
+    playerPos.z += (serverPos.z - playerPos.z) * k;
     playerPos.y += (serverPos.y - playerPos.y) * 0.5;
   } else {
     playerPos.copy(serverPos);

@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.9 (2026-12-18) - Home toggles flying, numpad 8/2/4/6 walk and turn";
+const APP_BUILD = "v2.7.10 (2026-12-18) - Numpad 8/2/4/6 walk and turn";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin

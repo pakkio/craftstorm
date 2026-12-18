@@ -77,6 +77,43 @@ function init() {
     el.addEventListener('pointerdown', (e) => onDown(e, w));
   }
 
+  // Global text size: A- / A+ at the end of the dock scale the content of
+  // every window, the map and the chat bar together (CSS var --ui-fs,
+  // index.html). Remembered in localStorage.
+  const FS_KEY = 'craftstorm.uiFontScale', FS_MIN = 0.7, FS_MAX = 2;
+  const applyFs = (v) => {
+    document.documentElement.style.setProperty('--ui-fs', String(v));
+    window.craftUiFs = v;   // read by app.js updateLabelScale (name tags, llSetText)
+    fsLabel.textContent = `${Math.round(v * 100)}%`;
+  };
+  let fs = Math.min(FS_MAX, Math.max(FS_MIN, parseFloat(localStorage.getItem(FS_KEY)) || 1));
+  const stepFs = (dir) => {
+    fs = dir ? Math.round(Math.min(FS_MAX, Math.max(FS_MIN, fs + dir * 0.1)) * 10) / 10 : 1;
+    localStorage.setItem(FS_KEY, String(fs));
+    applyFs(fs);
+  };
+  const fsBtn = (text, title, dir) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'dock-btn dock-fs'; b.textContent = text; b.title = title;
+    b.addEventListener('click', () => stepFs(dir));
+    return b;
+  };
+  // The + and - keys do the same anywhere, except while typing in a field.
+  // Ctrl/Cmd +/- is left to the browser's own page zoom.
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+    const dir = (e.key === '+' || e.code === 'NumpadAdd') ? 1
+      : (e.key === '-' || e.code === 'NumpadSubtract') ? -1 : 0;
+    if (!dir) return;
+    e.preventDefault();
+    stepFs(dir);
+  }, true);
+  const fsLabel = fsBtn('100%', 'Text size: click to reset to 100%', 0);
+  dock.append(fsBtn('A\u2212', 'Smaller text: windows, name tags, object text (key -)', -1), fsLabel, fsBtn('A+', 'Larger text: windows, name tags, object text (key +)', 1));
+  applyFs(fs);
+
   function persist() {
     const out = {};
     for (const w of wins) {

@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.10 (2026-12-18) - Numpad 8/2/4/6 walk and turn";
+const APP_BUILD = "v2.7.12 (2026-12-18) - Object menu: Edit and Delete";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -3611,7 +3611,9 @@ function updateLabelScale(sprite, dist /*, maxGrowth: unused, kept for callers *
   const fov = (camera.isPerspectiveCamera ? camera.fov : 60) * Math.PI / 180;
   // World metres covered by one CSS pixel at this distance.
   const mPerPx = 2 * Math.max(dist, 0.3) * Math.tan(fov / 2) / viewH;
-  const k = LABEL_PX_PER_UNIT * LABEL_SCREEN_SCALE * mPerPx;
+  // window.craftUiFs: the global text size (+/- keys, A-/A+ in the dock,
+  // ui/windows.js) also scales name tags and llSetText.
+  const k = LABEL_PX_PER_UNIT * LABEL_SCREEN_SCALE * (window.craftUiFs || 1) * mPerPx;
   let px = 1, py = 1;
   if (sprite.parent && sprite.parent.isObject3D && sprite.parent !== scene) {
     sprite.parent.getWorldScale(_labelParentScale);
@@ -3780,7 +3782,8 @@ function showObjectMenu(lid, name, map, x, y, point) {
     b.disabled = !enabled;
     b.style.cssText = 'display:block;width:100%;text-align:left;padding:7px 8px;margin:0;border:0;border-radius:5px;' +
       'background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:' + (enabled ? '1' : '.4');
-    b.addEventListener('click', () => { hideObjectMenu(); action(); });
+    // An action returning false keeps the menu open (Delete asks to confirm).
+    b.addEventListener('click', () => { if (action(b) === false) return; hideObjectMenu(); });
     menu.appendChild(b);
   };
   if (lid != null) {
@@ -3795,6 +3798,19 @@ function showObjectMenu(lid, name, map, x, y, point) {
     addChatLine('System', `Teleporting to (${point.x.toFixed(1)}, ${(-point.z).toFixed(1)}, ${point.y.toFixed(1)}) ${lid != null ? ' on an object' : ''}`);
     worldAudio.uiSound('send');
   });
+  if (lid != null) {
+    item('Edit', true, () => window.craftEditor?.open(lid));
+    item('Delete', true, (b) => {
+      if (!b.dataset.armed) {   // first click arms, second deletes
+        b.dataset.armed = '1';
+        b.textContent = 'Delete: click again to confirm';
+        b.style.color = '#ff8a80';
+        return false;
+      }
+      send({ type: 'delete_object', localId: lid });
+      flashNotice(`Deleting ${name || 'object'} (it goes to your Trash if you may delete it)`);
+    });
+  }
   item('Cancel', true, () => {});
   document.body.appendChild(menu);
   menu.style.left = Math.max(4, Math.min(x, window.innerWidth - menu.offsetWidth - 4)) + 'px';

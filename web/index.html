@@ -657,6 +657,10 @@
     #win-dock { top: 72px; }
   }
   #win-dock.show { display: flex; }
+  /* Global text size (ui/windows.js A-/A+): zoom the inside of each window,
+     not the window box, so positions stay put. */
+  .win > *, #worldmap > *, #chatbar > * { zoom: var(--ui-fs, 1); }
+  .dock-fs { font-weight: 700; padding: 6px 8px; }
   .dock-btn {
     font: 500 12px var(--font); color: var(--muted); background: transparent;
     border: 0; border-radius: 999px; padding: 6px 12px; cursor: pointer;
@@ -719,7 +723,7 @@
   </div>
   <div id="hud-help" hidden>
     <div><b>W/S</b> or <b>&uarr;/&darr;</b> walk &nbsp; <b>Shift</b> run &nbsp; <b>A/D</b> or <b>&larr;/&rarr;</b> turn &nbsp; <b>mouse</b> look around (click to lock) &nbsp; <b>Space</b> jump &nbsp; <b>F</b> toggle fly &nbsp; <b>PgUp</b> up &nbsp; <b>PgDn</b> down</div>
-    <div><b>H</b> (hold) object info &nbsp; <b>F1</b> tutorial &nbsp; <b>Shift+F1</b> this help &nbsp; <b>Ctrl+C</b> chat &nbsp; <b>Ctrl+H</b> chat/IM history &nbsp; <b>Ctrl+F</b> friends &nbsp; <b>Ctrl+P</b> nearby people (TP/IM/Voice/See) &nbsp; <b>Ctrl+M</b>/<b>M</b> map &nbsp; <b>Alt+T</b> teleport here &nbsp; <b>Ctrl+B</b> rear view &nbsp; <b>Alt+U</b> <code>/tut</code> &nbsp; <b>F</b>/<b>Home</b> fly &nbsp; <b>Num8/2/4/6</b> walk/turn &nbsp; <b>Num7</b> front view &nbsp; <b>Num1</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> display name &nbsp; <b>T/E/RightClick</b> touch &nbsp; <b>G</b> sit &nbsp; <b>Y</b> TP to pointer &nbsp; <b>C</b> wireframe &nbsp; <b>R</b> reload textures &nbsp; <b>Ctrl+I</b> inventory &nbsp; <b>Ctrl+E</b> edit &nbsp; <b>Chat:</b> <code>/tp X Y | name</code>, <code>/im name msg</code></div>
+    <div><b>H</b> (hold) object info &nbsp; <b>F1</b> tutorial &nbsp; <b>Shift+F1</b> this help &nbsp; <b>Ctrl+C</b> chat &nbsp; <b>Ctrl+H</b> chat/IM history &nbsp; <b>Ctrl+F</b> friends &nbsp; <b>Ctrl+P</b> nearby people (TP/IM/Voice/See) &nbsp; <b>Ctrl+M</b>/<b>M</b> map &nbsp; <b>Alt+T</b> teleport here &nbsp; <b>Ctrl+B</b> rear view &nbsp; <b>Alt+U</b> <code>/tut</code> &nbsp; <b>F</b>/<b>Home</b> fly &nbsp; <b>+</b>/<b>&minus;</b> text size &nbsp; <b>Num8/2/4/6</b> walk/turn &nbsp; <b>Num7</b> front view &nbsp; <b>Num1</b> back view &nbsp; <b>X</b> cycle appearance &nbsp; <b>N</b> display name &nbsp; <b>T/E/RightClick</b> touch &nbsp; <b>G</b> sit &nbsp; <b>Y</b> TP to pointer &nbsp; <b>C</b> wireframe &nbsp; <b>R</b> reload textures &nbsp; <b>Ctrl+I</b> inventory &nbsp; <b>Ctrl+E</b> edit &nbsp; <b>Chat:</b> <code>/tp X Y | name</code>, <code>/im name msg</code></div>
   </div>
   <div id="hud-more" hidden>
     <div id="hud-res" title="Render resolution. Auto lowers it when frames are slow (the default); pick a fixed value for a sharper picture at the cost of speed.">
@@ -954,10 +958,10 @@
        shipped, which is exactly how a v2.0.13 banner came to be read off
        lines all labelled app.js?v=2.5.0 It is also the only defence left
        if a caching proxy is ever put in front of the bridge. -->
-  <script type="module" src="ui/windows.js?v=2.7.8"></script>
+  <script type="module" src="ui/windows.js?v=2.7.11c"></script>
   <script type="module" src="ui/inventory.js?v=2.4.2"></script>
   <script type="module" src="ui/editor.js?v=2.4.2"></script>
   <script type="module" src="ui/map.js?v=8"></script>
-  <script type="module" src="app.js?v=2.7.10"></script>
+  <script type="module" src="app.js?v=2.7.12"></script>
 </body>
 </html>

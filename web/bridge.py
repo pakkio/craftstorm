@@ -776,6 +776,7 @@ MSG = {
     "GenericStreamingMessage": (FREQ_HIGH, 31),   # PBR (glTF) material overrides
     "SimulatorViewerTimeMessage": (FREQ_LOW, 150),
     "RezObject": (FREQ_LOW, 293),
+    "DeRezObject": (FREQ_LOW, 291),
     "RezSingleAttachmentFromInv": (FREQ_LOW, 395),
     # Object editor (ui/editor.js)
     "MultipleObjectUpdate": (FREQ_MEDIUM, 2),
@@ -2815,6 +2816,17 @@ class Session:
                 if fails == 1 or fails % 50 == 0:
                     _log(f"agent update send failed ({fails} in a row): {e!r}")
             await asyncio.sleep(0.1)
+
+    async def send_delete(self, local_id):
+        """Delete an object, as the viewer's Delete: DeRezObject with
+        destination 6 (DeRezAction.Delete). The sim checks the permission and
+        moves it to the owner's Trash; a refused delete simply does nothing."""
+        _log(f"delete localId={local_id}")
+        body = uuid_to_bytes(self.agent_id) + uuid_to_bytes(self.session_id)
+        body += ZERO_UUID + struct.pack("<B", 6) + ZERO_UUID      # GroupID, Destination, DestinationID
+        body += uuidlib.uuid4().bytes + struct.pack("<BB", 1, 0)  # TransactionID, PacketCount, PacketNumber
+        body += struct.pack("<B", 1) + struct.pack("<I", local_id)
+        await self.send("DeRezObject", body, reliable=True)
 
     async def send_touch(self, local_id):
         _log(f"touch localId={local_id} agent {self.agent_id[:8] if self.agent_id else '?'}")
@@ -9047,6 +9059,8 @@ async def dispatch(session: Session, cmd: dict):
         session.DRAW_DISTANCE = meters
         session.DROP_DISTANCE = meters * 1.5
         _log(f"dispatch set_draw_distance {meters:.0f}m")
+    elif t == "delete_object":
+        await session.send_delete(int(cmd["localId"]))
     elif t == "touch":
         _log(f"dispatch touch {cmd.get('localId')}")
         await session.send_touch(int(cmd["localId"]))

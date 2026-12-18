@@ -344,6 +344,15 @@ def _anim_cache_store(anim_id, data):
         _log(f"anim cache write failed for {anim_id[:8]}: {e}")
 
 
+def _text_color(raw):
+    """llSetText colour off the wire: R, G, B and then 255 - alpha (OpenSim
+    stores transparency there, the viewer flips it back). -> [r, g, b, a]
+    with r, g, b 0..255 and a 0..1, or None if the bytes are missing."""
+    if raw is None or len(raw) < 4:
+        return None
+    return [raw[0], raw[1], raw[2], round((255 - raw[3]) / 255.0, 3)]
+
+
 def _login_credential(passwd):
     """What a viewer keeps to log in again without the password: "$1$" + the
     MD5 of the password, the form Firestorm saves and every OpenSim login
@@ -4637,6 +4646,8 @@ class Session:
                 obj["title"] = extras["title"]
             if extras.get("text"):
                 obj["text"] = extras["text"]
+                if extras.get("textColor"):
+                    obj["textColor"] = extras["textColor"]
             # llTargetOmega angular velocity (rad/s, object-local frame): when
             # flags&0x80 the sim appends it right after Owner (fixed offsets:
             # 64-byte header + SpecialCode(4) + Owner(16) = Omega at 84..96).
@@ -4683,6 +4694,7 @@ class Session:
                 if p + n > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
                 p += n
             text = None
+            text_color = None
             if flags & 0x4:
                 try:
                     text_raw, p = self._read_cstring(b, p)  # hover Text
@@ -4692,6 +4704,7 @@ class Session:
                 except Exception:
                     return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
                 if p + 4 > len(b): return {"parentId": parent_id, "textureId": None, "textureIds": [], "particle": None, "shape": None}
+                text_color = _text_color(b[p:p + 4])
                 p += 4  # Color4U
             media_url = None
             if flags & 0x200:
@@ -4883,6 +4896,7 @@ class Session:
                 "faceTexTransforms": face_tex,
                 "pbr": pbr,
                 "firstName": first_name, "lastName": last_name, "name": obj_name, "title": obj_title, "text": text,
+                "textColor": text_color,
                 "mediaUrl": media_url,
             }
         except Exception as e:
@@ -4966,6 +4980,7 @@ class Session:
             _nv, pos = self._read_variable(data, pos, 2)   # NameValue
             _dd, pos = self._read_variable(data, pos, 2)   # Data
             _tx, pos = self._read_variable(data, pos, 1)   # Text
+            _tc = _text_color(data[pos:pos + 4])
             pos += 4  # TextColor
             _mu, pos = self._read_variable(data, pos, 1)   # MediaURL
             _ps, pos = self._read_variable(data, pos, 1)   # PSBlock
@@ -5099,6 +5114,8 @@ class Session:
                 txt = _tx.rstrip(b"\x00").decode("utf-8", "replace").strip()
                 if txt:
                     obj["text"] = txt
+                    if _tc:
+                        obj["textColor"] = _tc
             if len(_mu) > 0:
                 mu = _mu.rstrip(b"\x00").decode("utf-8", "replace").strip()
                 if mu:

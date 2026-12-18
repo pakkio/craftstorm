@@ -42,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.14 (2026-12-18) - Name tags and hover text at a fixed screen size, like Firestorm";
+const APP_BUILD = "v2.6.15 (2026-12-18) - Hover text in its llSetText colour, fixed screen size like Firestorm";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -6113,13 +6113,20 @@ function updatePrimLights(dt) {
   }
 }
 
-function makeTextSprite(text) {
+// Hover text as Firestorm draws it: no plate, the text in the llSetText
+// colour and alpha, with a dark outline so it reads on any background.
+function textColorCss(color) {
+  if (!Array.isArray(color) || color.length < 3) return '#ffffff';
+  const [r, g, b] = color;
+  const a = color.length > 3 && Number.isFinite(color[3]) ? Math.max(0, Math.min(1, color[3])) : 1;
+  return `rgba(${r | 0}, ${g | 0}, ${b | 0}, ${a})`;
+}
+function makeTextSprite(text, color) {
   const sprite = makeLabelSprite(text, {
-    fontPx: 36,
+    fontPx: 26,
     supersample: 6,
-    bg: 'rgba(10, 15, 20, 0.75)',
-    border: 'rgba(127, 224, 168, 0.55)',
-    borderWidth: 2,
+    bg: 'rgba(0, 0, 0, 0)',
+    color: textColorCss(color),
   });
   // Object text is occluded by walls like the object itself (name tags keep
   // depthTest off and stay on top): otherwise every sign behind a wall or
@@ -6144,19 +6151,21 @@ function disposeTextSprite(mesh) {
   textSpriteMeshes.delete(mesh);
 }
 
-function applyTextToMesh(mesh, text, scale) {
-  if (!text) { disposeTextSprite(mesh); return; }
+function applyTextToMesh(mesh, text, scale, color) {
+  // Alpha 0 is how scripts hide their text while keeping it set.
+  if (!text || (Array.isArray(color) && color[3] === 0)) { disposeTextSprite(mesh); return; }
+  const key = text + '\u0000' + (Array.isArray(color) ? color.join(',') : '');
   let sprite = mesh.userData._textSprite;
-  if (!sprite || mesh.userData._lastText !== text) {
+  if (!sprite || mesh.userData._lastText !== key) {
     if (sprite) {
       mesh.remove(sprite);
       if (sprite.material.map) sprite.material.map.dispose();
       sprite.material.dispose();
     }
-    sprite = makeTextSprite(text);
+    sprite = makeTextSprite(text, color);
     mesh.add(sprite);
     mesh.userData._textSprite = sprite;
-    mesh.userData._lastText = text;
+    mesh.userData._lastText = key;
   }
   textSpriteMeshes.add(mesh);
   positionTextSprite(mesh, sprite);
@@ -7916,7 +7925,7 @@ function upsertObject(msg) {
   if (!isAvatar) {
     if (msg.light) applyLightToMesh(mesh, msg.light);
     if (msg.flexible) { mesh.userData._flexible = msg.flexible; mesh.userData._flexBase = null; flexSet.add(msg.localId); }
-    if (msg.text) applyTextToMesh(mesh, msg.text, msg.scale);
+    if (msg.text) applyTextToMesh(mesh, msg.text, msg.scale, msg.textColor);
   }
 
   // Parenting for linked sets / attachments. A seated avatar is never put

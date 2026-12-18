@@ -381,6 +381,12 @@
   }
   #login .grid-chip:hover { color: var(--text); background: rgba(74, 168, 255, .18); border-color: rgba(74, 168, 255, .45); filter: none; }
   #login .grid-chip.on { background: var(--accent-strong); border-color: var(--accent); color: #fff; }
+  .saved-accounts:empty { display: none; }
+  .saved-accounts { margin: 0 0 10px; }
+  .account-pill { display: inline-flex; align-items: center; }
+  #login .account-pill .grid-chip { color: var(--text); border-radius: 999px 0 0 999px; }
+  #login .account-pill .grid-chip.forget { border-radius: 0 999px 999px 0; border-left: none; padding: 3px 7px; color: var(--muted); }
+  #login .account-pill .grid-chip.forget:hover { color: #fff; background: rgba(220, 70, 70, .5); border-color: rgba(220, 70, 70, .6); }
   #grid-alias-hint { font-size: 11px; color: var(--ok); margin-top: 3px; font-family: var(--mono); }
   #grid-alias-hint:empty { display: none; }
   .ac-wrap { position: relative; }
@@ -769,6 +775,7 @@
   <form id="login-form">
     <h1>CraftStorm Web Viewer</h1>
     <p class="hint">Minimal HTML5 client for the CraftSim grid</p>
+    <div class="grid-chips saved-accounts" id="saved-accounts" title="Saved accounts: click to log in"></div>
     <label for="login-uri">Grid / Login URI</label>
     <input id="login-uri" list="grid-presets" value="http://craft.edu3d.it:9203/" placeholder="craft, craftsim, or http://host:port/" autocomplete="off">
     <datalist id="grid-presets">
@@ -829,6 +836,9 @@
     </label>
     <label>Password</label>
     <input id="passwd" type="password" value="" autocomplete="current-password">
+    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+      <input id="save-account" type="checkbox" checked style="width:auto;margin:0;"> Save this account and password (one-click login)
+    </label>
     <button type="submit">Log In</button>
     <div id="login-status"></div>
     <div id="login-build" style="margin-top: 14px; text-align: center; font-size: 11px; color: #6a8a9a; font-family: monospace;">
@@ -860,6 +870,6 @@
   <script type="module" src="ui/inventory.js?v=2.4.2"></script>
   <script type="module" src="ui/editor.js?v=2.4.2"></script>
   <script type="module" src="ui/map.js?v=7"></script>
-  <script type="module" src="app.js?v=2.6.11"></script>
+  <script type="module" src="app.js?v=2.6.12"></script>
 </body>
 </html>

@@ -344,6 +344,18 @@ def _anim_cache_store(anim_id, data):
         _log(f"anim cache write failed for {anim_id[:8]}: {e}")
 
 
+def _login_credential(passwd):
+    """What a viewer keeps to log in again without the password: "$1$" + the
+    MD5 of the password, the form Firestorm saves and every OpenSim login
+    service accepts as-is (LLLoginService only hashes a passwd that does not
+    already start with "$1$"). Empty password -> nothing to save."""
+    if not passwd:
+        return ""
+    if passwd.startswith("$1$"):
+        return passwd
+    return "$1$" + hashlib.md5(passwd.encode("utf-8")).hexdigest()
+
+
 def _object_cache_path(region_key):
     safe = "".join(c if c.isalnum() or c in "-._" else "_" for c in region_key)
     # gzip: a full region is ~20MB of JSON and the file is rewritten whenever
@@ -1428,6 +1440,8 @@ class Session:
 
         await self.to_browser({
             "type": "login_ok",
+            # For the browser's saved-accounts list (one-click login).
+            "credential": _login_credential(passwd),
             "firstName": result.get("first_name", first),
             "lastName": result.get("last_name", last),
             "agentId": self.agent_id,

@@ -42,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.11 (2026-12-18) - Linden trees and plants sized by species, with their leaf texture";
+const APP_BUILD = "v2.6.12 (2026-12-18) - Saved accounts on the login page (one-click login)";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -9436,6 +9436,7 @@ function handleBridgeMessage(msg) {
       break;
     case 'login_ok':
       loggedIn = true;
+      saveAccountAfterLogin(msg);
       touchControls?.setActive(true);
       setLoginInProgress(false);
       onLoggedIn(msg);
@@ -10429,6 +10430,93 @@ loginForm.addEventListener('submit', async (e) => {
   // slider is set to before the region starts arriving.
   sendDrawDistance();
 });
+
+// Saved accounts, the way Firestorm keeps them: grid + name + the hashed
+// credential ("$1$" + MD5 of the password, made by the bridge), never the
+// password itself. Shown as pills on the login form; one click logs in.
+// The hash still logs in to that account, so it only lives in this browser's
+// localStorage, like Firestorm's file on the user's own disk.
+const SAVED_ACCOUNTS_KEY = 'craftstorm-saved-accounts';
+const SAVED_ACCOUNTS_MAX = 12;
+
+function loadSavedAccounts() {
+  try {
+    const v = JSON.parse(localStorage.getItem(SAVED_ACCOUNTS_KEY) || '[]');
+    return Array.isArray(v) ? v.filter((x) => x && x.first && x.grid) : [];
+  } catch { return []; }
+}
+function storeSavedAccounts(list) {
+  try { localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(list.slice(0, SAVED_ACCOUNTS_MAX))); } catch {}
+}
+function savedAccountKey(x) {
+  return `${gridHostKey(x.grid)}|${String(x.first).toLowerCase()}|${String(x.last).toLowerCase()}`;
+}
+function gridLabel(uri) {
+  const k = gridHostKey(uri);
+  for (const [alias, full] of Object.entries(GRID_ALIASES)) {
+    if (gridHostKey(full) === k) return alias;
+  }
+  return k;
+}
+
+function saveAccountAfterLogin(msg) {
+  const req = lastLoginRequest;
+  if (!req || !msg.credential) return;
+  if (!document.getElementById('save-account')?.checked) return;
+  const entry = {
+    grid: req.loginUri, first: req.first, last: req.last, cred: msg.credential,
+    region: req.region, startType: req.startType,
+    x: req.startX, y: req.startY, z: req.startZ, t: Date.now(),
+  };
+  const key = savedAccountKey(entry);
+  const list = loadSavedAccounts().filter((x) => savedAccountKey(x) !== key);
+  list.unshift(entry);
+  storeSavedAccounts(list);
+  renderSavedAccounts();
+}
+
+function loginWithSavedAccount(acc) {
+  const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
+  set('login-uri', acc.grid); set('first', acc.first); set('last', acc.last);
+  set('passwd', acc.cred); set('region-name', acc.region);
+  set('start-x', acc.x); set('start-y', acc.y); set('start-z', acc.z);
+  // Like Firestorm's default: back where the avatar last logged out.
+  if (startTypeSelect) {
+    startTypeSelect.value = 'last';
+    startTypeSelect.dispatchEvent(new Event('change'));
+  }
+  try { syncGridUi(false); } catch {}
+  loginForm.requestSubmit();
+}
+
+function renderSavedAccounts() {
+  const box = document.getElementById('saved-accounts');
+  if (!box) return;
+  box.replaceChildren();
+  for (const acc of loadSavedAccounts()) {
+    const pill = document.createElement('span');
+    pill.className = 'account-pill';
+    const go = document.createElement('button');
+    go.type = 'button';
+    go.className = 'grid-chip';
+    go.textContent = `${acc.first} ${acc.last} · ${gridLabel(acc.grid)}`;
+    go.title = `Log in as ${acc.first} ${acc.last} on ${acc.grid}, at the last location`;
+    go.addEventListener('click', () => loginWithSavedAccount(acc));
+    const forget = document.createElement('button');
+    forget.type = 'button';
+    forget.className = 'grid-chip forget';
+    forget.textContent = '×';
+    forget.title = `Forget ${acc.first} ${acc.last} and its password`;
+    forget.addEventListener('click', () => {
+      const key = savedAccountKey(acc);
+      storeSavedAccounts(loadSavedAccounts().filter((x) => savedAccountKey(x) !== key));
+      renderSavedAccounts();
+    });
+    pill.append(go, forget);
+    box.appendChild(pill);
+  }
+}
+queueMicrotask(renderSavedAccounts);
 
 // Remember-last-location (opt-in): while logged in, the sim's own position
 // for us is saved every few seconds; with the checkbox on, the next login

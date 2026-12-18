@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.1 (2026-12-18) - no sun shadows on integrated GPUs, like Firestorm";
+const APP_BUILD = "v2.7.2 (2026-12-18) - Linden trees and grass built like Firestorm";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -4743,71 +4743,210 @@ function mergeBufferGeometries(geometries) {
 
 // Linden trees and plants (pcode 255/111) take their size from the species
 // (the object's State byte), not from the prim scale, which for trees is
-// "very broken" (llvotree.cpp). [billboard_scale, billboard_ratio] per species
-// id, from indra/newview/app_settings/trees.xml; unknown ids fall back to the
-// first entry, as LLVOTree does.
-const LINDEN_TREE_SPECIES = [
-  [39.5, 1.1], [10.25, 1.0], [5.0, 1.25], [13.25, 1.0], [10.0, 1.0], [4.5, 0.9],
-  [13.5, 1.0], [22.5, 1.0], [25.0, 0.8], [33.0, 1.35], [10.0, 1.35], [12.5, 0.6],
-  [12.0, 0.675], [7.5, 0.5], [24.0, 1.3], [3.5, 0.85], [3.0, 1.0], [2.0, 1.0],
-  [4.9, 1.0], [2.5, 1.2], [4.9, 1.0],
+// "very broken" (llvotree.cpp). Branching parameters per species id, from
+// indra/newview/app_settings/trees.xml: [droop, twist, branches, depth,
+// scale_step, trunk_depth, branch_length, trunk_length, leaf_scale,
+// trunk_aspect, branch_aspect, taper]; unknown ids fall back to the first
+// entry, as LLVOTree does.
+const LINDEN_TREE_PARAMS = [
+  [60, 5, 5, 1, 0.7, 6, 8, 11.5, 22, 0.1, 0.05, 0.8], // 0 Pine 1,
+  [35, 3, 4, 3, 0.7, 0, 3, 3.8, 7, 0.15, 0.07, 0.3], // 1 Oak,
+  [10, 0, 6, 1, 0.5, 1, 0.5, 0.15, 7.5, 1, 0.08, 0.2], // 2 Tropical Bush 1,
+  [0, 0, 3, 1, 0.5, 0, 0.7, 9, 10, 0.035, 0.03, 0.7], // 3 Palm 1,
+  [30, 0, 3, 2, 0.7, 1, 2.75, 4, 5.5, 0.06, 0.05, 0.8], // 4 Dogwood,
+  [10, 0, 3, 1, 0.5, 1, 0.5, 0.15, 6, 1, 0.08, 0.2], // 5 Tropical Bush 2,
+  [0, 0, 3, 1, 0.5, 0, 0.7, 10, 7.5, 0.035, 0.03, 0.6], // 6 Palm 2,
+  [30, 0, 3, 4, 0.5, 0, 10, 10, 70, 0.05, 0.03, 0.5], // 7 Cypress 1,
+  [30, 0, 3, 4, 0.6, 3, 7.5, 10, 35, 0.05, 0.04, 0.5], // 8 Cypress 2,
+  [50, 7.5, 4, 2, 0.7, 6, 6, 10, 15.5, 0.1, 0.08, 0.7], // 9 Pine 2,
+  [8, 7, 3, 2, 0.6, 0, 3, 0.1, 20, 0.1, 0.075, 0.85], // 10 Plumeria,
+  [90, 2.5, 6, 1, 0.66, 8, 0, 4, 6.75, 0.1, 0.05, 0.85], // 11 Winter Pine 1,
+  [85, 3, 5, 1, 0.6, 8, 3, 4.5, 8, 0.06, 0.05, 0.8], // 12 Winter Aspen,
+  [140, 5, 6, 1, 0.6, 7, 0, 3, 5, 0.1, 0.05, 0.5], // 13 Winter Pine 2,
+  [20, 5, 3.6, 4, 0.6, 0, 12, 8, 33, 0.15, 0.08, 0.675], // 14 Eucalyptus,
+  [12, 0, 7, 1, 0.5, 0.1, 0.01, 0, 4, 1, 0.08, 0.2], // 15 Fern,
+  [0, 0, 5, 1, 0.5, 1, 0.5, 0.15, 5, 1, 0.08, 0.2], // 16 Eelgrass,
+  [0, 0, 6, 1, 0.7, 1, 0, 0, 2, 1, 1, 0], // 17 Sea Sword,
+  [-15, 0, 1, 1, 1, 3, 2.5, 0.75, 1.85, 0.04, 0.05, 0.8], // 18 Kelp 1,
+  [0, 0, 4, 1, 0.7, 1, 0, 0, 4, 1, 1, 0], // 19 Beach Grass 1,
+  [-15, 0, 1, 1, 1, 3, 2.5, 1.35, 2, 0.025, 0.05, 0.8], // 20 Kelp 2
 ];
-
-// Height in metres: LLVOTree::updateSpatialExtents, radius = |scale| * 0.05.
-function lindenTreeHeight(species, scale) {
-  const sp = LINDEN_TREE_SPECIES[species] || LINDEN_TREE_SPECIES[0];
-  const radius = Math.hypot(scale[0], scale[1], scale[2]) * 0.05;
-  return sp[0] * sp[1] * radius;
-}
 
 // Species texture of each Linden tree/plant (trees.xml texture_id). It is an
 // atlas: the leaf picture sits at u 0.52-0.98, v 0.52-1.0 (LEAF_* in
-// llvotree.cpp), the rest is bark.
+// llvotree.cpp), the bark in the left half.
 const LINDEN_TREE_TEXTURES = [
-  '0187babf-6c0d-5891-ebed-4ecab1426683', '8a515889-eac9-fb55-8eba-d2dc09eb32c8',
-  '5bc11cd6-2f40-071e-a8da-0903394204f9', 'ca4e8c27-473c-eb1c-2f5d-50ee3f07d85c',
-  '64367bd1-697e-b3e6-0b65-3f862a577366', 'cdd9a9fc-6d0b-f90d-8416-c72b6019bca8',
-  '2d784476-d0db-9979-0cff-9408745a7cf3', 'fb2ae204-3fd1-df33-594f-c9f882830e66',
-  '30047cec-269d-408e-0c30-b2603b887268', 'd691a01c-13b7-578d-57c0-5caef0b4e7e1',
-  '6de37e4e-7029-61f5-54b8-f5e63f983f58', '10d2a01a-0818-84b9-4b96-c2eb63256519',
-  '7c0cf89b-44b1-1ce2-dd74-07102a98ac2a', '67931331-0c02-4876-1255-28770896c6a2',
-  'a6162133-724b-54df-a12f-51cd070ad6f3', '8872f2b8-31db-42d8-580a-b3e4a91262de',
-  '96b4de31-f4fa-337d-ec78-451e3609769e', '5894e2e7-ab8d-edfa-e61c-18cf16854ba3',
-  '2caf1179-7861-6ff3-4b7d-46e17780bdfa', '18fb888b-e8f1-dce7-7da7-321d651ea6b0',
-  '2a4880b6-b7a3-690a-2049-bfbe38eafb9f',
+  '0187babf-6c0d-5891-ebed-4ecab1426683',
+  '8a515889-eac9-fb55-8eba-d2dc09eb32c8',
+  '5bc11cd6-2f40-071e-a8da-0903394204f9',
+  'ca4e8c27-473c-eb1c-2f5d-50ee3f07d85c',
+  '64367bd1-697e-b3e6-0b65-3f862a577366',
+  'cdd9a9fc-6d0b-f90d-8416-c72b6019bca8',
+  '2d784476-d0db-9979-0cff-9408745a7cf3',
+  'fb2ae204-3fd1-df33-594f-c9f882830e66',
+  '30047cec-269d-408e-0c30-b2603b887268',
+  'd691a01c-13b7-578d-57c0-5caef0b4e7e1',
+  '6de37e4e-7029-61f5-54b8-f5e63f983f58',
+  '10d2a01a-0818-84b9-4b96-c2eb63256519',
+  '7c0cf89b-44b1-1ce2-dd74-07102a98ac2a',
+  '67931331-0c02-4876-1255-28770896c6a2',
+  'a6162133-724b-54df-a12f-51cd070ad6f3',
+  '8872f2b8-31db-42d8-580a-b3e4a91262de',
+  '96b4de31-f4fa-337d-ec78-451e3609769e',
+  '5894e2e7-ab8d-edfa-e61c-18cf16854ba3',
+  '2caf1179-7861-6ff3-4b7d-46e17780bdfa',
+  '18fb888b-e8f1-dce7-7da7-321d651ea6b0',
+  '2a4880b6-b7a3-690a-2049-bfbe38eafb9f'
 ];
-const LINDEN_LEAF_UV = [0.52, 0.52, 0.98, 1.0];   // u0, v0, u1, v1
+const LINDEN_LEAF_UV = [0.52, 0.52, 0.98, 1.0];
 
 function lindenTreeTexture(species) {
   return LINDEN_TREE_TEXTURES[species] || LINDEN_TREE_TEXTURES[0];
 }
 
-// Three vertical quads crossed at 60 degrees, carrying the species' leaf
-// picture: the viewer's own far-distance look for these plants, and close to
-// what the near one gives for ferns, grasses and kelp. Width follows the
-// billboard ratio (height = width * ratio). The base sits at the object's
-// position, as the viewer grows the tree up from it.
+// Row-vector 4x4 matrices (p' = p * M), the LLMatrix4 convention, so the
+// branch recursion below reads line by line like genBranchPipeline.
+function _lmMul(a, b) {
+  const r = new Array(16);
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    r[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j] + a[i * 4 + 3] * b[12 + j];
+  }
+  return r;
+}
+function _lmScale(x, y, z) { return [x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1]; }
+function _lmTrans(x, y, z) { return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]; }
+function _lmRot(axis, deg) {
+  const c = Math.cos(deg * Math.PI / 180), s = Math.sin(deg * Math.PI / 180);
+  const m = _lmScale(1, 1, 1);
+  const [i, j] = axis === 'x' ? [1, 2] : axis === 'y' ? [2, 0] : [0, 1];
+  m[i * 5] = c; m[i * 4 + j] = s; m[j * 4 + i] = -s; m[j * 5] = c;
+  return m;
+}
+function _lmPoint(x, y, z, m) {
+  return [x * m[0] + y * m[4] + z * m[8] + m[12],
+          x * m[1] + y * m[5] + z * m[9] + m[13],
+          x * m[2] + y * m[6] + z * m[10] + m[14]];
+}
+
+// A Linden tree as Firestorm builds it up close (LLVOTree::updateMesh /
+// genBranchPipeline): the trunk and branches are tapered cylinders, each
+// branch tip carries two crossed leaf quads, all scaled by
+// radius = |scale| * 0.05 -- the prim scale itself is "very broken" for trees.
+// Trunk wind bend and the bark noise are left out. Z-up (SL) points are
+// turned into three's Y-up (x, z, -y) as they are written.
 function makeLindenTreeGeometry(species, scale) {
-  const sp = LINDEN_TREE_SPECIES[species] || LINDEN_TREE_SPECIES[0];
-  const h = Math.max(lindenTreeHeight(species, scale), 0.2);
-  const w = h / sp[1];
-  const [u0, v0, u1, v1] = LINDEN_LEAF_UV;
-  const pos = [], nrm = [], uv = [], idx = [];
-  for (let k = 0; k < 3; k++) {
-    const ang = k * Math.PI / 3;
-    const cx = Math.cos(ang) * w * 0.5, cz = Math.sin(ang) * w * 0.5;
-    const nx = -Math.sin(ang), nz = Math.cos(ang);
+  const t = LINDEN_TREE_PARAMS[species] || LINDEN_TREE_PARAMS[0];
+  const [droop0, twist, branches, depth, step, trunkDepth, branchLen, trunkLen,
+         leafScale, trunkAsp, branchAsp, taper] = t;
+  const radius = Math.max(Math.hypot(scale[0], scale[1], scale[2]) * 0.05, 0.01);
+  const droop = droop0 + 25;              // + 25 * (1 - |trunk bend|), no wind
+  const pos = [], uv = [], idx = [];
+  const put = (p, u, v) => { pos.push(p[0], p[2], -p[1]); uv.push(u, v); };
+  const SLICES = 6;
+  const cylinder = (m) => {
     const b = pos.length / 3;
-    pos.push(-cx, 0, -cz,  cx, 0, cz,  cx, h, cz,  -cx, h, -cz);
-    for (let i = 0; i < 4; i++) nrm.push(nx, 0, nz);
-    uv.push(u0, v0,  u1, v0,  u1, v1,  u0, v1);
-    idx.push(b, b + 1, b + 2,  b, b + 2, b + 3);
+    for (let k = 0; k <= 1; k++) {
+      const r = 0.65 * (k ? taper : 1);
+      for (let j = 0; j <= SLICES; j++) {
+        const a = (j / SLICES) * Math.PI * 2;
+        put(_lmPoint(Math.cos(a) * r, Math.sin(a) * r, k, m), (j / SLICES) * 0.49, 1 - k / 2);
+      }
+    }
+    for (let j = 0; j < SLICES; j++) {
+      const a = b + j, c = b + j + SLICES + 1;
+      idx.push(a, a + 1, c + 1, a, c + 1, c);
+    }
+  };
+  const [u0, v0, u1, v1] = LINDEN_LEAF_UV;
+  const leaves = (m) => {
+    for (const [dx, dy] of [[0.5, 0], [0, 0.5]]) {
+      const b = pos.length / 3;
+      put(_lmPoint(-dx, -dy, 0, m), u0, v0);
+      put(_lmPoint(dx, dy, 0, m), u1, v0);
+      put(_lmPoint(dx, dy, 1, m), u1, v1);
+      put(_lmPoint(-dx, -dy, 1, m), u0, v1);
+      idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    }
+  };
+  const gen = (m, d, td, sc) => {
+    const trunk = td > 0 || sc === 1;
+    const len = trunk ? trunkLen : branchLen;
+    const asp = trunk ? trunkAsp : branchAsp;
+    if (d > 0) {
+      const w = sc * len * asp;
+      if (w > 0 && len > 0) cylinder(_lmMul(_lmScale(w, w, sc * len), m));
+      const ct = 360 / branches;
+      for (let i = 0; i < Math.floor(branches); i++) {
+        const tm = _lmMul(_lmTrans(0, 0, sc * len), m);
+        const tw = i % 2 === 0 ? twist : -twist;
+        const rot = _lmMul(_lmMul(_lmRot('z', 20), _lmRot('y', droop)), _lmRot('z', (ct + tw) * i));
+        gen(_lmMul(rot, tm), d - 1, 0, sc * step);
+      }
+      if (td > 0) {
+        gen(_lmMul(_lmRot('z', 70.5), _lmMul(_lmTrans(0, 0, sc * len), m)), d, td - 1, sc * step);
+      }
+    } else {
+      const s = sc * leafScale;
+      leaves(_lmMul(_lmScale(s, s, s), m));
+    }
+  };
+  gen(_lmMul(_lmScale(radius, radius, radius), _lmMul(_lmRot('z', 90), _lmTrans(0, 0, -0.1))),
+      depth, trunkDepth, 1);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Linden grass (pcode 95), grass.xml: [texture_id, blade_size_x, blade_size_y].
+// The State byte is the species here too.
+const LINDEN_GRASS_SPECIES = [
+  ['6c4727b8-ac79-ba44-3b81-f9aa887b47eb', 1.35, 1.35],
+  ['79504bf5-c3ec-0763-6563-d843de66d0a1', 1, 0.66],
+  ['6c4727b8-ac79-ba44-3b81-f9aa887b47eb', 1.8, 1.8],
+  ['99bd60a2-3250-efc9-2e39-2fbcadefbecc', 1, 1],
+  ['7a2b3a4a-53c2-53ac-5716-aac7d743c020', 2.25, 2.25],
+  ['8f458549-173b-23ff-d4ff-bfaa5ea2371b', 2, 2]
+];
+
+function lindenGrassTexture(species) {
+  return (LINDEN_GRASS_SPECIES[species] || LINDEN_GRASS_SPECIES[0])[0];
+}
+
+// LLVOGrass: 32 blades scattered around the object with a normal
+// distribution (sd 0.15 x scale), each a quad 0.25*blade_size_x wide at the
+// base and 0.5*blade_size_y tall, randomly turned and sized by 0.5-1.5.
+// The prim scale only spreads the clump; it never makes a blade bigger.
+function makeLindenGrassGeometry(species, scale) {
+  const [, bx, by] = LINDEN_GRASS_SPECIES[species] || LINDEN_GRASS_SPECIES[0];
+  let seed = 0x2f6b;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 4294967296);
+  const pos = [], uv = [], idx = [];
+  const put = (x, y, z, u, v) => { pos.push(x, z, -y); uv.push(u, v); };
+  for (let i = 0; i < 32; i++) {
+    const r = Math.sqrt(-2 * Math.log(Math.max(rnd(), 1e-6)));
+    const a = 2 * Math.PI * rnd();
+    const x = r * Math.sin(a) * 0.15 * scale[0];
+    const y = r * Math.cos(a) * 0.15 * scale[1];
+    const rot = rnd() * Math.PI;
+    const wmod = 0.5 + rnd();
+    const xf = Math.sin(rot) * 0.25 * bx * wmod, yf = Math.cos(rot) * 0.25 * bx * wmod;
+    const dzx = rnd() * 0.0625, dzy = rnd() * 0.0625;
+    const h = 0.5 * by * wmod;
+    const b = pos.length / 3;
+    put(x + xf, y + yf, 0, 0, 0);
+    put(x - xf, y - yf, 0, 1, 0);
+    put(x - xf + dzx, y - yf + dzy, h, 1, 0.98);
+    put(x + xf + dzx, y + yf + dzy, h, 0, 0.98);
+    idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   geo.setIndex(idx);
+  geo.computeVertexNormals();
   return geo;
 }
 
@@ -7319,6 +7458,7 @@ function makePrimGeometry(shape, scale, detail = 'high', species = null) {
       return makeTreeGeometry(sx, sy, sz, lod);
     }
     case 'grass': {
+      if (species != null) return makeLindenGrassGeometry(species, scale);
       return makeGrassGeometry(sx, sy, sz);
     }
     case 'rock': {
@@ -7652,8 +7792,8 @@ function stepTextureAnims(t) {
 // A prim's material, or one per face for a box whose faces differ.
 function primMaterialsFor(msg, shape, priority, pbr) {
   const species = msg.species ?? objectMeshes.get(msg.localId)?.userData._treeSpecies;
-  if (shape === 'tree' && species != null) {
-    return makePrimMaterial(lindenTreeTexture(species), null, priority, shape,
+  if ((shape === 'tree' || shape === 'grass') && species != null) {
+    return makePrimMaterial(shape === 'grass' ? lindenGrassTexture(species) : lindenTreeTexture(species), null, priority, shape,
                             null, null, msg.localId, msg.parentId, null);
   }
   const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);

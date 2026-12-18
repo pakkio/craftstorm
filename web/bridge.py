@@ -4282,9 +4282,9 @@ class Session:
             # told us the id and CRC, and if last session stored that exact CRC
             # the object is unchanged and needs no round-trip at all.
             cached = self.disk_objects.get(local_id)
-            # Linden trees cached before the species was sent: ask again,
+            # Linden trees/grass cached before the species was sent: ask again,
             # otherwise they keep the wrong size and no leaf texture.
-            if cached and cached.get("obj", {}).get("pcode") in (PCODE_TREE, PCODE_TREE_NEW) \
+            if cached and cached.get("obj", {}).get("pcode") in (PCODE_TREE, PCODE_TREE_NEW, PCODE_GRASS) \
                     and "species" not in cached["obj"]:
                 cached = None
             if cached and cached.get("crc") == crc:
@@ -4731,7 +4731,7 @@ class Session:
             "scale": list(scale_raw), "pos": list(pos_raw), "rot": rot,
             "isAvatar": pcode == PCODE_AVATAR,
             # Linden tree/plant: the State byte is its species (trees.xml).
-            **({"species": state} if pcode in (PCODE_TREE, PCODE_TREE_NEW) else {}),
+            **({"species": state} if pcode in (PCODE_TREE, PCODE_TREE_NEW, PCODE_GRASS) else {}),
             "isSelf": full_id == self.agent_id,
             "shape": shape,
             "clickAction": click_action,
@@ -5221,7 +5221,7 @@ class Session:
                 "scale": scale, "pos": position, "rot": rot,
                 "isAvatar": pcode == PCODE_AVATAR,
             # Linden tree/plant: the State byte is its species (trees.xml).
-            **({"species": state} if pcode in (PCODE_TREE, PCODE_TREE_NEW) else {}),
+            **({"species": state} if pcode in (PCODE_TREE, PCODE_TREE_NEW, PCODE_GRASS) else {}),
                 "isSelf": full_id == self.agent_id,
                 "parentId": parent_id,
                 "sound": full_sound,

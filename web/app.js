@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.2 (2026-12-18) - Linden trees and grass built like Firestorm";
+const APP_BUILD = "v2.7.3 (2026-12-18) - Linden grass on the ground like Firestorm";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -1075,6 +1075,7 @@ function applyTerrainPatch(msg) {
   const key = `${msg.pi},${msg.pj}`;
   terrainPatchSize = msg.size;
   terrainPatches.set(key, { pi: msg.pi, pj: msg.pj, size: msg.size, heights: msg.heights });
+  regroundLindenGrassSoon();
   // Repaint this patch's texels in the water depth map (coalesces to one GPU
   // upload per frame via needsUpdate). The full repaint on sea-level change
   // lives in repositionGroundWater below.
@@ -4919,6 +4920,49 @@ function lindenGrassTexture(species) {
 // distribution (sd 0.15 x scale), each a quad 0.25*blade_size_x wide at the
 // base and 0.5*blade_size_y tall, randomly turned and sized by 0.5-1.5.
 // The prim scale only spreads the clump; it never makes a blade bigger.
+// Firestorm puts every blade's foot on the land under it (resolveHeightRegion)
+// and ignores the prim's height and rotation, so grass rezzed in a skybox
+// still grows on the ground below. The geometry keeps its as-built blades in
+// userData._grassBase and this moves each vertex down/up to the terrain.
+const lindenGrassMeshes = new Set();
+let _grassRegroundTimer = 0;
+
+function groundLindenGrass(mesh) {
+  const geo = mesh.geometry;
+  if (!geo || !geo.userData || !geo.userData._grassBase) return;
+  if (mesh.parent !== scene) return;          // linked grass: leave it to the linkset
+  mesh.quaternion.set(0, 0, 0, 1);
+  lindenGrassMeshes.add(mesh);
+  const base = geo.userData._grassBase;
+  const attr = geo.getAttribute('position');
+  const arr = attr.array;
+  const sx = mesh.position.x, sy = -mesh.position.z, sz = mesh.position.y;
+  // Blade vertices (makeLindenGrassGeometry): 0 and 1 the feet, 2 the top
+  // above foot 1, 3 the top above foot 0. Three frame: sim x = x, sim y = -z.
+  const FOOT = [0, 1, 1, 0];
+  for (let i = 0; i < base.length; i += 12) {
+    const g = [0, 1].map((f) => terrainHeightAt(sx + base[i + f * 3], sy - base[i + f * 3 + 2]) - sz);
+    for (let v = 0; v < 4; v++) {
+      const o = i + v * 3;
+      arr[o] = base[o]; arr[o + 1] = base[o + 1] + g[FOOT[v]]; arr[o + 2] = base[o + 2];
+    }
+  }
+  attr.needsUpdate = true;
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+}
+
+function regroundLindenGrassSoon() {
+  if (_grassRegroundTimer || lindenGrassMeshes.size === 0) return;
+  _grassRegroundTimer = setTimeout(() => {
+    _grassRegroundTimer = 0;
+    for (const m of lindenGrassMeshes) {
+      if (!m.parent) { lindenGrassMeshes.delete(m); continue; }
+      groundLindenGrass(m);
+    }
+  }, 250);
+}
+
 function makeLindenGrassGeometry(species, scale) {
   const [, bx, by] = LINDEN_GRASS_SPECIES[species] || LINDEN_GRASS_SPECIES[0];
   let seed = 0x2f6b;
@@ -4947,6 +4991,7 @@ function makeLindenGrassGeometry(species, scale) {
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   geo.setIndex(idx);
   geo.computeVertexNormals();
+  geo.userData._grassBase = Float32Array.from(pos);
   return geo;
 }
 
@@ -8138,6 +8183,7 @@ function upsertObject(msg) {
   const seatedParent = (isAvatar && msg.parentId) ? objectMeshes.get(msg.parentId) : null;
   placeAvatarOrPrim(mesh, isAvatar, msg.pos, msg.rot, seatedParent);
   updateInstancedPlacement(msg.localId, mesh, msg.pos);
+  if (!isAvatar && mesh.userData._shape === 'grass' && mesh.userData._treeSpecies != null) groundLindenGrass(mesh);
 
   // Particles attachment
   if (!isAvatar && msg.particle) {

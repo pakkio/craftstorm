@@ -94,6 +94,15 @@
     padding: 6px 10px; font-size: 13px; display: none;
   }
   #implog div { margin: 2px 0; }
+  #implog .im-reply {
+    position: sticky; bottom: -8px; display: none; gap: 6px; margin: 6px 0 0; padding: 4px 0 2px;
+    background: rgba(20,12,28,.92);
+  }
+  .im-reply input {
+    flex: 1; min-width: 0; font: 13px var(--font); color: var(--text); background: rgba(20,12,28,.85);
+    border: 1px solid rgba(167,139,250,.55); border-radius: 6px; padding: 4px 8px;
+  }
+  .im-reply input:focus { outline: none; border-color: #b79cff; }
   #implog .im-name { color: #d18aff; font-weight: 600; }
   #implog .im-out { color: #8ab8ff; font-style: italic; }
   #implog .im-head { color: #b79ced; font-size: 11px; letter-spacing: 1px; border-bottom: 1px solid rgba(150,110,220,.3); padding-bottom: 2px; margin-bottom: 4px; }
@@ -906,6 +915,6 @@
   <script type="module" src="ui/inventory.js?v=2.4.2"></script>
   <script type="module" src="ui/editor.js?v=2.4.2"></script>
   <script type="module" src="ui/map.js?v=7"></script>
-  <script type="module" src="app.js?v=2.6.16"></script>
+  <script type="module" src="app.js?v=2.6.17"></script>
 </body>
 </html>

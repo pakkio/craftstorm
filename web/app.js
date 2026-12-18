@@ -18,7 +18,7 @@ import { BridgeClient } from './runtime/bridge_client.js';
 import { VoiceClient } from './voice/voice_client.js?v=2.6.7';
 import { parseChatCommand } from './input/chat_commands.js';
 import { createTouchControls, wantsTouchUI, LOOK_RATE } from './input/touch_controls.js';
-import { createImPanel } from './ui/im_panel.js';
+import { createImPanel } from './ui/im_panel.js?v=2.6.17';
 import { createScriptDialogs } from './ui/script_dialogs.js';
 import { createObjectRegistry } from './scene/object_registry.js';
 import { sculptGridResolution } from './assets/sculpt_grid.js';
@@ -42,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.16 (2026-12-18) - Friends on Ctrl+F, nearby people on Ctrl+P, find and online filter";
+const APP_BUILD = "v2.6.17 (2026-12-18) - Reply box in the IM panel";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -9847,7 +9847,8 @@ function nearestAvDist() {
   }
   return best;
 }
-const imPanel = createImPanel({ document, nearestAvatarDistance: nearestAvDist });
+const imPanel = createImPanel({ document, nearestAvatarDistance: nearestAvDist,
+  onReply: (target, text) => sendImToTarget({ fullId: target.fullId, label: target.label, isNPC: false }, text) });
 // Peer agent UUID -> {sessionId, name}, learned from inbound session traffic
 // (see case 'im'). /im answers inside the session when one is known.
 const imSessions = new Map();

@@ -4,7 +4,7 @@ import { isWireframe, setWireframe, toggleWireframe } from './wireframe.js';
 import { textureEdgeForPriority } from './assets/texture_lod.js';
 import { createTextureBlobStore } from './assets/idb_texture_store.js';
 import { buildTextureUrl, detectWebPSupport } from './assets/texture_format.js';
-import { estimateScreenPx, tinyVisibility } from './assets/screen_lod.js';
+import { estimateScreenPx, tinyVisibility, meshLodLevel, MESH_LOD_NAMES } from './assets/screen_lod.js?v=2.6.21';
 import { filterPickRoots } from './assets/raycast_budget.js';
 import { createWorldAudio, DEFAULT_LEVELS } from './assets/world_audio.js';
 import { intersectObjectsAccelerated, queueGeometryBVH, cancelGeometryBVH, bvhBuildStats } from './assets/bvh.js';
@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.20 (2026-12-18) - gentle catch-up when the sim is ahead";
+const APP_BUILD = "v2.6.21 (2026-12-18) - Firestorm mesh LOD (4 levels by screen size)";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -5156,50 +5156,47 @@ function startSculptBuild(mesh, sculptId, sculptType, sculptFlags, scale) {
 const meshAssetCache = new Map();
 const pendingMeshFetches = new Map();
 
-// Mesh LOD: SL mesh assets ship several detail levels and this viewer used to
-// draw the highest one at every distance -- a region of it is millions of
-// triangles the GPU then spends most of the frame on. Static (unrigged) mesh
-// objects beyond MESH_LOD_FAR switch to the asset's low LOD (bridge
-// /mesh/<id>?lod=low) and back inside MESH_LOD_NEAR; the gap is hysteresis so
-// nothing flips on the boundary. Collision only probes a few metres out, so
-// the swap never changes what you can walk into.
-const MESH_LOD_FAR = 35, MESH_LOD_NEAR = 28;
-const MESH_LOD_MAX_INFLIGHT = 4;
-const meshAssetLowCache = new Map();   // meshId -> low-LOD mesh data
-const meshLowFetches = new Map();      // meshId -> Promise<data|null>
-const meshLowUseless = new Set();      // rigged, no real low LOD, or face-count mismatch
-const meshLodStats = { low: 0, swaps: 0 };
+// Mesh LOD, the way Firestorm does it: SL mesh assets ship four detail levels
+// (high, medium, low, lowest) and the viewer draws the one that fits the
+// object's size on screen (assets/screen_lod.js meshLodLevel, same formula
+// and thresholds as LLVOVolume). Drawing high at every distance up to 70 m
+// put 5M+ triangles in a frame. A level the asset lacks, or that saves
+// little, keeps the next better one. Rigged meshes stay full detail.
+const MESH_LOD_MAX_INFLIGHT = 6;
+const meshLodCache = new Map();     // `${meshId}|${lod}` -> mesh data
+const meshLodFetches = new Map();   // `${meshId}|${lod}` -> Promise<data|null>
+const meshLodUseless = new Set();   // `${meshId}|${lod}`: missing, rigged, mismatched or not cheaper
+const meshLodStats = { low: 0, swaps: 0 };   // low = objects below high detail
 function meshDataTris(data) {
   let n = 0;
   for (const f of (data && data.faces) || []) n += f.indices ? f.indices.length / 3 : (f.positions?.length || 0) / 9;
   return n;
 }
-function fetchLowMesh(meshId) {
-  let p = meshLowFetches.get(meshId);
+function fetchMeshLod(meshId, lod) {
+  const key = `${meshId}|${lod}`;
+  let p = meshLodFetches.get(key);
   if (p) return p;
-  p = fetch(`/mesh/${meshId}?fmt=${MESH_FORMAT}&lod=low`)
+  p = fetch(`/mesh/${meshId}?fmt=${MESH_FORMAT}&lod=${lod}`)
     .then((res) => (res.ok ? res.json() : null))
     .catch(() => null)
     .then((data) => {
-      meshLowFetches.delete(meshId);
+      meshLodFetches.delete(key);
       const high = meshAssetCache.get(meshId);
-      // Rigged assets follow their wearer's skeleton and stay full detail; an
-      // asset whose "low" LOD saves little is not worth a second geometry.
       if (!data || !data.faces || data.skin ||
-          (high && (data.faces.length !== high.faces.length || meshDataTris(data) > meshDataTris(high) * 0.7))) {
-        meshLowUseless.add(meshId);
+          (high && (data.faces.length !== high.faces.length || meshDataTris(data) > meshDataTris(high) * 0.85))) {
+        meshLodUseless.add(key);
         return null;
       }
-      meshAssetLowCache.set(meshId, data);
+      meshLodCache.set(key, data);
       return data;
     });
-  meshLowFetches.set(meshId, p);
+  meshLodFetches.set(key, p);
   return p;
 }
 function swapMeshLodGeometry(mesh, data, lod) {
   const ud = mesh.userData;
   const matCount = Array.isArray(mesh.material) ? mesh.material.length : 1;
-  if (data.faces.length !== matCount) { meshLowUseless.add(ud._meshId); return; }
+  if (data.faces.length !== matCount) { meshLodUseless.add(`${ud._meshId}|${lod}`); return; }
   const token = Symbol('mesh-lod');
   ud._meshLodToken = token;
   ud._meshLodPending = true;
@@ -5213,14 +5210,30 @@ function swapMeshLodGeometry(mesh, data, lod) {
     }
     const old = mesh.geometry;
     mesh.geometry = geo;
+    // The radius belongs to the object, not to this level's triangles.
+    if (ud._lodRadiusGeo === old) ud._lodRadiusGeo = geo;
     disposeGeometry(old);
-    if (ud._meshLod === 'low' && lod === 'high') meshLodStats.low--;
-    if (ud._meshLod !== 'low' && lod === 'low') meshLodStats.low++;
+    const wasLow = (ud._meshLod || 'high') !== 'high';
+    if (wasLow && lod === 'high') meshLodStats.low--;
+    if (!wasLow && lod !== 'high') meshLodStats.low++;
     ud._meshLod = lod;
     meshLodStats.swaps++;
     if (lod === 'high') { try { queueGeometryBVH(geo); } catch {} }
     updateSpatialHash(ud._localId);
   }).catch(() => { if (ud._meshLodToken === token) ud._meshLodPending = false; });
+}
+function meshLodRadius(mesh) {
+  const ud = mesh.userData;
+  if (ud._lodRadiusGeo === mesh.geometry && ud._lodRadius > 0) return ud._lodRadius;
+  const geo = mesh.geometry;
+  if (!geo.boundingSphere) { try { geo.computeBoundingSphere(); } catch {} }
+  let radius = geo.boundingSphere ? geo.boundingSphere.radius : 0;
+  const sc = ud._scale;
+  if (radius > 0 && Array.isArray(sc)) {
+    radius *= Math.max(Math.abs(sc[0]) || 0, Math.abs(sc[1]) || 0, Math.abs(sc[2]) || 0, 0.001);
+  }
+  if (radius > 0) { ud._lodRadius = radius; ud._lodRadiusGeo = geo; }
+  return radius;
 }
 function updateMeshAssetLod(mesh, dist) {
   const ud = mesh.userData;
@@ -5229,20 +5242,22 @@ function updateMeshAssetLod(mesh, dist) {
   // Still on its placeholder or mid-build (empty geometry): nothing to swap yet.
   if (ud._deferredMeshAsset || !(mesh.geometry?.attributes?.position?.count > 0)) return;
   const cur = ud._meshLod || 'high';
-  const k = lodFactor * lodSizeScale(ud._lodRadius);
-  const want = cur === 'high' ? (dist > MESH_LOD_FAR * k ? 'low' : 'high') : (dist < MESH_LOD_NEAR * k ? 'high' : 'low');
+  const radius = meshLodRadius(mesh);
+  let level = meshLodLevel(radius, dist, lodFactor, camera.fov, MESH_LOD_NAMES.indexOf(cur));
+  // A level the asset cannot give us: use the next better one.
+  while (level < 3 && meshLodUseless.has(`${meshId}|${MESH_LOD_NAMES[level]}`)) level++;
+  const want = MESH_LOD_NAMES[level];
   if (want === cur) return;
   if (want === 'high') {
     const high = meshAssetCache.get(meshId);
     if (high) swapMeshLodGeometry(mesh, high, 'high');
     return;
   }
-  if (meshLowUseless.has(meshId)) return;
-  const low = meshAssetLowCache.get(meshId);
-  if (low) { swapMeshLodGeometry(mesh, low, 'low'); return; }
-  if (!meshLowFetches.has(meshId) && meshLowFetches.size >= MESH_LOD_MAX_INFLIGHT) return;
+  const data = meshLodCache.get(`${meshId}|${want}`);
+  if (data) { swapMeshLodGeometry(mesh, data, want); return; }
+  if (!meshLodFetches.has(`${meshId}|${want}`) && meshLodFetches.size >= MESH_LOD_MAX_INFLIGHT) return;
   // Next cull pass picks the cached data up; no callback fan-out here.
-  fetchLowMesh(meshId);
+  fetchMeshLod(meshId, want);
 }
 // Session-cumulative asset download accounting (mesh + sculpt share a counter).
 let meshIssued = 0, meshSettled = 0;
@@ -5942,7 +5957,7 @@ function applyMeshDataToMesh(targetMesh, meshData, scale, textureIds, priority) 
   targetMesh.userData._riggedHost = host;
   targetMesh.userData._isMeshAsset = true;
   // A full re-dress builds from the high-LOD data: forget any LOD swap.
-  if (targetMesh.userData._meshLod === 'low') meshLodStats.low--;
+  if ((targetMesh.userData._meshLod || 'high') !== 'high') meshLodStats.low--;
   targetMesh.userData._meshLod = 'high';
   targetMesh.userData._meshLodToken = null;
   targetMesh.userData._meshLodPending = false;

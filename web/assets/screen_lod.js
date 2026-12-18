@@ -29,3 +29,32 @@ export function tinyVisibility(prevVisible, px, scale = 1) {
   if (px > TINY_SHOW_PX * scale) return true;
   return prevVisible;
 }
+
+// Firestorm / LL viewer mesh LOD (LLVOVolume::calcLOD + computeLODDetail):
+// near the camera the distance is ramped down (closer than 2 x LOD factor
+// metres counts as nearer still), corrected for the field of view, then the
+// angle tan = lodFactor * radius / distance picks the level against
+// LLVolumeLODGroup::BASE_THRESHOLDS {0.03, 0.06, 0.24}.
+// Levels: 0 lowest, 1 low, 2 medium, 3 high. `cur` adds 10% hysteresis so an
+// object on a boundary does not flip back and forth.
+export const MESH_LOD_NAMES = ['lowest', 'low', 'medium', 'high'];
+const LOD_THRESHOLDS = [0.03, 0.06, 0.24];
+export function meshLodLevel(radius, dist, lodFactor = 2, fovDeg = 60, cur = null) {
+  if (!(radius > 0)) return 3;
+  let d = Math.max(0, dist);
+  const ramp = lodFactor * 2;
+  if (d < ramp) d = (d / ramp) * (d / ramp) * ramp;
+  d *= 60 / Math.max(1, fovDeg);
+  if (d <= 0) return 3;
+  const tan = lodFactor * radius / d;
+  let level = 3;
+  for (let i = 0; i < LOD_THRESHOLDS.length; i++) {
+    if (tan <= LOD_THRESHOLDS[i]) { level = i; break; }
+  }
+  if (cur != null && level !== cur) {
+    // Only move when clearly past the boundary between cur and level.
+    const edge = LOD_THRESHOLDS[Math.min(level, cur)];
+    if (Math.abs(tan - edge) < edge * 0.1) return cur;
+  }
+  return level;
+}

@@ -6404,6 +6404,24 @@ def _vec2_coords(val, default):
     return default
 
 
+# Which slices to try for each requested level, best first. Firestorm draws
+# four levels by on-screen size; a missing level falls back to the nearest
+# one that exists ("low" keeps its old order so cached files stay valid).
+_MESH_LOD_ORDER = {
+    "high": ("high_lod", "medium_lod", "low_lod", "lowest_lod", "lod"),
+    "medium": ("medium_lod", "high_lod", "low_lod", "lowest_lod", "lod"),
+    "low": ("low_lod", "lowest_lod", "medium_lod", "high_lod", "lod"),
+    "lowest": ("lowest_lod", "low_lod", "medium_lod", "high_lod", "lod"),
+}
+
+
+def _mesh_lod_key(mesh_id, lod):
+    """(normalised lod, cache id). High keeps the bare id as its cache key so
+    existing disk caches stay valid."""
+    lod = lod if lod in _MESH_LOD_ORDER else "high"
+    return lod, (mesh_id if lod == "high" else f"{mesh_id}_{lod}")
+
+
 def _decode_mesh_asset(raw_bytes, lod="high"):
     if not raw_bytes:
         return None
@@ -6466,8 +6484,7 @@ def _decode_mesh_asset(raw_bytes, lod="high"):
     # for the cheap far-away version (low, then lowest, then whatever exists)
     # that the browser swaps in beyond its mesh LOD distance.
     lod_model = None
-    lod_order = (("low_lod", "lowest_lod", "medium_lod", "high_lod", "lod") if lod == "low"
-                 else ("high_lod", "medium_lod", "low_lod", "lowest_lod", "lod"))
+    lod_order = _MESH_LOD_ORDER.get(lod, _MESH_LOD_ORDER["high"])
     for lod_key in lod_order:
         if lod_key in parsed_header:
             val = parsed_header[lod_key]
@@ -7478,9 +7495,7 @@ def _mesh_cache_load_gz(mesh_id):
 async def _get_mesh(mesh_id, agent_id=None, lod="high", session=None):
     """Decoded mesh JSON for one asset: memory -> disk -> grid. Raises
     AssetHTTPError. Shared by the HTTP route and the prefetcher."""
-    lod = "low" if lod == "low" else "high"
-    # High keeps the bare id as its cache key so existing disk caches stay valid.
-    cache_id = mesh_id if lod == "high" else f"{mesh_id}_low"
+    lod, cache_id = _mesh_lod_key(mesh_id, lod)
     json_bytes = _mem_cache_get(MESH_JSON_CACHE, cache_id, MESH_CACHE_MAX_ENTRIES)
     if json_bytes is None:
         # Decoded LLSD mesh geometry is expensive to rebuild and was previously
@@ -7540,8 +7555,7 @@ async def _get_mesh(mesh_id, agent_id=None, lod="high", session=None):
 async def _get_mesh_gz(mesh_id, agent_id=None, lod="high"):
     """The same mesh, gzip-compressed once and kept, so a browser that accepts
     gzip gets a few hundred KB instead of several MB of JSON."""
-    lod = "low" if lod == "low" else "high"
-    cache_id = mesh_id if lod == "high" else f"{mesh_id}_low"
+    lod, cache_id = _mesh_lod_key(mesh_id, lod)
     loop = asyncio.get_event_loop()
     gz = _mem_cache_get(MESH_GZ_CACHE, cache_id, MESH_CACHE_MAX_ENTRIES)
     if gz is None:

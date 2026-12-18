@@ -42,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.8 (2026-12-17) - Fix llTargetOmega spin axis order (parent/world frame)";
+const APP_BUILD = "v2.6.11 (2026-12-18) - Linden trees and plants sized by species, with their leaf texture";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -4737,13 +4737,54 @@ function lindenTreeHeight(species, scale) {
   return sp[0] * sp[1] * radius;
 }
 
-// The viewer grows the tree up from the object's position, so the base sits
-// at the origin instead of half the height below it.
-function makeLindenTreeGeometry(species, scale, lod) {
+// Species texture of each Linden tree/plant (trees.xml texture_id). It is an
+// atlas: the leaf picture sits at u 0.52-0.98, v 0.52-1.0 (LEAF_* in
+// llvotree.cpp), the rest is bark.
+const LINDEN_TREE_TEXTURES = [
+  '0187babf-6c0d-5891-ebed-4ecab1426683', '8a515889-eac9-fb55-8eba-d2dc09eb32c8',
+  '5bc11cd6-2f40-071e-a8da-0903394204f9', 'ca4e8c27-473c-eb1c-2f5d-50ee3f07d85c',
+  '64367bd1-697e-b3e6-0b65-3f862a577366', 'cdd9a9fc-6d0b-f90d-8416-c72b6019bca8',
+  '2d784476-d0db-9979-0cff-9408745a7cf3', 'fb2ae204-3fd1-df33-594f-c9f882830e66',
+  '30047cec-269d-408e-0c30-b2603b887268', 'd691a01c-13b7-578d-57c0-5caef0b4e7e1',
+  '6de37e4e-7029-61f5-54b8-f5e63f983f58', '10d2a01a-0818-84b9-4b96-c2eb63256519',
+  '7c0cf89b-44b1-1ce2-dd74-07102a98ac2a', '67931331-0c02-4876-1255-28770896c6a2',
+  'a6162133-724b-54df-a12f-51cd070ad6f3', '8872f2b8-31db-42d8-580a-b3e4a91262de',
+  '96b4de31-f4fa-337d-ec78-451e3609769e', '5894e2e7-ab8d-edfa-e61c-18cf16854ba3',
+  '2caf1179-7861-6ff3-4b7d-46e17780bdfa', '18fb888b-e8f1-dce7-7da7-321d651ea6b0',
+  '2a4880b6-b7a3-690a-2049-bfbe38eafb9f',
+];
+const LINDEN_LEAF_UV = [0.52, 0.52, 0.98, 1.0];   // u0, v0, u1, v1
+
+function lindenTreeTexture(species) {
+  return LINDEN_TREE_TEXTURES[species] || LINDEN_TREE_TEXTURES[0];
+}
+
+// Three vertical quads crossed at 60 degrees, carrying the species' leaf
+// picture: the viewer's own far-distance look for these plants, and close to
+// what the near one gives for ferns, grasses and kelp. Width follows the
+// billboard ratio (height = width * ratio). The base sits at the object's
+// position, as the viewer grows the tree up from it.
+function makeLindenTreeGeometry(species, scale) {
+  const sp = LINDEN_TREE_SPECIES[species] || LINDEN_TREE_SPECIES[0];
   const h = Math.max(lindenTreeHeight(species, scale), 0.2);
-  const w = h * 0.6;
-  const geo = makeTreeGeometry(w, h, w, lod);
-  geo.translate(0, h * 0.5, 0);
+  const w = h / sp[1];
+  const [u0, v0, u1, v1] = LINDEN_LEAF_UV;
+  const pos = [], nrm = [], uv = [], idx = [];
+  for (let k = 0; k < 3; k++) {
+    const ang = k * Math.PI / 3;
+    const cx = Math.cos(ang) * w * 0.5, cz = Math.sin(ang) * w * 0.5;
+    const nx = -Math.sin(ang), nz = Math.cos(ang);
+    const b = pos.length / 3;
+    pos.push(-cx, 0, -cz,  cx, 0, cz,  cx, h, cz,  -cx, h, -cz);
+    for (let i = 0; i < 4; i++) nrm.push(nx, 0, nz);
+    uv.push(u0, v0,  u1, v0,  u1, v1,  u0, v1);
+    idx.push(b, b + 1, b + 2,  b, b + 2, b + 3);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
   return geo;
 }
 
@@ -7227,7 +7268,7 @@ function makePrimGeometry(shape, scale, detail = 'high', species = null) {
   const rings = lod ? 6 : 12;
   switch (shape) {
     case 'tree': {
-      if (species != null) return makeLindenTreeGeometry(species, scale, lod);
+      if (species != null) return makeLindenTreeGeometry(species, scale);
       return makeTreeGeometry(sx, sy, sz, lod);
     }
     case 'grass': {
@@ -7563,6 +7604,11 @@ function stepTextureAnims(t) {
 
 // A prim's material, or one per face for a box whose faces differ.
 function primMaterialsFor(msg, shape, priority, pbr) {
+  const species = msg.species ?? objectMeshes.get(msg.localId)?.userData._treeSpecies;
+  if (shape === 'tree' && species != null) {
+    return makePrimMaterial(lindenTreeTexture(species), null, priority, shape,
+                            null, null, msg.localId, msg.parentId, null);
+  }
   const texIds = msg.textureIds && msg.textureIds.length ? msg.textureIds : (msg.textureId ? [msg.textureId] : []);
   // A box only needs the six-material array when its faces genuinely
   // differ. The sim sends a full per-face TextureEntry even when every

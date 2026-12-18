@@ -4115,6 +4115,11 @@ class Session:
             # told us the id and CRC, and if last session stored that exact CRC
             # the object is unchanged and needs no round-trip at all.
             cached = self.disk_objects.get(local_id)
+            # Linden trees cached before the species was sent: ask again,
+            # otherwise they keep the wrong size and no leaf texture.
+            if cached and cached.get("obj", {}).get("pcode") in (PCODE_TREE, PCODE_TREE_NEW) \
+                    and "species" not in cached["obj"]:
+                cached = None
             if cached and cached.get("crc") == crc:
                 self.objects[local_id] = cached["obj"]
                 # The sim repeats no overrides for an object we say we hold.

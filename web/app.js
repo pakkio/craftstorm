@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.0 (2026-12-18) - Firestorm mesh LOD, friends, history, saved accounts, Linden trees";
+const APP_BUILD = "v2.7.1 (2026-12-18) - no sun shadows on integrated GPUs, like Firestorm";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -261,7 +261,12 @@ const hemiLight = new THREE.HemisphereLight(0xdfefff, 0x4a5a3a, 0.9);
 scene.add(hemiLight);
 const sun = new THREE.DirectionalLight(0xfff8e8, 1.4);
 sun.position.set(120, 180, 80);
-sun.castShadow = SHADOWS_DEFAULT && !SAFE_MODE;
+// Like Firestorm on integrated graphics (Advanced Lighting off, so no sun
+// shadows): on a weak GPU the shadow pass draws the scene a second time and
+// measured 12.5k draws instead of 5k per frame on Intel UHD. ?shadows=1 forces it.
+const SHADOWS_ON_START = SHADOWS_DEFAULT && !SAFE_MODE &&
+  (!WEAK_GPU || /[?&]shadows=1/.test(location.search));
+sun.castShadow = SHADOWS_ON_START;
 sun.shadow.mapSize.set(WEAK_GPU ? 1024 : 2048, WEAK_GPU ? 1024 : 2048);
 sun.shadow.camera.near = 0.5;
 sun.shadow.camera.far = 600;
@@ -276,7 +281,7 @@ scene.add(sun);
 // shadow flag lets three re-key its programs once (one hitch), then every
 // frame skips the whole shadow pass. sun.castShadow=false needs no
 // material bookkeeping from us.
-let shadowsShed = !(SHADOWS_DEFAULT && !SAFE_MODE);
+let shadowsShed = !SHADOWS_ON_START;
 if (SAFE_MODE && SHADOWS_DEFAULT) sun.castShadow = false; // (already false unless ?shadows=1 forced it on)
 let shadowRecoverT = 0;
 const ambientLight = new THREE.AmbientLight(0xffffff, 0.35);
@@ -14570,7 +14575,7 @@ function updateShedLevel(dt) {
   // safe mode never auto-recovers (reload without ?safe=1 for full quality).
   if (!shadowsShed && loadAvgMs > 250) {
     shadowsShed = true; shadowRecoverT = 0; sun.castShadow = false;
-  } else if (shadowsShed && !SAFE_MODE && SHADOWS_DEFAULT && shedLevel === 0 && loadAvgMs < 30) {
+  } else if (shadowsShed && SHADOWS_ON_START && shedLevel === 0 && loadAvgMs < 30) {
     shadowRecoverT += dt;
     if (shadowRecoverT > 10) { shadowsShed = false; sun.castShadow = true; shadowRecoverT = 0; }
   } else {

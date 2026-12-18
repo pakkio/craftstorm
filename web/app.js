@@ -4718,6 +4718,35 @@ function mergeBufferGeometries(geometries) {
   return merged;
 }
 
+// Linden trees and plants (pcode 255/111) take their size from the species
+// (the object's State byte), not from the prim scale, which for trees is
+// "very broken" (llvotree.cpp). [billboard_scale, billboard_ratio] per species
+// id, from indra/newview/app_settings/trees.xml; unknown ids fall back to the
+// first entry, as LLVOTree does.
+const LINDEN_TREE_SPECIES = [
+  [39.5, 1.1], [10.25, 1.0], [5.0, 1.25], [13.25, 1.0], [10.0, 1.0], [4.5, 0.9],
+  [13.5, 1.0], [22.5, 1.0], [25.0, 0.8], [33.0, 1.35], [10.0, 1.35], [12.5, 0.6],
+  [12.0, 0.675], [7.5, 0.5], [24.0, 1.3], [3.5, 0.85], [3.0, 1.0], [2.0, 1.0],
+  [4.9, 1.0], [2.5, 1.2], [4.9, 1.0],
+];
+
+// Height in metres: LLVOTree::updateSpatialExtents, radius = |scale| * 0.05.
+function lindenTreeHeight(species, scale) {
+  const sp = LINDEN_TREE_SPECIES[species] || LINDEN_TREE_SPECIES[0];
+  const radius = Math.hypot(scale[0], scale[1], scale[2]) * 0.05;
+  return sp[0] * sp[1] * radius;
+}
+
+// The viewer grows the tree up from the object's position, so the base sits
+// at the origin instead of half the height below it.
+function makeLindenTreeGeometry(species, scale, lod) {
+  const h = Math.max(lindenTreeHeight(species, scale), 0.2);
+  const w = h * 0.6;
+  const geo = makeTreeGeometry(w, h, w, lod);
+  geo.translate(0, h * 0.5, 0);
+  return geo;
+}
+
 function makeTreeGeometry(sx, sy, sz, lod) {
   const segs = lod ? 6 : 10;
   const trunkH = sy * 0.45;
@@ -6914,7 +6943,7 @@ function unInstance(localId, mesh) {
   const scale = mesh.userData._scale || [1, 1, 1];
   mesh.scale.set(1, 1, 1);
   disposeGeometry(mesh.geometry);
-  mesh.geometry = makePrimGeometry(shape, scale, mesh.userData._detail || 'high');
+  mesh.geometry = makePrimGeometry(shape, scale, mesh.userData._detail || 'high', mesh.userData._treeSpecies);
 }
 
 function releaseInstance(localId) {
@@ -7191,13 +7220,14 @@ function swapVolumeAsync(localId, mesh, vp, scale, detail) {
   });
 }
 
-function makePrimGeometry(shape, scale, detail = 'high') {
+function makePrimGeometry(shape, scale, detail = 'high', species = null) {
   const sx = Math.max(scale[0], 0.05), sy = Math.max(scale[2], 0.05), sz = Math.max(scale[1], 0.05);
   const lod = detail === 'low';
   const segs = lod ? 8 : 16;
   const rings = lod ? 6 : 12;
   switch (shape) {
     case 'tree': {
+      if (species != null) return makeLindenTreeGeometry(species, scale, lod);
       return makeTreeGeometry(sx, sy, sz, lod);
     }
     case 'grass': {
@@ -7633,13 +7663,14 @@ function upsertObject(msg) {
         mesh.userData._realMaterial = materials;
         assignInstance(msg.localId, instKey, shape, materials);
       } else {
-        mesh = new THREE.Mesh(volGeo || makePrimGeometry(shape, scale), materials);
+        mesh = new THREE.Mesh(volGeo || makePrimGeometry(shape, scale, 'high', msg.species), materials);
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         if (volGeo) mesh.userData._volume = true;
       }
       mesh.userData._shape = shape;
       mesh.userData._scale = scale;
+      mesh.userData._treeSpecies = msg.species ?? null;
       mesh.userData._primTex = { texIds, faceColors, faceXf, priority, shape, pbr };
       mesh.userData._pbrSig = pbrSignature(pbr);
       if (volGeo) fitVolumeMaterials(mesh);
@@ -7666,6 +7697,7 @@ function upsertObject(msg) {
     const priority = meshTexturePriority(mesh);
     mesh.userData._shape = shape;
     mesh.userData._scale = msg.scale;
+    if (msg.species != null) mesh.userData._treeSpecies = msg.species;
     mesh.userData._vp = msg.volumeParams || null;
     if (mesh.userData._instanceKey && hasVolumeFeatures(msg.volumeParams, shape)) {
       // It has just been revealed to need its own swept geometry.
@@ -7697,7 +7729,7 @@ function upsertObject(msg) {
           && estimateVolumeTris(msg.volumeParams, detail) >= VOLUME_WORKER_MIN_TRIS;
         const rebuilt = (!volAsync && wantVol)
           ? buildVolumeGeometry(msg.volumeParams, msg.scale, detail) : null;
-        const geom = rebuilt || makePrimGeometry(shape, msg.scale, detail);
+        const geom = rebuilt || makePrimGeometry(shape, msg.scale, detail, mesh.userData._treeSpecies);
         mesh.userData._volume = !!rebuilt;
         disposeGeometry(mesh.geometry);
         mesh.geometry = geom;
@@ -7938,6 +7970,7 @@ function upsertObject(msg) {
     pbr: msg.pbr,
     pbrOv: msg.pbrOv,
     shape: msg.shape,
+    species: msg.species ?? prev?.species ?? null,
     particle: msg.particle,
     sculptId: msg.sculptId,
     sculptType: msg.sculptType,
@@ -9583,7 +9616,7 @@ function handleBridgeMessage(msg) {
               const newKey = `${newShape}:${scale[0].toFixed(3)},${scale[1].toFixed(3)},${scale[2].toFixed(3)}:${detail}`;
               m.userData._scaleKey = newKey;
               m.geometry.dispose();
-              m.geometry = makePrimGeometry(newShape, scale, detail);
+              m.geometry = makePrimGeometry(newShape, scale, detail, m.userData._treeSpecies);
               if (!Array.isArray(m.material) && !m.material.map && (newShape === 'tree' || newShape === 'grass')) {
                 m.material.color.set(0x3e7a44);
               }
@@ -14235,7 +14268,7 @@ function updatePrimCulling() {
       }
 
       if (shape !== 'cylinder' && shape !== 'sphere' && shape !== 'tree' && shape !== 'rock' && shape !== 'cone' && shape !== 'torus' && shape !== 'tube' && shape !== 'ring') continue;
-      const geom = makePrimGeometry(shape, scale, wantDetail);
+      const geom = makePrimGeometry(shape, scale, wantDetail, mesh.userData._treeSpecies);
       disposeGeometry(mesh.geometry);
       mesh.geometry = geom;
       mesh.userData._detail = wantDetail;

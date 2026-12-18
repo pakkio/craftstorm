@@ -4558,6 +4558,8 @@ class Session:
             "fullId": full_id, "localId": local_id, "pcode": pcode,
             "scale": list(scale_raw), "pos": list(pos_raw), "rot": rot,
             "isAvatar": pcode == PCODE_AVATAR,
+            # Linden tree/plant: the State byte is its species (trees.xml).
+            **({"species": state} if pcode in (PCODE_TREE, PCODE_TREE_NEW) else {}),
             "isSelf": full_id == self.agent_id,
             "shape": shape,
             "clickAction": click_action,
@@ -5040,6 +5042,8 @@ class Session:
                 "fullId": full_id, "localId": local_id, "pcode": pcode,
                 "scale": scale, "pos": position, "rot": rot,
                 "isAvatar": pcode == PCODE_AVATAR,
+            # Linden tree/plant: the State byte is its species (trees.xml).
+            **({"species": state} if pcode in (PCODE_TREE, PCODE_TREE_NEW) else {}),
                 "isSelf": full_id == self.agent_id,
                 "parentId": parent_id,
                 "sound": full_sound,

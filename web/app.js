@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.5 (2026-12-18) - Name tag just above the head";
+const APP_BUILD = "v2.7.6 (2026-12-18) - Object hint while H is held, F1 tutorial";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -13358,7 +13358,8 @@ window.addEventListener('keydown', (e) => {
     }
   }
   // Alt+U: send /tut in public chat.
-  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyU' && !e.repeat) {
+  // F1 opens the tutorial (as Alt+U); Shift+F1 the shortcut list.
+  if (((e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyU') || (e.code === 'F1' && !e.shiftKey && !e.ctrlKey && !e.altKey)) && !e.repeat) {
     if (loggedIn) {
       e.preventDefault();
       send({ type: 'chat', message: '/tut', channel: 0 });
@@ -13399,7 +13400,8 @@ window.addEventListener('keydown', (e) => {
     case 'KeyF': setFlying(!flying); break;
     case 'KeyR': if (!e.ctrlKey && !e.metaKey) { refreshObjectTextures(); e.preventDefault(); } break;
     case 'KeyC': if (!e.ctrlKey && !e.metaKey) { toggleWireframe(scene); e.preventDefault(); } break;
-    case 'KeyH': toggleHudHelp(); e.preventDefault(); break;
+    case 'KeyH': if (!e.ctrlKey && !e.metaKey && !e.altKey) { if (!hintKeyHeld) { hintKeyHeld = true; pickDirty = true; lastPickAt = -Infinity; } e.preventDefault(); } break;
+    case 'F1': if (e.shiftKey || !loggedIn) toggleHudHelp(); e.preventDefault(); break;
     case 'KeyI': if (!e.ctrlKey) { copyHintReport(); e.preventDefault(); } break;
     case 'KeyN': showNamePrompt(); e.preventDefault(); break;
     case 'KeyT': touchUnderPointer(); break;
@@ -13423,6 +13425,7 @@ window.addEventListener('keydown', (e) => {
     case 'KeyP': if (!e.ctrlKey && !e.metaKey) { if (e.shiftKey) copyLastPerfProbe(); else runPerfProbe(); e.preventDefault(); } break;
   }
 });
+window.addEventListener('blur', () => { if (hintKeyHeld) { hintKeyHeld = false; hideTargetHint(); } });
 window.addEventListener('keyup', (e) => {
   switch (e.code) {
     case 'KeyW': case 'ArrowUp': setMoveKey('w', false); break;
@@ -13433,6 +13436,7 @@ window.addEventListener('keyup', (e) => {
     case 'ShiftLeft': case 'ShiftRight': setMoveKey('shift', false); break;
     case 'AltLeft': case 'AltRight': if (followAvatarLocalId == null) altFocus = null; break;
     case 'PageDown': case 'Numpad3': setMoveKey('pgdn', false); break;
+    case 'KeyH': hintKeyHeld = false; hideTargetHint(); break;
   }
 });
 window.addEventListener('blur', () => {
@@ -14279,8 +14283,14 @@ const TARGET_HINT_MS = 1200;
 let targetHintTimer = 0;
 let targetHintFor = null;
 
+// The hint only shows while H is held (it was too intrusive popping up on
+// everything the pointer crossed); it stays up as long as H is down.
+let hintKeyHeld = false;
 function showTargetHint() {
+  if (!hintKeyHeld) { targetHint.style.display = 'none'; return; }
   targetHint.style.display = 'block';
+  clearTimeout(targetHintTimer); targetHintTimer = 0; targetHintFor = selectedLocalId;
+  return;
   if (targetHintFor === selectedLocalId && targetHintTimer) return;  // already counting
   targetHintFor = selectedLocalId;
   clearTimeout(targetHintTimer);

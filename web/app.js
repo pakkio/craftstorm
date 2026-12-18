@@ -42,7 +42,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.6.13 (2026-12-18) - Log out button; saved accounts on the login page";
+const APP_BUILD = "v2.6.14 (2026-12-18) - Name tags and hover text at a fixed screen size, like Firestorm";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -3575,15 +3575,23 @@ function makeLabelSprite(text, opts = {}) {
   return sprite;
 }
 
-// Grows a label with distance so it keeps a readable size far away, and undoes
-// the parent's scale: a sprite parented to a prim inherits that prim's (often
-// wildly non-uniform) scale, which is what stretched object text into an
-// unreadable smear over flat or stretched prims.
+// Labels keep one size on screen at every distance, the way Firestorm draws
+// name tags and hover text: close up they no longer swell to fill the view,
+// far away they stay readable. A label's canvas is drawn at fontPx (26) and
+// shown at LABEL_SCREEN_SCALE of that, i.e. ~13 px glyphs like the viewer's
+// small sans-serif tag font. Also undoes the parent's scale: a sprite parented
+// to a prim inherits that prim's (often wildly non-uniform) scale, which is
+// what stretched object text into an unreadable smear.
+const LABEL_SCREEN_SCALE = 0.5;
 const _labelParentScale = new THREE.Vector3();
-function updateLabelScale(sprite, dist, maxGrowth = LABEL_MAX_GROWTH) {
+function updateLabelScale(sprite, dist /*, maxGrowth: unused, kept for callers */) {
   const base = sprite.userData.baseScale;
   if (!base) return;
-  const k = Math.min(Math.max(dist / LABEL_REF_DIST, 1), maxGrowth);
+  const viewH = renderer.domElement.clientHeight || window.innerHeight || 1080;
+  const fov = (camera.isPerspectiveCamera ? camera.fov : 60) * Math.PI / 180;
+  // World metres covered by one CSS pixel at this distance.
+  const mPerPx = 2 * Math.max(dist, 0.3) * Math.tan(fov / 2) / viewH;
+  const k = LABEL_PX_PER_UNIT * LABEL_SCREEN_SCALE * mPerPx;
   let px = 1, py = 1;
   if (sprite.parent && sprite.parent.isObject3D && sprite.parent !== scene) {
     sprite.parent.getWorldScale(_labelParentScale);

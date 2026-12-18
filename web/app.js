@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.8 (2026-12-18) - Map joins the window system";
+const APP_BUILD = "v2.7.9 (2026-12-18) - Home toggles flying, numpad 8/2/4/6 walk and turn";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -13391,10 +13391,10 @@ window.addEventListener('keydown', (e) => {
   if (e.shiftKey && e.code === 'KeyA') { inspectSelfAvatar(); e.preventDefault(); return; }
   switch (e.code) {
     case 'Enter': chatInput.focus(); e.preventDefault(); break;
-    case 'KeyW': case 'ArrowUp': setMoveKey('w', true); e.preventDefault(); break;
-    case 'KeyS': case 'ArrowDown': setMoveKey('s', true); e.preventDefault(); break;
-    case 'KeyA': case 'ArrowLeft': setMoveKey('a', true); e.preventDefault(); break;
-    case 'KeyD': case 'ArrowRight': setMoveKey('d', true); e.preventDefault(); break;
+    case 'KeyW': case 'Numpad8': case 'ArrowUp': setMoveKey('w', true); e.preventDefault(); break;
+    case 'KeyS': case 'Numpad2': case 'ArrowDown': setMoveKey('s', true); e.preventDefault(); break;
+    case 'KeyA': case 'Numpad4': case 'ArrowLeft': setMoveKey('a', true); e.preventDefault(); break;
+    case 'KeyD': case 'Numpad6': case 'ArrowRight': setMoveKey('d', true); e.preventDefault(); break;
     // jumpRequested/setFlying stay outside the transition check so a held
     // Space still hops on each landing, exactly as before; only the latch
     // and the send are transition-gated, so auto-repeat cannot spam the wire.
@@ -13425,8 +13425,11 @@ window.addEventListener('keydown', (e) => {
       document.exitPointerLock();
       resetToDefaults();
       break;
-    case 'Home': case 'Numpad7': cameraMode = 'front'; break;
-    case 'End': case 'Numpad1': cameraMode = 'rear'; break;
+    // Home toggles flying as in Firestorm (key_bindings.xml: HOME toggle_fly);
+    // End does nothing there. Front/rear views stay on Numpad7/Numpad1.
+    case 'Home': if (!e.repeat) setFlying(!flying); e.preventDefault(); break;
+    case 'Numpad7': cameraMode = 'front'; break;
+    case 'Numpad1': cameraMode = 'rear'; break;
     case 'F9': toggleBenchmark(); e.preventDefault(); break;
     case 'KeyP': if (!e.ctrlKey && !e.metaKey) { if (e.shiftKey) copyLastPerfProbe(); else runPerfProbe(); e.preventDefault(); } break;
   }
@@ -13434,10 +13437,10 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('blur', () => { if (hintKeyHeld) { hintKeyHeld = false; hideTargetHint(); } });
 window.addEventListener('keyup', (e) => {
   switch (e.code) {
-    case 'KeyW': case 'ArrowUp': setMoveKey('w', false); break;
-    case 'KeyS': case 'ArrowDown': setMoveKey('s', false); break;
-    case 'KeyA': case 'ArrowLeft': setMoveKey('a', false); break;
-    case 'KeyD': case 'ArrowRight': setMoveKey('d', false); break;
+    case 'KeyW': case 'Numpad8': case 'ArrowUp': setMoveKey('w', false); break;
+    case 'KeyS': case 'Numpad2': case 'ArrowDown': setMoveKey('s', false); break;
+    case 'KeyA': case 'Numpad4': case 'ArrowLeft': setMoveKey('a', false); break;
+    case 'KeyD': case 'Numpad6': case 'ArrowRight': setMoveKey('d', false); break;
     case 'Space': case 'PageUp': case 'Numpad9': setMoveKey('space', false); break;
     case 'ShiftLeft': case 'ShiftRight': setMoveKey('shift', false); break;
     case 'AltLeft': case 'AltRight': if (followAvatarLocalId == null) altFocus = null; break;

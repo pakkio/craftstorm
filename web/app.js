@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.6 (2026-12-18) - Object hint while H is held, F1 tutorial";
+const APP_BUILD = "v2.7.7 (2026-12-18) - Windows: resize, own focus, wheel scrolls them";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -13277,6 +13277,12 @@ function noteMoveKeyDown(e) {
 }
 let lastEscTime = 0;
 window.addEventListener('keydown', (e) => {
+  // A focused window owns the keys: no walking, no one-letter shortcuts.
+  // Ctrl/Alt combos and F-keys still work; Escape hands the keys back.
+  if (window.craftWindows?.hasFocus() && !isTypingTarget(document.activeElement)) {
+    if (e.code === 'Escape') { window.craftWindows.blur(); e.preventDefault(); return; }
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && !/^F\d+$/.test(e.code)) return;
+  }
   if (!isTypingTarget(document.activeElement)) noteMoveKeyDown(e);
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyE') {
     window.craftEditor?.open(selectedLocalId);   // ui/editor.js: edit the hovered object
@@ -14507,6 +14513,8 @@ function resetCameraView() {
   pickDirty = true;
 }
 document.addEventListener('wheel', (e) => {
+  // Only the 3D view zooms: the wheel over a window scrolls that window.
+  if (e.target !== renderer.domElement && document.pointerLockElement !== renderer.domElement) return;
   if (cameraMode !== 'rear') return;
   camDistance += e.deltaY * 0.005;
   camDistance = Math.max(2.0, Math.min(30, camDistance));

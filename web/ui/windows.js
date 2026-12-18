@@ -27,6 +27,8 @@ const WINDOWS = [
   { id: 'editor',       title: 'Edit',      kind: 'bar', dock: false },
 ];
 const BAR_H = 26;   // keep in step with .win-bar::before in index.html
+const RESIZE = 16;  // bottom-right resize corner of 'bar' windows
+const MIN_W = 180, MIN_H = 90;
 const GRIP = 18;
 
 function load() {
@@ -39,7 +41,6 @@ function save(state) {
 function init() {
   const state = load();
   const wins = [];
-  let zTop = 40;
 
   const dock = document.createElement('div');
   dock.id = 'win-dock';
@@ -58,6 +59,7 @@ function init() {
 
     const saved = state[def.id] || {};
     if (Number.isFinite(saved.x) && Number.isFinite(saved.y)) place(el, saved.x, saved.y);
+    if (def.kind === 'bar' && Number.isFinite(saved.w) && Number.isFinite(saved.h)) size(el, saved.w, saved.h);
     setOpen(w, !!saved.open, false);
 
     if (def.dock !== false) {
@@ -83,6 +85,8 @@ function init() {
         open: w.open,
         x: r.left ? parseFloat(r.left) : undefined,
         y: r.top ? parseFloat(r.top) : undefined,
+        w: r.width ? parseFloat(r.width) : undefined,
+        h: r.height ? parseFloat(r.height) : undefined,
       };
     }
     save(out);
@@ -97,6 +101,7 @@ function init() {
       w.btn.setAttribute('aria-pressed', open ? 'true' : 'false');
     }
     if (open) clampIntoView(w.el);
+    if (open && doSave) raise(w.el);
     if (doSave) persist();
   }
 
@@ -107,7 +112,45 @@ function init() {
     el.style.bottom = 'auto';
   }
 
-  function raise(el) { el.style.zIndex = String(++zTop); }
+  // Stacking: one list, last = front. Every raise renumbers the windows from
+  // Z_BASE, so a clicked window always lands above all the others (the CSS
+  // z-indexes 45-47 used to beat a freshly raised 41) and never climbs over
+  // the dock (90) or script dialogs.
+  const Z_BASE = 50;
+  const stack = [];
+  function raise(el) {
+    const i = stack.indexOf(el);
+    if (i >= 0) stack.splice(i, 1);
+    stack.push(el);
+    stack.forEach((x, k) => { x.style.zIndex = String(Z_BASE + k); });
+  }
+  for (const w of wins) raise(w.el);   // initial order: as listed
+
+  // A user-sized window drops its CSS max sizes and scrolls its own content.
+  function size(el, wpx, hpx) {
+    el.style.width = `${Math.round(wpx)}px`;
+    el.style.height = `${Math.round(hpx)}px`;
+    el.style.maxWidth = 'none';
+    el.style.maxHeight = 'none';
+    el.style.boxSizing = 'border-box';
+    if (getComputedStyle(el).overflowY === 'visible') el.style.overflowY = 'auto';
+  }
+
+  // Keyboard focus: the window last clicked owns the keys (app.js asks
+  // craftWindows.hasFocus() and leaves movement/shortcut keys alone), as a
+  // Firestorm floater does. Clicking anywhere outside a window gives the keys
+  // back to the world.
+  let focused = null;
+  function setFocus(w) {
+    if (focused === w) return;
+    if (focused) focused.el.classList.remove('win-focused');
+    focused = w;
+    if (w) w.el.classList.add('win-focused');
+  }
+  document.addEventListener('pointerdown', (e) => {
+    const hit = wins.find((x) => x.open && x.el.contains(e.target));
+    setFocus(hit || null);
+  }, true);
 
   function clampIntoView(el) {
     if (!el.style.left) return;           // never moved: leave it where CSS put it
@@ -120,9 +163,12 @@ function init() {
 
   // Which part of the panel did the pointer land on?
   function zone(e, w) {
-    if (e.target !== w.el) return null;   // a child (button, input, text) got it
+    if (!w.el.contains(e.target)) return null;
     const r = w.el.getBoundingClientRect();
     const dx = e.clientX - r.left, dy = e.clientY - r.top;
+    // The resize corner wins even over a child sitting under it.
+    if (w.def.kind === 'bar' && dx >= r.width - RESIZE && dy >= r.height - RESIZE) return 'resize';
+    if (e.target !== w.el) return null;   // a child (button, input, text) got it
     if (w.def.kind === 'bar') {
       if (dy > BAR_H) return null;
       return dx > r.width - 34 ? 'close' : 'drag';
@@ -138,9 +184,31 @@ function init() {
     if (!z) return;
     e.preventDefault();
     e.stopPropagation();
-    if (z === 'close') { setOpen(w, false, true); return; }
+    if (z === 'close') { setOpen(w, false, true); setFocus(null); return; }
 
     const r = w.el.getBoundingClientRect();
+    if (z === 'resize') {
+      place(w.el, r.left, r.top);
+      const sx = e.clientX, sy = e.clientY;
+      w.el.classList.add('win-resizing');
+      try { w.el.setPointerCapture(e.pointerId); } catch {}
+      const move = (ev) => {
+        const nw = Math.min(Math.max(MIN_W, r.width + ev.clientX - sx), window.innerWidth - r.left);
+        const nh = Math.min(Math.max(MIN_H, r.height + ev.clientY - sy), window.innerHeight - r.top);
+        size(w.el, nw, nh);
+      };
+      const up = () => {
+        w.el.classList.remove('win-resizing');
+        w.el.removeEventListener('pointermove', move);
+        w.el.removeEventListener('pointerup', up);
+        w.el.removeEventListener('pointercancel', up);
+        persist();
+      };
+      w.el.addEventListener('pointermove', move);
+      w.el.addEventListener('pointerup', up);
+      w.el.addEventListener('pointercancel', up);
+      return;
+    }
     const offX = e.clientX - r.left, offY = e.clientY - r.top;
     place(w.el, r.left, r.top);
     w.el.classList.add('win-dragging');
@@ -167,7 +235,9 @@ function init() {
     if (e.buttons) return;
     for (const w of wins) {
       if (!w.open) continue;
-      w.el.classList.toggle('win-over-handle', zone(e, w) !== null);
+      const z = zone(e, w);
+      w.el.classList.toggle('win-over-handle', z === 'drag' || z === 'close');
+      w.el.classList.toggle('win-over-resize', z === 'resize');
     }
   }, { passive: true });
 
@@ -183,6 +253,9 @@ function init() {
       if (w.open) { raise(w.el); w.el.dispatchEvent(new CustomEvent('win-open')); }
     },
     isOpen(id) { return !!wins.find((x) => x.def.id === id && x.open); },
+    // True while a window owns the keyboard (see setFocus).
+    hasFocus() { if (focused && !focused.open) setFocus(null); return !!focused; },
+    blur() { setFocus(null); },
   };
   // Opening from the dock fires the same event.
   for (const w of wins) w.btn?.addEventListener('click', () => { if (w.open) w.el.dispatchEvent(new CustomEvent('win-open')); });

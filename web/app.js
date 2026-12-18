@@ -43,7 +43,7 @@ import { createXRMode } from './scene/xr_mode.js';
 // One place, so the console banner and the diagnostic sent to the bridge can
 // never disagree about which build is running (they did: the diag string was
 // left at v99.9 for several releases, which makes a stale-cache check useless).
-const APP_BUILD = "v2.7.4 (2026-12-18) - Name tags with group title, closer to the head";
+const APP_BUILD = "v2.7.5 (2026-12-18) - Name tag just above the head";
 // Decoded-mesh format version. The bridge serves /mesh/<id> with a one-day
 // max-age, so the browser holds its own copy of every decoded asset and will
 // happily keep serving one from before the decoder learned to read skin
@@ -3623,7 +3623,18 @@ function updateLabelScale(sprite, dist /*, maxGrowth: unused, kept for callers *
 
 // Avatar tags sit on their bottom edge (center y 0) just above the head, so a
 // second line (the group title) grows upwards instead of into the face.
-const NAME_TAG_LIFT = 0.28;          // metres above eye height
+const NAME_TAG_LIFT = 0.28;          // metres above the head joint
+// The sim position of an avatar is its centre (about the pelvis), not its
+// feet, so the tag goes on the mHead joint when the rig has one, else ~1 m up.
+const _nameTagHead = new THREE.Vector3();
+function nameTagY(mesh, fallbackY) {
+  const head = mesh && mesh.userData && mesh.userData.bones && mesh.userData.bones.get('mHead');
+  if (head && mesh.visible !== false) {
+    head.getWorldPosition(_nameTagHead);
+    if (Number.isFinite(_nameTagHead.y) && Math.abs(_nameTagHead.y - fallbackY) < 3) return _nameTagHead.y + NAME_TAG_LIFT;
+  }
+  return fallbackY + 0.75 + NAME_TAG_LIFT;
+}
 const GROUP_TITLE_COLOR = '#ffd27f';
 function makeNameSprite(text, title = '') {
   const s = makeLabelSprite(text, { fontPx: 26, wrapPx: 360, head: title || '', headColor: GROUP_TITLE_COLOR });
@@ -16052,7 +16063,7 @@ function animate(rafStamp, xrFrame) {
       HEIGHT_REC.sample([performance.now(), selfDisplayPos.y, playerPos.y, haveServerPos ? serverPlayerPos.y : null,
         coll.floorY ?? null, groundY, coll.floorLid ?? null, isMoving ? 1 : 0, playerPos.x, playerPos.z]);
     }
-    selfNameSprite.position.set(selfDisplayPos.x, selfDisplayPos.y + EYE_HEIGHT + NAME_TAG_LIFT, selfDisplayPos.z);
+    selfNameSprite.position.set(selfDisplayPos.x, nameTagY(selfAvatarMesh, selfDisplayPos.y), selfDisplayPos.z);
     updateLabelScale(selfNameSprite, selfNameSprite.position.distanceTo(camera.position));
     if (selfAvatarMesh.userData.ready) {
       const mode = flying ? 'fly' : (isMoving ? (selfRunning ? 'run' : 'walk') : 'idle');
@@ -16193,7 +16204,7 @@ function animate(rafStamp, xrFrame) {
       // Above the shed/LOD `continue`s below: a tag that stops following its
       // avatar because posing was shed is worse than a stale walk cycle.
       if (ns) {
-        ns.sprite.position.set(mesh.position.x, mesh.position.y + EYE_HEIGHT + NAME_TAG_LIFT, mesh.position.z);
+        ns.sprite.position.set(mesh.position.x, nameTagY(mesh, mesh.position.y), mesh.position.z);
         updateLabelScale(ns.sprite, ns.sprite.position.distanceTo(camera.position));
       }
       // Shed throttles other-avatar posing to every 12th frame (far ones at

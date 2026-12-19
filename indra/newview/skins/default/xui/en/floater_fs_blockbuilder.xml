@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<floater
+ positioning="None"
+ save_rect="true"
+ height="610"
+ layout="topleft"
+ name="floater_fs_blockbuilder2"
+ title="Block Builder"
+ width="330">
+  <text follows="left|top" height="16" layout="topleft" left="12" top="28" width="60" name="shape_label">Shape</text>
+  <combo_box follows="left|top" height="20" layout="topleft" left="80" top="25" width="130" name="shape_combo">
+    <combo_box.item label="Box" name="box" value="box"/>
+    <combo_box.item label="Megacube" name="megacube" value="megacube"/>
+    <combo_box.item label="Sphere" name="sphere" value="sphere"/>
+    <combo_box.item label="Surface z=f(x,y)" name="surface" value="surface"/>
+  </combo_box>
+  <check_box follows="left|top" height="16" layout="topleft" left="220" top="28" width="100" label="Hollow" name="hollow"/>
+
+  <spinner decimal_digits="2" follows="left|top" height="20" increment="0.25" initial_value="0.5" label="Block size (m)" label_width="110" layout="topleft" left="12" max_val="10" min_val="0.05" top="54" width="190" name="block_size"/>
+
+  <!-- One group of controls per shape; only the group of the chosen shape is shown. -->
+  <panel follows="left|top" height="230" layout="topleft" left="0" top="82" width="330" name="box_panel" visible="true">
+    <spinner decimal_digits="0" follows="left|top" height="20" increment="1" initial_value="8" label="Size X (blocks)" label_width="110" layout="topleft" left="12" max_val="60" min_val="1" top="4" width="190" name="size_x"/>
+    <spinner decimal_digits="0" follows="left|top" height="20" increment="1" initial_value="8" label="Size Y (blocks)" label_width="110" layout="topleft" left="12" max_val="60" min_val="1" top="28" width="190" name="size_y"/>
+    <spinner decimal_digits="0" follows="left|top" height="20" increment="1" initial_value="8" label="Size Z (blocks)" label_width="110" layout="topleft" left="12" max_val="60" min_val="1" top="52" width="190" name="size_z"/>
+  </panel>
+
+  <panel follows="left|top" height="230" layout="topleft" left="0" top="82" width="330" name="mega_panel" visible="false">
+    <spinner decimal_digits="0" follows="left|top" height="20" increment="1" initial_value="8" label="Size (blocks per side)" label_width="130" layout="topleft" left="12" max_val="40" min_val="1" top="4" width="210" name="mega_size"/>
+  </panel>
+
+  <panel follows="left|top" height="230" layout="topleft" left="0" top="82" width="330" name="sphere_panel" visible="false">
+    <spinner decimal_digits="1" follows="left|top" height="20" increment="0.5" initial_value="5" label="Radius (blocks)" label_width="110" layout="topleft" left="12" max_val="40" min_val="0.5" top="4" width="190" name="radius"/>
+  </panel>
+
+  <panel follows="left|top" height="230" layout="topleft" left="0" top="82" width="330" name="surface_panel" visible="false">
+    <text follows="left|top" height="16" layout="topleft" left="12" top="7" width="60" name="formula_label">Formula</text>
+    <combo_box follows="left|top" height="20" layout="topleft" left="80" top="4" width="150" name="preset_combo">
+      <combo_box.item label="Wave" name="wave" value="sin(x)*cos(y)"/>
+      <combo_box.item label="Ripple" name="ripple" value="sin(r)/(r+0.5)"/>
+      <combo_box.item label="Paraboloid" name="paraboloid" value="x^2+y^2"/>
+      <combo_box.item label="Saddle" name="saddle" value="x^2-y^2"/>
+      <combo_box.item label="Gaussian hill" name="gauss" value="exp(-(x^2+y^2)/8)"/>
+      <combo_box.item label="Cone" name="cone" value="-r"/>
+      <combo_box.item label="Egg crate" name="eggcrate" value="sin(x)+sin(y)"/>
+      <combo_box.item label="Ramp" name="ramp" value="x"/>
+      <combo_box.item label="Custom (type below)" name="custom" value="custom"/>
+    </combo_box>
+    <line_editor follows="left|top" height="20" layout="topleft" left="12" top="28" width="306" max_length_chars="200" name="formula">sin(x)*cos(y)</line_editor>
+    <spinner decimal_digits="1" follows="left|top" height="20" increment="0.5" initial_value="3.2" label="x and y range +/-" label_width="110" layout="topleft" left="12" max_val="1000" min_val="0.1" top="54" width="190" name="range"/>
+    <spinner decimal_digits="0" follows="left|top" height="20" increment="1" initial_value="24" label="Samples X" label_width="110" layout="topleft" left="12" max_val="120" min_val="2" top="80" width="190" name="samples_x"/>
+    <spinner decimal_digits="0" follows="left|top" height="20" increment="1" initial_value="24" label="Samples Y" label_width="110" layout="topleft" left="12" max_val="120" min_val="2" top="104" width="190" name="samples_y"/>
+    <spinner decimal_digits="0" follows="left|top" height="20" increment="1" initial_value="12" label="Height levels" label_width="110" layout="topleft" left="12" max_val="60" min_val="2" top="128" width="190" name="height_levels"/>
+    <button follows="left|top" height="22" label="Suggest samples" layout="topleft" left="210" top="92" width="108" name="auto_samples_btn" tool_tip="Set Samples X and Y so that every wave of the formula gets about 10 samples."/>
+    <check_box follows="left|top" height="16" layout="topleft" left="12" top="154" width="306" label="Points: one block per sample (no joining columns)" initial_value="false" name="points"/>
+    <text follows="left|top" height="28" layout="topleft" left="12" top="174" width="306" name="surface_help" word_wrap="true">The lowest point of the surface is level 0 and the highest is the top height level, whatever the size of the formula's values.</text>
+    <text follows="left|top" height="28" layout="topleft" left="12" top="204" text_color="1 0.6 0.2 1" width="306" name="sample_warning" word_wrap="true" visible="false"/>
+  </panel>
+
+  <text follows="left|top" height="16" layout="topleft" left="12" top="316" width="200" name="image_label">Image (colours the blocks)</text>
+  <texture_picker follows="left|top" height="80" layout="topleft" left="12" top="334" width="80" name="texture_ctrl"/>
+  <check_box follows="left|top" height="16" layout="topleft" left="104" top="338" width="210" label="Colour blocks from image" initial_value="true" name="use_image"/>
+  <text follows="left|top" height="40" layout="topleft" left="104" top="360" width="210" name="image_help" word_wrap="true">Box: image on each face. Sphere: wrapped around. Transparent pixels leave no block.</text>
+
+  <text follows="left|top" height="16" layout="topleft" left="12" top="424" width="306" name="template_label">Block shape: cube</text>
+  <button follows="left|top" height="22" label="Use selected prim" layout="topleft" left="12" top="442" width="150" name="use_selected_btn"/>
+  <button follows="left|top" height="22" label="Back to cube" layout="topleft" left="170" top="442" width="145" name="clear_template_btn"/>
+
+  <check_box follows="left|top" height="16" layout="topleft" left="12" top="476" width="150" label="Show preview" initial_value="true" name="preview"/>
+  <button follows="left|top" height="22" label="Place in front of me" layout="topleft" left="170" top="473" width="145" name="center_btn"/>
+
+  <check_box follows="left|top" height="16" layout="topleft" left="12" top="502" width="300" label="Auto-link blocks when built" initial_value="true" name="auto_link"/>
+
+  <spinner decimal_digits="0" follows="left|top" height="20" increment="1" initial_value="255" label="Max prims per link" label_width="110" layout="topleft" left="12" max_val="2000" min_val="2" top="524" width="190" name="link_batch" tool_tip="Second Life allows 256. OpenSim grids set their own limit; raise this if your grid allows bigger linksets."/>
+
+  <text follows="left|top" height="32" layout="topleft" left="12" top="552" width="306" name="info" word_wrap="true">Blocks (prims): 0</text>
+
+  <button follows="left|top" height="24" label="Build" layout="topleft" left="12" top="582" width="150" name="build_btn"/>
+  <button follows="left|top" height="24" label="Undo last build" layout="topleft" left="170" top="582" width="145" name="undo_btn"/>
+</floater>

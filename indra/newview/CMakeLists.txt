@@ -121,6 +121,7 @@ set(viewer_SOURCE_FILES
     fsfloateravataralign.cpp
     fsfloateravatarrendersettings.cpp
     fsfloaterbigpreview.cpp
+    fsfloaterblockbuilder.cpp
     fsfloaterblocklist.cpp
     fsdocumentopen.cpp
     fsdocumenttype.cpp
@@ -997,6 +998,7 @@ set(viewer_HEADER_FILES
     fsfloaterassetblacklist.h
     fsfloateravatarrendersettings.h
     fsfloaterbigpreview.h
+    fsfloaterblockbuilder.h
     fsfloaterblocklist.h
     fsdocumentopen.h
     fsdocumenttype.h

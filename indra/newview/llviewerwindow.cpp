@@ -90,6 +90,7 @@
 
 // newview includes
 #include "fscommon.h"
+#include "fsfloaterblockbuilder.h" // Craftstorm: block builder
 #include "llaccordionctrl.h"
 #include "llbox.h"
 #include "llchicletbar.h"
@@ -5165,6 +5166,10 @@ void LLViewerWindow::renderSelections( bool for_gl_pick, bool pick_parcel_walls,
     {
         // Call this once and only once
         LLSelectMgr::getInstance()->updateSilhouettes();
+    }
+    if (!for_hud && !for_gl_pick)
+    {
+        FSFloaterBlockBuilder::renderPreview(); // Craftstorm: block builder wireframe
     }
     // <FS:Beq> render the poser manipulator guides
     // if we have something selected those toosl should override

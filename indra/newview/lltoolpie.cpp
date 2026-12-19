@@ -1757,6 +1757,8 @@ bool LLToolPie::handleToolTip(S32 local_x, S32 local_y, MASK mask)
 {
     static LLCachedControl<bool> show_hover_tips(*LLUI::getInstance()->mSettingGroups["config"], "ShowHoverTips", true);
     if (!show_hover_tips) return true;
+    // Craftstorm: the in-world hover hint only shows while H is held
+    if (!gKeyboard->getKeyDown('H')) return true;
     if (!mHoverPick.isValid()) return true;
 // [RLVa:KB] - Checked: 2010-05-03 (RLVa-1.2.0g) | Modified: RLVa-1.2.0g
 #ifdef RLV_EXTENSION_CMD_INTERACT

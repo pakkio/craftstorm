@@ -3219,6 +3219,12 @@ void LLViewerWindow::setTitle(const std::string& win_title)
 // Takes a single keyup event, usually when UI is visible
 bool LLViewerWindow::handleKeyUp(KEY key, MASK mask)
 {
+    // Craftstorm: releasing H dismisses the hover hint
+    if (key == 'H' && !gFocusMgr.getKeyboardFocus())
+    {
+        LLToolTipMgr::instance().blockToolTips();
+    }
+
     if (LLSetKeyBindDialog::recordKey(key, mask, false))
     {
         LL_DEBUGS() << "KeyUp handled by LLSetKeyBindDialog" << LL_ENDL;
@@ -3276,7 +3282,18 @@ bool LLViewerWindow::handleKeyUp(KEY key, MASK mask)
 bool LLViewerWindow::handleKey(KEY key, MASK mask)
 {
     // hide tooltips on keypress
-    LLToolTipMgr::instance().blockToolTips();
+    // Craftstorm: except H, which is held to ask for the hover hint (its key repeat must not hide it)
+    if (key == 'H' && mask == MASK_NONE && !gFocusMgr.getKeyboardFocus())
+    {
+        if (!gKeyboard->getKeyRepeated(key))
+        {
+            LLToolTipMgr::instance().unblockToolTips(); // only once: a repeat would rebuild the hint
+        }
+    }
+    else
+    {
+        LLToolTipMgr::instance().blockToolTips();
+    }
 
     // Menus get handled on key down instead of key up
     // so keybindings have to be recorded before that

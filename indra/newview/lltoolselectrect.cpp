@@ -106,6 +106,8 @@ bool LLToolSelectRect::handleMouseUp(S32 x, S32 y, MASK mask)
 
         mMouseOutsideSlop = false;
 
+        LL_INFOS("RectSelect") << "rectangle released, highlighted=" // Craftstorm diag
+                               << LLSelectMgr::getInstance()->getHighlightedObjects()->getNumNodes() << LL_ENDL;
         if (mask == MASK_CONTROL)
         {
             LLSelectMgr::getInstance()->deselectHighlightedObjects();
@@ -114,6 +116,8 @@ bool LLToolSelectRect::handleMouseUp(S32 x, S32 y, MASK mask)
         {
             LLSelectMgr::getInstance()->selectHighlightedObjects();
         }
+        LL_INFOS("RectSelect") << "selection now has " // Craftstorm diag
+                               << LLSelectMgr::getInstance()->getSelection()->getObjectCount() << " objects" << LL_ENDL;
         return true;
     }
     else
@@ -133,6 +137,10 @@ bool LLToolSelectRect::handleHover(S32 x, S32 y, MASK mask)
             {
                 // just started rect select, and not adding to current selection
                 LLSelectMgr::getInstance()->deselectAll();
+            }
+            if (!mMouseOutsideSlop)
+            {
+                LL_INFOS("RectSelect") << "rectangle started (mask=" << (S32)mask << ")" << LL_ENDL; // Craftstorm diag
             }
             mMouseOutsideSlop = true;
             mDragEndX = x;

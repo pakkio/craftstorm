@@ -84,6 +84,7 @@ void LLToolSelectRect::handleRectangleSelection(S32 x, S32 y, MASK mask)
     //   - prevented from interacting at all
     if (RlvActions::isRlvEnabled() && (RlvActions::canEdit(ERlvCheckType::Nothing) || RlvActions::hasBehaviour(RLV_BHVR_INTERACT)) )
     {
+        LL_INFOS("RectSelect") << "blocked by RLV" << LL_ENDL; // Craftstorm diag
         return;
     }
 // [/RLVa:KB]
@@ -246,6 +247,9 @@ void LLToolSelectRect::handleRectangleSelection(S32 x, S32 y, MASK mask)
             }
         }
 
+        S32 fs_skip_type = 0, fs_skip_dist = 0, fs_skip_rlv = 0, fs_hit = 0;   // Craftstorm diag
+        LL_INFOS("RectSelect") << "candidates in frustum: " << (S32)potentials.size()
+                               << " limitDist=" << limit_select_distance << " maxDist=" << maxSelectDistance << LL_ENDL;
         for (LLDrawable* drawable : potentials)
         {
             if (!drawable)
@@ -260,11 +264,13 @@ void LLToolSelectRect::handleRectangleSelection(S32 x, S32 y, MASK mask)
                 vobjp->isAttachment() ||
                 (deselect && !vobjp->isSelected()))
             {
+                fs_skip_type++;
                 continue;
             }
 
             if (limit_select_distance && dist_vec_squared(drawable->getWorldPosition(), av_pos) > select_dist_squared)
             {
+                fs_skip_dist++;
                 continue;
             }
 
@@ -285,16 +291,20 @@ void LLToolSelectRect::handleRectangleSelection(S32 x, S32 y, MASK mask)
                     if (camera.areVertsVisible(vobjp, LLSelectMgr::sRectSelectInclusive))
                     {
                         LLSelectMgr::getInstance()->highlightObjectOnly(vobjp);
+                        fs_hit++;
                     }
                     break;
                 case 2:
                     LLSelectMgr::getInstance()->highlightObjectOnly(vobjp);
+                    fs_hit++;
                     break;
                 default:
                     break;
                 }
             }
         }
+        LL_INFOS("RectSelect") << "highlighted " << fs_hit << " skipped(type/attachment=" << fs_skip_type // Craftstorm diag
+                               << " distance=" << fs_skip_dist << ")" << LL_ENDL;
     }
 
     // restore drawing mode

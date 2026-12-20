@@ -31,10 +31,182 @@
 #include "llsyntaxid.h"
 #include "lllocalcliprect.h"
 #include "llviewercontrol.h"
-
+#include "llworkerthread.h"
+#include <algorithm>
+#include <utility>
 #include "llpreviewscript.h"
 #include "lluicolortable.h"
 #include "llfontregistry.h"
+
+static LLWorkerThread& getSyntaxWorkerThread()
+{
+    static LLWorkerThread* sThread = new LLWorkerThread("SyntaxParse", true);
+    return *sThread;
+}
+
+class LLScriptEditorSyntaxWorker final : public LLWorkerClass
+{
+public:
+    struct Request
+    {
+        LLWString       text;
+        S32             text_generation = 0;
+        U32             keywords_generation = 0;
+        bool            disable_highlight = false;
+        LLKeywords*     keywords = nullptr;
+    };
+
+    struct Result
+    {
+        LLWString                   text;
+        LLKeywords::segment_ops_t   ops;
+        S32                         text_generation = 0;
+        U32                         keywords_generation = 0;
+        bool                        disable_highlight = false;
+        LLKeywords*                 keywords = nullptr;
+    };
+
+    LLScriptEditorSyntaxWorker(LLWorkerThread* thread, LLScriptEditor* editor)
+    :   LLWorkerClass(thread, "ScriptEditorSyntax"),
+        mEditor(editor),
+        mHasPending(false),
+        mDropResults(false)
+    {
+    }
+
+    void queueRequest(const Request& request)
+    {
+        bool should_add = false;
+        {
+            LLMutexLock lock(&mRequestMutex);
+            mPendingRequest = request;
+            mHasPending = true;
+            should_add = (!haveWork() && !isWorking());
+        }
+        if (should_add)
+        {
+            addWork(0);
+        }
+    }
+
+    void pump()
+    {
+        checkWork();
+        bool should_add = false;
+        {
+            LLMutexLock lock(&mRequestMutex);
+            should_add = (!haveWork() && !isWorking() && mHasPending);
+        }
+        if (should_add)
+        {
+            addWork(0);
+        }
+    }
+
+    void waitForIdle(bool drop_results)
+    {
+        mDropResults = drop_results;
+        {
+            LLMutexLock lock(&mRequestMutex);
+            mHasPending = false;
+        }
+        if (mRequestHandle != LLWorkerThread::nullHandle())
+        {
+            mWorkerThread->waitForResult(mRequestHandle, false);
+            checkWork();
+        }
+        mDropResults = false;
+    }
+
+    void shutdown()
+    {
+        mEditor = nullptr;
+        waitForIdle(true);
+        scheduleDelete();
+    }
+
+private:
+    void startWork(S32 param) override
+    {
+        LLMutexLock lock(&mRequestMutex);
+        if (!mHasPending)
+        {
+            return;
+        }
+        mActiveRequest = mPendingRequest;
+        mHasPending = false;
+    }
+
+    bool doWork(S32 param) override
+    {
+        Request request;
+        {
+            LLMutexLock lock(&mRequestMutex);
+            request = mActiveRequest;
+        }
+
+        Result result;
+        result.text = request.text;
+        result.text_generation = request.text_generation;
+        result.keywords_generation = request.keywords_generation;
+        result.disable_highlight = request.disable_highlight;
+        result.keywords = request.keywords;
+
+        if (request.keywords)
+        {
+            request.keywords->collectSegmentOps(result.ops, request.text, request.disable_highlight);
+        }
+
+        {
+            LLMutexLock lock(&mResultMutex);
+            mResult = std::move(result);
+        }
+        return true;
+    }
+
+    void endWork(S32 param, bool aborted) override
+    {
+        if (aborted || mDropResults || !mEditor)
+        {
+            return;
+        }
+
+        Result result;
+        {
+            LLMutexLock lock(&mResultMutex);
+            result = std::move(mResult);
+        }
+
+        if (mEditor->getTextGeneration() != result.text_generation)
+        {
+            return;
+        }
+        if (mEditor->getKeywordsGeneration() != result.keywords_generation)
+        {
+            return;
+        }
+        if (&mEditor->getKeywords() != result.keywords)
+        {
+            return;
+        }
+
+        mEditor->queueSyntaxApply(std::move(result.text),
+                                  std::move(result.ops),
+                                  result.text_generation,
+                                  result.keywords_generation,
+                                  result.disable_highlight,
+                                  result.keywords);
+    }
+
+    LLScriptEditor* mEditor;
+    LLMutex mRequestMutex;
+    LLMutex mResultMutex;
+    Request mPendingRequest;
+    Request mActiveRequest;
+    Result mResult;
+    bool mHasPending;
+    bool mDropResults;
+};
 
 // <FS:Ansariel> FIRE-23047: Increase width of line number column
 //const S32 UI_TEXTEDITOR_LINE_NUMBER_MARGIN = 32;
@@ -50,9 +222,23 @@ LLScriptEditor::Params::Params()
 
 LLScriptEditor::LLScriptEditor(const Params& p)
 :   LLTextEditor(p)
-,   mShowLineNumbers(p.show_line_numbers),
+,   mLuauLanguage(false),
+    mIncludeObjectID(LLUUID::null),
+    mShowLineNumbers(p.show_line_numbers),
     mUseDefaultFontSize(p.default_font_size),
-    mIncludeObjectID(LLUUID::null)
+    mKeywordsGeneration(0),
+    mLastQueuedTextGeneration(-1),
+    mLastQueuedKeywordsGeneration(0),
+    mLastQueuedDisableHighlight(false),
+    mLastQueuedKeywords(nullptr),
+    mSyntaxWorker(nullptr),
+    mSyntaxApplyState(SyntaxApplyState::Idle),
+    mPendingApplyOpIndex(0),
+    mPendingApplySegmentIndex(0),
+    mPendingApplyTextGeneration(-1),
+    mPendingApplyKeywordsGeneration(0),
+    mPendingApplyDisableHighlight(false),
+    mPendingApplyKeywords(nullptr)
 {
     if (mShowLineNumbers)
     {
@@ -64,14 +250,30 @@ LLScriptEditor::LLScriptEditor(const Params& p)
 void LLScriptEditor::setIncludeContext(const LLUUID& object_id)
 {
     mIncludeObjectID = object_id;
+    mLastQueuedTextGeneration = -1;
     updateSegments();
+}
+
+LLScriptEditor::~LLScriptEditor()
+{
+    if (mSyntaxWorker)
+    {
+        mSyntaxWorker->shutdown();
+        getSyntaxWorkerThread().update(0.f);
+        mSyntaxWorker = nullptr;
+    }
 }
 
 bool LLScriptEditor::postBuild()
 {
     // <FS:Ansariel> FIRE-20818: User-selectable font and size for script editor
     //gSavedSettings.getControl("LSLFontSizeName")->getCommitSignal()->connect(boost::bind(&LLScriptEditor::onFontSizeChange, this));
-    return LLTextEditor::postBuild();
+    bool result = LLTextEditor::postBuild();
+    // <FS:Ansariel> FIRE-20818: User-selectable font and size for script editor
+    //setFont(getScriptFont());
+    setFont(getFont());
+    // </FS:Ansariel>
+    return result;
 }
 
 void LLScriptEditor::draw()
@@ -136,7 +338,7 @@ void LLScriptEditor::drawLineNumbers()
             // draw the line numbers
             if(line.mLineNum != last_line_num && line.mRect.mTop <= scrolled_view_rect.mTop)
             {
-                const LLWString ltext = utf8str_to_wstring(llformat("%d", line.mLineNum ));
+                const LLWString ltext = utf8str_to_wstring(llformat("%d", mLuauLanguage ? line.mLineNum + 1 : line.mLineNum));
                 bool is_cur_line = cursor_line == line.mLineNum;
                 const U8 style = is_cur_line ? LLFontGL::BOLD : LLFontGL::NORMAL;
                 const LLColor4& fg_color = is_cur_line ? mCursorColor : mReadOnlyFgColor;
@@ -158,29 +360,36 @@ void LLScriptEditor::drawLineNumbers()
     }
 }
 
-void LLScriptEditor::initKeywords()
+void LLScriptEditor::initKeywords(bool luau_language)
 {
-    mKeywords.initialize(LLSyntaxIdLSL::getInstance()->getKeywordsXML());
+    mKeywordsLua.initialize(LLSyntaxDefCache::getInstance()->getLuaKeywords(), true);
+    mKeywordsLSL.initialize(LLSyntaxDefCache::getInstance()->getLSLKeywords(), false);
+
+    mLuauLanguage = luau_language;
+
 }
 
 void LLScriptEditor::loadKeywords()
 {
     LL_PROFILE_ZONE_SCOPED;
-    mKeywords.processTokens();
+    ensureSyntaxWorker();
+    mSyntaxWorker->waitForIdle(true);
+    resetPendingSyntaxApply();
+    getKeywords().processTokens();
+    ++mKeywordsGeneration;
 
-    // <FS:Ansariel> FIRE-20818: User-selectable font and size for script editor
-    //LLStyleConstSP style = new LLStyle(LLStyle::Params().font(getScriptFont()).color(mDefaultColor.get()));
-    LLStyleConstSP style = new LLStyle(LLStyle::Params().font(getFont()).color(mDefaultColor.get()));
-
-    segment_vec_t segment_list;
-    mKeywords.findSegments(&segment_list, getWText(), *this, style);
-
-    mSegments.clear();
-    segment_set_t::iterator insert_it = mSegments.begin();
-    for (segment_vec_t::iterator list_it = segment_list.begin(); list_it != segment_list.end(); ++list_it)
+    LLKeywords::segment_ops_t ops;
+    const LLWString& text = getWText();
+    const llwchar* base = text.c_str();
+    for (const llwchar* cur = base; *cur; ++cur)
     {
-        insert_it = mSegments.insert(insert_it, *list_it);
+        if (*cur == '\n')
+        {
+            ops.push_back({LLKeywords::SegmentOp::OP_LINE_BREAK, (S32)(cur - base), 0, nullptr});
+        }
     }
+    applySyntaxSegments(text, ops);
+    queueSyntaxParse();
 }
 
 // <FS:Ansariel> Re-add legacy format support
@@ -190,17 +399,17 @@ void LLScriptEditor::loadKeywords(const std::string& filename,
                                 const LLColor3& color)
 {
     LL_PROFILE_ZONE_SCOPED;
-    if (mKeywords.loadFromLegacyFile(filename))
+    if (mKeywordsLSL.loadFromLegacyFile(filename))
     {
         auto count = llmin(funcs.size(), tooltips.size());
         for (size_t i = 0; i < count; i++)
         {
             std::string name = utf8str_trim(funcs[i]);
-            mKeywords.addToken(LLKeywordToken::TT_WORD, name, LLUIColor(color), tooltips[i] );
+            mKeywordsLSL.addToken(LLKeywordToken::TT_WORD, name, LLUIColor(color), tooltips[i] );
         }
         segment_vec_t segment_list;
         LLStyleConstSP style = new LLStyle(LLStyle::Params().font(getFont()).color(mDefaultColor.get()));
-        mKeywords.findSegments(&segment_list, getWText(), *this, style);
+        mKeywordsLSL.findSegments(&segment_list, getWText(), *this, style);
 
         mSegments.clear();
         segment_set_t::iterator insert_it = mSegments.begin();
@@ -214,135 +423,304 @@ void LLScriptEditor::loadKeywords(const std::string& filename,
 
 void LLScriptEditor::updateSegments()
 {
-    if (mReflowIndex < S32_MAX && mKeywords.isLoaded() && mParseOnTheFly)
+    if (getKeywords().isLoaded() && mParseOnTheFly)
     {
         LL_PROFILE_ZONE_SCOPED;
-
-        // <FS:Ansariel> FIRE-20818: User-selectable font and size for script editor
-        //LLStyleConstSP style = new LLStyle(LLStyle::Params().font(getScriptFont()).color(mDefaultColor.get()));
-        LLStyleConstSP style = new LLStyle(LLStyle::Params().font(getFont()).color(mDefaultColor.get()));
-
-        // HACK:  No non-ascii keywords for now
-        segment_vec_t segment_list;
-        mKeywords.findSegments(&segment_list, getWText(), *this, style);
-
-        // Firestorm extension: make the complete ZEngine include clickable.
-        // The URL carries the current task object; the command handler resolves
-        // the UUID to the actual sibling task-inventory script item.
-        if (true)
+        ensureSyntaxWorker();
+        mSyntaxWorker->pump();
+        if (mReflowIndex < S32_MAX)
         {
-            const LLWString& text = getWText();
-            for (S32 pos = 0; pos + 9 < static_cast<S32>(text.size()); ++pos)
-            {
-                static const char include_name[] = "#include";
-                bool include_match = true;
-                for (S32 offset = 0; offset < 8; ++offset)
-                {
-                    if (text[pos + offset] != static_cast<llwchar>(include_name[offset]))
-                    {
-                        include_match = false;
-                        break;
-                    }
-                }
-                if (!include_match)
-                    continue;
-
-                S32 cursor = pos + 8;
-                while (cursor < static_cast<S32>(text.size()) &&
-                       (text[cursor] == ' ' || text[cursor] == '\t'))
-                    ++cursor;
-                if (cursor >= static_cast<S32>(text.size()))
-                    continue;
-
-                const llwchar start_char = text[cursor];
-                if (start_char != '<' && start_char != '"')
-                    continue;
-
-                const llwchar end_char = (start_char == '<') ? '>' : '"';
-
-                const S32 uuid_start = cursor + 1;
-                const S32 uuid_end = uuid_start + 36;
-                if (uuid_end >= static_cast<S32>(text.size()) || text[uuid_end] != end_char)
-                    continue;
-
-                const std::string uuid = wstring_to_utf8str(text.substr(uuid_start, 36));
-                if (!LLUUID::validate(uuid))
-                    continue;
-                for (auto segment_it = segment_list.begin(); segment_it != segment_list.end(); ++segment_it)
-                {
-                    LLTextSegmentPtr source = *segment_it;
-                    if (source.isNull() || source->getStyle().isNull())
-                        continue;
-                    const S32 include_end = uuid_end + 1;
-                    if (source->getEnd() <= pos || source->getStart() >= include_end)
-                        continue;
-
-                    const S32 start = source->getStart();
-                    const S32 end_pos = source->getEnd();
-                    const S32 link_start = llmax(start, pos);
-                    const S32 link_end = llmin(end_pos, include_end);
-                    if (link_start >= link_end)
-                        continue;
-
-                    LLStyleSP link_style = LLTextSegment::cloneStyle(*this, source->getStyle());
-                    link_style->setLinkHREF("secondlife:///app/fsinclude/" +
-                        uuid + "?taskid=" + mIncludeObjectID.asString());
-                    LLUIColor link_color = LLUIColorTable::instance().getColor("HTMLLinkColor");
-                    link_style->setColor(link_color);
-                    link_style->setReadOnlyColor(link_color);
-
-                    LLStyleSP hovered_style = LLTextSegment::cloneStyle(*this, link_style);
-                    const LLFontGL* current_font = hovered_style->getFont();
-                    if (current_font)
-                    {
-                        LLFontDescriptor desc = current_font->getFontDesc();
-                        desc.setStyle(desc.getStyle() | LLFontGL::UNDERLINE);
-                        const LLFontGL* underlined_font = LLFontGL::getFont(desc);
-                        if (underlined_font)
-                        {
-                            hovered_style->setFont(underlined_font);
-                        }
-                    }
-
-                    // Split this syntax segment around the complete include and replace it
-                    // with a normal hyperlink segment.
-                    std::vector<LLTextSegmentPtr> replacement;
-                    if (start < link_start)
-                    {
-                        LLTextSegmentPtr before = source->clone(*this);
-                        if (before.notNull())
-                        {
-                            before->setStart(start);
-                            before->setEnd(link_start);
-                            replacement.push_back(before);
-                        }
-                    }
-                    replacement.push_back(new LLOnHoverChangeableTextSegment(hovered_style, link_style, link_start, link_end, *this));
-                    if (link_end < end_pos)
-                    {
-                        LLTextSegmentPtr after = source->clone(*this);
-                        if (after.notNull())
-                        {
-                            after->setStart(link_end);
-                            after->setEnd(end_pos);
-                            replacement.push_back(after);
-                        }
-                    }
-                    segment_it = segment_list.erase(segment_it);
-                    segment_it = segment_list.insert(segment_it, replacement.begin(), replacement.end());
-                    std::advance(segment_it, static_cast<S32>(replacement.size()) - 1);
-                }
-            }
+            queueSyntaxParse();
         }
-
-        clearSegments();
-        for (segment_vec_t::iterator list_it = segment_list.begin(); list_it != segment_list.end(); ++list_it)
-        {
-            insertSegment(*list_it);
-        }
+        processPendingSyntaxApply();
     }
 
     LLTextBase::updateSegments();
+}
+
+void LLScriptEditor::ensureSyntaxWorker()
+{
+    if (!mSyntaxWorker)
+    {
+        mSyntaxWorker = new LLScriptEditorSyntaxWorker(&getSyntaxWorkerThread(), this);
+    }
+}
+
+void LLScriptEditor::queueSyntaxParse()
+{
+    static LLCachedControl<bool> sDisableSyntaxHighlighting(gSavedSettings, "ScriptEditorDisableSyntaxHighlight", false);
+    const bool disable_syntax_highlighting = sDisableSyntaxHighlighting;
+
+    LLKeywords* keywords = &getKeywords();
+    const S32 text_generation = getTextGeneration();
+
+    if (mLastQueuedTextGeneration == text_generation
+        && mLastQueuedKeywordsGeneration == mKeywordsGeneration
+        && mLastQueuedDisableHighlight == disable_syntax_highlighting
+        && mLastQueuedKeywords == keywords)
+    {
+        return;
+    }
+
+    mLastQueuedTextGeneration = text_generation;
+    mLastQueuedKeywordsGeneration = mKeywordsGeneration;
+    mLastQueuedDisableHighlight = disable_syntax_highlighting;
+    mLastQueuedKeywords = keywords;
+
+    LLScriptEditorSyntaxWorker::Request request;
+    request.text = getWText();
+    request.text_generation = text_generation;
+    request.keywords_generation = mKeywordsGeneration;
+    request.disable_highlight = disable_syntax_highlighting;
+    request.keywords = keywords;
+    mSyntaxWorker->queueRequest(request);
+}
+
+void LLScriptEditor::queueSyntaxApply(LLWString text,
+                                      LLKeywords::segment_ops_t ops,
+                                      S32 text_generation,
+                                      U32 keywords_generation,
+                                      bool disable_highlight,
+                                      LLKeywords* keywords)
+{
+    if (text_generation != getTextGeneration()
+        || keywords_generation != mKeywordsGeneration
+        || keywords != &getKeywords())
+    {
+        return;
+    }
+
+    resetPendingSyntaxApply();
+
+    // Small updates can apply synchronously; larger ones use background slices.
+    constexpr size_t kImmediateOpsThreshold = 500;
+    if (ops.size() <= kImmediateOpsThreshold)
+    {
+        applySyntaxSegments(text, ops);
+        return;
+    }
+
+    mPendingApplyText = std::move(text);
+    mPendingApplyOps = std::move(ops);
+    mPendingApplyTextGeneration = text_generation;
+    mPendingApplyKeywordsGeneration = keywords_generation;
+    mPendingApplyDisableHighlight = disable_highlight;
+    mPendingApplyKeywords = keywords;
+    mPendingApplyOpIndex = 0;
+    mPendingApplySegmentIndex = 0;
+    mPendingApplySegments.clear();
+    mPendingApplySegmentSet.clear();
+    // <FS:Ansariel> FIRE-20818: User-selectable font and size for script editor
+    //mPendingApplyStyle = new LLStyle(LLStyle::Params().font(getScriptFont()).color(mDefaultColor.get()));
+    mPendingApplyStyle = new LLStyle(LLStyle::Params().font(getFont()).color(mDefaultColor.get()));
+    // </FS:Ansariel>
+    mSyntaxApplyState = SyntaxApplyState::Building;
+}
+
+void LLScriptEditor::processPendingSyntaxApply()
+{
+    if (mSyntaxApplyState == SyntaxApplyState::Idle)
+    {
+        return;
+    }
+
+    static LLCachedControl<bool> sDisableSyntaxHighlighting(gSavedSettings, "ScriptEditorDisableSyntaxHighlight", false);
+    if (mPendingApplyTextGeneration != getTextGeneration()
+        || mPendingApplyKeywordsGeneration != mKeywordsGeneration
+        || mPendingApplyKeywords != &getKeywords()
+        || mPendingApplyDisableHighlight != sDisableSyntaxHighlighting)
+    {
+        resetPendingSyntaxApply();
+        return;
+    }
+
+    // Slice sizes control UI budget while applying large highlight updates.
+    constexpr size_t kOpsPerSlice = 250;
+    constexpr size_t kSegmentsPerSlice = 250;
+
+    if (mSyntaxApplyState == SyntaxApplyState::Building)
+    {
+        if (mPendingApplyStyle.isNull())
+        {
+            // <FS:Ansariel> FIRE-20818: User-selectable font and size for script editor
+            //mPendingApplyStyle = new LLStyle(LLStyle::Params().font(getScriptFont()).color(mDefaultColor.get()));
+            mPendingApplyStyle = new LLStyle(LLStyle::Params().font(getFont()).color(mDefaultColor.get()));
+            // </FS:Ansariel>
+        }
+        bool done = getKeywords().applySegmentOpsRange(&mPendingApplySegments,
+                                                      mPendingApplyText,
+                                                      mPendingApplyOps,
+                                                      mPendingApplyOpIndex,
+                                                      kOpsPerSlice,
+                                                      *this,
+                                                      mPendingApplyStyle);
+        if (done)
+        {
+            applyIncludeLinks(mPendingApplyText, mPendingApplySegments);
+            mSyntaxApplyState = SyntaxApplyState::Inserting;
+        }
+        return;
+    }
+
+    size_t end_index = std::min(mPendingApplySegmentIndex + kSegmentsPerSlice, mPendingApplySegments.size());
+    for (; mPendingApplySegmentIndex < end_index; ++mPendingApplySegmentIndex)
+    {
+        LLTextSegmentPtr segment = mPendingApplySegments[mPendingApplySegmentIndex];
+        segment->linkToDocument(this);
+        mPendingApplySegmentSet.insert(segment);
+    }
+
+    if (mPendingApplySegmentIndex >= mPendingApplySegments.size())
+    {
+        S32 saved_scroll_index = mScrollIndex;
+        segment_set_t old_segments;
+        old_segments.swap(mSegments);
+        mSegments.swap(mPendingApplySegmentSet);
+        mScrollIndex = saved_scroll_index;
+        needsReflow(0);
+        resetPendingSyntaxApply();
+    }
+}
+
+void LLScriptEditor::resetPendingSyntaxApply()
+{
+    mSyntaxApplyState = SyntaxApplyState::Idle;
+    mPendingApplyText.clear();
+    mPendingApplyOps.clear();
+    mPendingApplySegments.clear();
+    mPendingApplySegmentSet.clear();
+    mPendingApplyOpIndex = 0;
+    mPendingApplySegmentIndex = 0;
+    mPendingApplyStyle = LLStyleConstSP();
+    mPendingApplyTextGeneration = -1;
+    mPendingApplyKeywordsGeneration = 0;
+    mPendingApplyDisableHighlight = false;
+    mPendingApplyKeywords = nullptr;
+}
+
+void LLScriptEditor::applyIncludeLinks(const LLWString& text, segment_vec_t& segment_list)
+{
+    // CraftStorm extension: make complete ZEngine #include <asset-uuid> directives clickable.
+    // The URL carries the current task object; the command handler resolves
+    // the UUID to the actual sibling task-inventory script item.
+    for (S32 pos = 0; pos + 9 < static_cast<S32>(text.size()); ++pos)
+    {
+        static const char include_name[] = "#include";
+        bool include_match = true;
+        for (S32 offset = 0; offset < 8; ++offset)
+        {
+            if (text[pos + offset] != static_cast<llwchar>(include_name[offset]))
+            {
+                include_match = false;
+                break;
+            }
+        }
+        if (!include_match)
+            continue;
+
+        S32 cursor = pos + 8;
+        while (cursor < static_cast<S32>(text.size()) &&
+               (text[cursor] == ' ' || text[cursor] == '\t'))
+            ++cursor;
+        if (cursor >= static_cast<S32>(text.size()))
+            continue;
+
+        const llwchar start_char = text[cursor];
+        if (start_char != '<' && start_char != '"')
+            continue;
+
+        const llwchar end_char = (start_char == '<') ? '>' : '"';
+
+        const S32 uuid_start = cursor + 1;
+        const S32 uuid_end = uuid_start + 36;
+        if (uuid_end >= static_cast<S32>(text.size()) || text[uuid_end] != end_char)
+            continue;
+
+        const std::string uuid = wstring_to_utf8str(text.substr(uuid_start, 36));
+        if (!LLUUID::validate(uuid))
+            continue;
+        for (auto segment_it = segment_list.begin(); segment_it != segment_list.end(); ++segment_it)
+        {
+            LLTextSegmentPtr source = *segment_it;
+            if (source.isNull() || source->getStyle().isNull())
+                continue;
+            const S32 include_end = uuid_end + 1;
+            if (source->getEnd() <= pos || source->getStart() >= include_end)
+                continue;
+
+            const S32 start = source->getStart();
+            const S32 end_pos = source->getEnd();
+            const S32 link_start = llmax(start, pos);
+            const S32 link_end = llmin(end_pos, include_end);
+            if (link_start >= link_end)
+                continue;
+
+            LLStyleSP link_style = LLTextSegment::cloneStyle(*this, source->getStyle());
+            link_style->setLinkHREF("secondlife:///app/fsinclude/" +
+                uuid + "?taskid=" + mIncludeObjectID.asString());
+            LLUIColor link_color = LLUIColorTable::instance().getColor("HTMLLinkColor");
+            link_style->setColor(link_color);
+            link_style->setReadOnlyColor(link_color);
+
+            LLStyleSP hovered_style = LLTextSegment::cloneStyle(*this, link_style);
+            const LLFontGL* current_font = hovered_style->getFont();
+            if (current_font)
+            {
+                LLFontDescriptor desc = current_font->getFontDesc();
+                desc.setStyle(desc.getStyle() | LLFontGL::UNDERLINE);
+                const LLFontGL* underlined_font = LLFontGL::getFont(desc);
+                if (underlined_font)
+                {
+                    hovered_style->setFont(underlined_font);
+                }
+            }
+
+            // Split this syntax segment around the complete include and replace it
+            // with a normal hyperlink segment.
+            std::vector<LLTextSegmentPtr> replacement;
+            if (start < link_start)
+            {
+                LLTextSegmentPtr before = source->clone(*this);
+                if (before.notNull())
+                {
+                    before->setStart(start);
+                    before->setEnd(link_start);
+                    replacement.push_back(before);
+                }
+            }
+            replacement.push_back(new LLOnHoverChangeableTextSegment(hovered_style, link_style, link_start, link_end, *this));
+            if (link_end < end_pos)
+            {
+                LLTextSegmentPtr after = source->clone(*this);
+                if (after.notNull())
+                {
+                    after->setStart(link_end);
+                    after->setEnd(end_pos);
+                    replacement.push_back(after);
+                }
+            }
+            segment_it = segment_list.erase(segment_it);
+            segment_it = segment_list.insert(segment_it, replacement.begin(), replacement.end());
+            std::advance(segment_it, static_cast<S32>(replacement.size()) - 1);
+        }
+    }
+}
+
+void LLScriptEditor::applySyntaxSegments(const LLWString& text, const LLKeywords::segment_ops_t& ops)
+{
+    // <FS:Ansariel> FIRE-20818: User-selectable font and size for script editor
+    //LLStyleConstSP style = new LLStyle(LLStyle::Params().font(getScriptFont()).color(mDefaultColor.get()));
+    LLStyleConstSP style = new LLStyle(LLStyle::Params().font(getFont()).color(mDefaultColor.get()));
+
+    segment_vec_t segment_list;
+    getKeywords().applySegmentOps(&segment_list, text, ops, *this, style);
+    applyIncludeLinks(text, segment_list);
+
+    clearSegments();
+    for (segment_vec_t::iterator list_it = segment_list.begin(); list_it != segment_list.end(); ++list_it)
+    {
+        insertSegment(*list_it);
+    }
 }
 
 void LLScriptEditor::clearSegments()
@@ -351,6 +729,21 @@ void LLScriptEditor::clearSegments()
     {
         mSegments.clear();
     }
+}
+
+LLKeywords::keyword_iterator_t LLScriptEditor::keywordsBegin()
+{
+    return getKeywords().begin();
+}
+
+LLKeywords::keyword_iterator_t LLScriptEditor::keywordsEnd()
+{
+    return getKeywords().end();
+}
+
+LLKeywords& LLScriptEditor::getKeywords()
+{
+    return mLuauLanguage ? mKeywordsLua : mKeywordsLSL;
 }
 
 // Most of this is shamelessly copied from LLTextBase
@@ -377,7 +770,6 @@ void LLScriptEditor::drawSelectionBackground()
              ++rect_it)
         {
             LLRect selection_rect = *rect_it;
-            selection_rect = *rect_it;
             selection_rect.translate(mVisibleTextRect.mLeft - content_display_rect.mLeft, mVisibleTextRect.mBottom - content_display_rect.mBottom);
             gl_rect_2d(selection_rect, selection_color);
         }
@@ -401,6 +793,7 @@ void LLScriptEditor::drawSelectionBackground()
 //{
 //    if (!mUseDefaultFontSize)
 //    {
+//        setFont(getScriptFont());
 //        needsReflow();
 //    }
 //}

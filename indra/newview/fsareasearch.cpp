@@ -1084,6 +1084,29 @@ void FSAreaSearch::matchObject(FSObjectProperties& details, LLViewerObject* obje
     owner_name = RLVa_hideNameIfRestricted(owner_name);
     last_owner_name = RLVa_hideNameIfRestricted(last_owner_name);
 
+    // FIRE-35212: The displayed name is setting-depending and can fail to find a user if the
+    // format entered in the search input does not match the format used in the UI.
+    // This matches the behavior of other LL floaters
+    auto name_matches = [this](const LLUUID& id, const std::string& shown_name, bool group, const std::string& search, const boost::regex& regex)
+    {
+        auto matches = [&](const std::string& name)
+        {
+            return mRegexSearch ? boost::regex_match(name, regex) : !boost::ifind_first(name, search).empty();
+        };
+
+        if (matches(shown_name))
+        {
+            return true;
+        }
+
+        LLAvatarName av_name;
+        if (group || gRlvHandler.hasBehaviour(RLV_BHVR_SHOWNAMES) || !LLAvatarNameCache::get(id, &av_name))
+        {
+            return false;
+        }
+        return matches(av_name.getLegacyName()) || matches(av_name.getAccountName()) || matches(av_name.getDisplayName(true));
+    };
+
     if (mRegexSearch)
     {
         try
@@ -1096,7 +1119,7 @@ void FSAreaSearch::matchObject(FSObjectProperties& details, LLViewerObject* obje
             {
                 return;
             }
-            if (!mSearchOwner.empty() && !boost::regex_match(owner_name, mRegexSearchOwner))
+            if (!mSearchOwner.empty() && !name_matches(details.ownership_id, owner_name, details.group_owned, mSearchOwner, mRegexSearchOwner))
             {
                 return;
             }
@@ -1104,11 +1127,11 @@ void FSAreaSearch::matchObject(FSObjectProperties& details, LLViewerObject* obje
             {
                 return;
             }
-            if (!mSearchCreator.empty() && !boost::regex_match(creator_name, mRegexSearchCreator))
+            if (!mSearchCreator.empty() && !name_matches(details.creator_id, creator_name, false, mSearchCreator, mRegexSearchCreator))
             {
                 return;
             }
-            if (!mSearchLastOwner.empty() && !boost::regex_match(last_owner_name, mRegexSearchLastOwner))
+            if (!mSearchLastOwner.empty() && !name_matches(details.last_owner_id, last_owner_name, false, mSearchLastOwner, mRegexSearchLastOwner))
             {
                 return;
             }
@@ -1140,7 +1163,7 @@ void FSAreaSearch::matchObject(FSObjectProperties& details, LLViewerObject* obje
         {
             return;
         }
-        if (!mSearchOwner.empty() && boost::ifind_first(owner_name, mSearchOwner).empty())
+        if (!mSearchOwner.empty() && !name_matches(details.ownership_id, owner_name, details.group_owned, mSearchOwner, mRegexSearchOwner))
         {
             return;
         }
@@ -1148,11 +1171,11 @@ void FSAreaSearch::matchObject(FSObjectProperties& details, LLViewerObject* obje
         {
             return;
         }
-        if (!mSearchCreator.empty() && boost::ifind_first(creator_name, mSearchCreator).empty())
+        if (!mSearchCreator.empty() && !name_matches(details.creator_id, creator_name, false, mSearchCreator, mRegexSearchCreator))
         {
             return;
         }
-        if (!mSearchLastOwner.empty() && boost::ifind_first(last_owner_name, mSearchLastOwner).empty())
+        if (!mSearchLastOwner.empty() && !name_matches(details.last_owner_id, last_owner_name, false, mSearchLastOwner, mRegexSearchLastOwner))
         {
             return;
         }
@@ -2075,10 +2098,10 @@ bool FSPanelAreaSearchList::onContextMenuItemClick(const LLSD& userdata)
                 case 'q': // q_zoom
                 {
                     // Disable flycam if active.  Without this, the requested look-at doesn't happen because the flycam code overrides all other camera motion.
-                    bool fly_cam_status(LLViewerJoystick::getInstance()->getOverrideCamera());
+                    bool fly_cam_status(gAgentCamera.isUsingFlycam());
                     if (fly_cam_status)
                     {
-                        LLViewerJoystick::getInstance()->setOverrideCamera(false);
+                        gAgentCamera.toggleFlycam();
                         LLPanelStandStopFlying::clearStandStopFlyingMode(LLPanelStandStopFlying::SSFM_FLYCAM);
                         // *NOTE: Above may not be the proper way to disable flycam.  What I really want to do is just be able to move the camera and then leave the flycam in the the same state it was in, just moved to the new location. ~Cron
                     }
@@ -2178,7 +2201,7 @@ bool FSPanelAreaSearchList::onContextMenuItemClick(const LLSD& userdata)
                     // *TODO: Re-enable joystick flycam if we disabled it earlier...  Have to find some form of callback as re-enabling at this point causes the camera motion to not happen. ~Cron
                     //if (fly_cam_status)
                     //{
-                    //  LLViewerJoystick::getInstance()->toggleFlycam();
+                    //  gAgentCamera.toggleFlycam();
                     //}
                 }
                 break;
@@ -2194,6 +2217,7 @@ bool FSPanelAreaSearchList::onContextMenuItemClick(const LLSD& userdata)
     case 'e': // edit
     case 'd': // delete
     case 'r': // return
+    case 'o': // o_return_separate
     {
         // select the objects first
         LLSelectMgr::getInstance()->deselectAll();
@@ -2206,7 +2230,7 @@ bool FSPanelAreaSearchList::onContextMenuItemClick(const LLSD& userdata)
             if (objectp)
             {
                 LLSelectMgr::getInstance()->selectObjectAndFamily(objectp);
-                if (c == 'r')
+                if (c == 'r' || c == 'o')
                 {
                     // need to set permissions for object return
                     LLSelectNode* node = LLSelectMgr::getInstance()->getSelection()->findNode(objectp);
@@ -2242,11 +2266,12 @@ bool FSPanelAreaSearchList::onContextMenuItemClick(const LLSD& userdata)
             handle_object_delete();
             break;
         case 'r': // return
+        case 'o': // o_return_separate
             if (RlvActions::isRlvEnabled() && !rlvCanDeleteOrReturn())
             {
                 break;
             }
-            handle_object_return();
+            handle_object_return(c == 'o');
             break;
         default:
             break;
@@ -2276,7 +2301,8 @@ void FSPanelAreaSearchList::touchObject(LLViewerObject* objectp)
 void FSPanelAreaSearchList::buyObject(FSObjectProperties& details, LLViewerObject* objectp)
 {
     LLSelectMgr::getInstance()->deselectAll();
-    LLSelectMgr::getInstance()->selectObjectAndFamily(objectp);
+    // FIRE-36992: Ignore the build selection filters (select only owned, movable or copyable objects), buying needs the selection
+    LLSelectMgr::getInstance()->selectObjectAndFamily(objectp, false, true);
 
     if (LLSelectNode* node = LLSelectMgr::getInstance()->getSelection()->findNode(objectp))
     {
@@ -2302,7 +2328,8 @@ void FSPanelAreaSearchList::sitOnObject(FSObjectProperties& details, LLViewerObj
     if ( (!RlvActions::isRlvEnabled()) || (RlvActions::canSit(objectp)) )
     {
         LLSelectMgr::getInstance()->deselectAll();
-        LLSelectMgr::getInstance()->selectObjectAndFamily(objectp);
+        // FIRE-36992: Ignore the build selection filters (select only owned, movable or copyable objects), sitting needs the selection
+        LLSelectMgr::getInstance()->selectObjectAndFamily(objectp, false, true);
         LLSelectNode* node = LLSelectMgr::getInstance()->getSelection()->findNode(objectp);
         if (node)
         {
@@ -2500,7 +2527,7 @@ bool FSPanelAreaSearchFilter::postBuild()
     mCheckboxPermModify->setCommitCallback(boost::bind(&FSPanelAreaSearchFilter::onCommitCheckbox, this));
 
     mCheckboxPermTransfer = getChild<LLCheckBoxCtrl>("filter_perm_transfer");
-    mCheckboxPermModify->set(gSavedSettings.getBOOL("FSAreaSearch_OnlyTransferable"));
+    mCheckboxPermTransfer->set(gSavedSettings.getBOOL("FSAreaSearch_OnlyTransferable"));
     mCheckboxPermTransfer->setCommitCallback(boost::bind(&FSPanelAreaSearchFilter::onCommitCheckbox, this));
 
     mCheckboxAgentParcelOnly = getChild<LLCheckBoxCtrl>("filter_agent_parcel_only");
@@ -2642,7 +2669,7 @@ void FSPanelAreaSearchFilter::onButtonClickedSaveAsDefault()
     gSavedSettings.setBOOL("FSAreaSearch_OnlyReflectionProbes", mCheckboxReflectionProbe->get());
     gSavedSettings.setBOOL("FSAreaSearch_OnlyCopiable", mCheckboxPermCopy->get());
     gSavedSettings.setBOOL("FSAreaSearch_OnlyModifiable", mCheckboxPermModify->get());
-    gSavedSettings.setBOOL("FSAreaSearch_OnlyTransferable", mCheckboxPermModify->get());
+    gSavedSettings.setBOOL("FSAreaSearch_OnlyTransferable", mCheckboxPermTransfer->get());
     gSavedSettings.setBOOL("FSAreaSearch_OnlyCurrentParcel", mCheckboxAgentParcelOnly->get());
 }
 

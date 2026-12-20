@@ -1609,7 +1609,8 @@ bool LLToolPie::handleTooltipObject( LLViewerObject* hover_object, std::string l
                         }
 
                         const LLAssetType::EType type = item->getActualType();
-                        const S32 size_bytes = LLFileSystem::getFileSize(item->getAssetUUID(), type);
+                        LLFileSystem asset_file(item->getAssetUUID(), type, LLFileSystem::READ);
+                        const S32 size_bytes = asset_file.getSize();
                         const std::string size = size_bytes > 0
                             ? llformat("%.1f KB", size_bytes / 1024.f)
                             : "not cached";

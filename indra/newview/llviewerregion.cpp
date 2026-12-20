@@ -855,7 +855,9 @@ void LLViewerRegion::loadObjectCache()
             std::string fs_file, fs_extras;
             vocache.getObjectCacheFilename(mHandle, fs_file);
             fs_extras = vocache.getObjectCacheExtrasFilename(mHandle);
-            const S64 fs_size = (S64)LLAPRFile::size(fs_file), fs_extras_size = (S64)LLAPRFile::size(fs_extras);
+            llstat st_obj, st_ext;
+            const S64 fs_size = (LLFile::stat(fs_file, &st_obj) == 0) ? (S64)st_obj.st_size : -1;
+            const S64 fs_extras_size = (LLFile::stat(fs_extras, &st_ext) == 0) ? (S64)st_ext.st_size : -1;
             LL_INFOS("VOCache") << "VOCACHETIME region " << getName()
                 << " objects: " << mImpl->mCacheMap.size() << " entries, " << fs_size << " bytes, "
                 << std::chrono::duration<double, std::milli>(fs_t1 - fs_t0).count() << " ms, ok=" << !mCacheDirty

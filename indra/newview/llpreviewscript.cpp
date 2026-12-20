@@ -3082,7 +3082,7 @@ void LLPreviewLSL::loadAsset()
         }
         else
         {
-            mScriptEd->setScriptText(std::string(HELLO_LSL), true);
+            mScriptEd->setScriptText("default\n{\n    state_entry()\n    {\n        llSay(0, \"Hello, Avatar!\");\n    }\n}\n", true);
             mScriptEd->setEnableEditing(true);
             mAssetStatus = PREVIEW_ASSET_LOADED;
         }
@@ -3419,7 +3419,7 @@ void LLPreviewLSL::onLoadRawAssetComplete(const char* filename,
     {
         if (0 == status && filename && filename[0])
         {
-            LLFILE* file = LLFile::fopen(filename, "rb");
+            LLFILE* file = LLFile::fopen(filename, LLFILE_MODE("rb"));
             if (file)
             {
                 fseek(file, 0L, SEEK_END);

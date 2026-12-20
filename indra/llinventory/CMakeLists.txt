@@ -78,7 +78,7 @@ if (USE_GOOSE)
         DEPENDS ${GOOSE_INV_SRC}
         COMMENT "Goose: inv_decode.goose -> C")
     list(APPEND llinventory_SOURCE_FILES ${GOOSE_GEN_DIR}/goose_inv.c)
-    set_source_files_properties(${GOOSE_GEN_DIR}/goose_inv.c PROPERTIES LANGUAGE C GENERATED TRUE)
+    set_source_files_properties(${GOOSE_GEN_DIR}/goose_inv.c PROPERTIES LANGUAGE C GENERATED TRUE SKIP_PRECOMPILE_HEADERS TRUE)
     if (WINDOWS)
         # Generated code redefines WIN32_LEAN_AND_MEAN/NOMINMAX; not ours to fix.
         set_source_files_properties(${GOOSE_GEN_DIR}/goose_inv.c PROPERTIES COMPILE_FLAGS "/wd4005 /WX-")

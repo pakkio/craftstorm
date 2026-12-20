@@ -2577,16 +2577,6 @@ LRESULT CALLBACK LLWindowWin32::mainWindowProc(HWND h_wnd, UINT u_msg, WPARAM w_
             break;
         }
 
-        case WM_ERASEBKGND:
-        {
-            // <FS> Craftstorm: the splash, not white, until the first frame is drawn
-            if (paintStartupBackdrop(h_wnd, (HDC)w_param))
-            {
-                return 1;
-            }
-            break;
-        }
-
         case WM_PAINT:
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_WIN32("mwp - WM_PAINT");
@@ -2601,6 +2591,11 @@ LRESULT CALLBACK LLWindowWin32::mainWindowProc(HWND h_wnd, UINT u_msg, WPARAM w_
         }
         case WM_ERASEBKGND:
         {
+            // <FS> Craftstorm: the splash, not white, until the first frame is drawn
+            if (paintStartupBackdrop(h_wnd, (HDC)w_param))
+            {
+                return 1;
+            }
             RECT client_rect;
             if (GetClientRect(h_wnd, &client_rect))
             {

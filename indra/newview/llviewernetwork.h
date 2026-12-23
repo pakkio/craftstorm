@@ -35,7 +35,7 @@ const std::string SECOND_LIFE_BETA_LABEL = "Second Life Beta";
 #if defined(OPENSIM) && defined(SINGLEGRID)
 const std::string MAINGRID = SINGLEGRID_URI;
 #else
-const std::string MAINGRID = "util.agni.lindenlab.com";
+const std::string MAINGRID = "craft-world.org:8002"; // CraftStorm: Craft-World is the default grid
 #endif
 #define BETAGRID "util.aditi.lindenlab.com"
 

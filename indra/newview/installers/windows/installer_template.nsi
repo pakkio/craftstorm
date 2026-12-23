@@ -420,9 +420,8 @@ Call CheckCPUFlags							# Make sure we have SSE2 support
 # but also allow them to override.
 ${If} ${ISAVX2} == 1
   Call CheckCPUFlagsAVX2
-${Else}
-  Call CheckCPUFlagsAVX2_Prompt
 ${EndIf}
+# CraftStorm: the "download the AVX2 optimized version" prompt (CheckCPUFlagsAVX2_Prompt) is disabled.
 
 Call CheckWindowsVersion					# Don't install On unsupported systems
     Push $0

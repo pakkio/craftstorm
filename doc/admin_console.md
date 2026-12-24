@@ -1,9 +1,9 @@
 # Admin console and craftsim connection
 
-CraftStorm talks to a [craftsim](../../craftsim) grid's MCP endpoint (`/mcp-craftsim`) in two places:
+Two clients talk to the MCP endpoint (`/mcp-craftsim`) of a craftsim (OpenSim fork) grid:
 
 - the viewer's admin console floater (`indra/newview/fsfloaterconsole.cpp`)
-- the web bridge (`web/admin_console.py`)
+- the web bridge, now in the separate, private craftweb repository (`admin_console.py`)
 
 Both give you the server console (the `run_console_command` MCP tool) and a cheap-LLM chat that drives the other MCP tools. Both read the same `.env` settings.
 
@@ -36,7 +36,7 @@ Copy `.env.example` to `../.env` (next to the checkout), or point `CRAFTSTORM_EN
 | `CRAFTSIM_MCP_BRIDGE_JS` | | |
 | `OPENCODEGO_API_KEY` / `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | `FSConsoleLlmUrl`, `FSConsoleLlmModel` | OpenCode Go, `glm-5.3-flash` |
 
-The web bridge also reads `CRAFTSIM_SSH_HOST` (the tunnel target) and `CRAFTSIM_MCP_SSH` (an ssh host known to WSL). See the docstring of `web/admin_console.py` for the full list.
+The web bridge also reads `CRAFTSIM_SSH_HOST` (the tunnel target) and `CRAFTSIM_MCP_SSH` (an ssh host known to WSL). The docstring of `admin_console.py` in the craftweb repository has the full list.
 
 ## Viewer console commands
 

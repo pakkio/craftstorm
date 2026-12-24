@@ -2,14 +2,13 @@
 
 **[Firestorm](https://www.firestormviewer.org) is a free client for 3D virtual worlds such as Second Life and various OpenSim worlds where users can create, connect and chat with others from around the world.**
 
-This repository contains the official source code for the Firestorm viewer.
+This repository contains the source code of **CraftStorm**, a viewer based on Firestorm for OpenSim worlds, with [Craft-World](https://www.craft-world.org) as its default grid. It is not an official Firestorm release.
 
 ## CraftStorm additions
 
-- **Admin console** (viewer floater and web bridge) for a [craftsim](../craftsim) grid: see [doc/admin_console.md](doc/admin_console.md).
-- **Web client** (`web/`): browser client with a Python bridge, touch controls, a PWA manifest and `SimulatorFeatures` forwarding, full-screen media and texture viewing, and script dialogs (`llDialog`, `llTextBox`, permissions, `llLoadURL`). Start with `npm start` (the Node bridge, `bridge.js`) or run `web/bridge.py` (the Python bridge the handover describes; which one is the supported runtime is still undecided, see item 15). Tests: `npm test` and `python -m pytest tests` in `web/`. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md) for status and open work, and [doc/web_vs_desktop_comparison.md](doc/web_vs_desktop_comparison.md) for a first visual comparison.
-- **VR in the web client** (Meta Quest and other WebXR headsets): open the viewer over **https** (WebXR is not offered on plain http; `web/bridge.py` serves https on 8443 when `BRIDGE_TLS_CERT` and `BRIDGE_TLS_KEY` are set), log in, press **Enter VR**. Left stick: forward/back, and left/right turns like A/D; right stick: turn in 30 degree steps, fly up/down; either trigger: touch or press; A: teleport to where you point; B: chat, typed on a keyboard in the panel; left grip: take off and fly up (PgUp); right grip: fly down (PgDn); right stick click: sit/stand; left stick click: menu (with Exit VR and frame statistics); X or Y: leave VR. Speed has three steps, walking or flying: push the left stick forward twice quickly to go one step faster, backward twice to go one step slower (slow is half speed and needs a CraftSim server that moves nudges at half speed). While in VR the picture is lighter (no shadows, fewer triangles), with a draw distance of at least 96 m; add `?xrfull=1` to the address to keep full quality. Not available in VR: instant message windows, inventory and the other page windows. A teleport to another region leaves VR. Code: `web/scene/xr_mode.js`; the lighter picture and the 96 m draw distance (`XR_FULL`, `XR_MIN_DRAW_DISTANCE`) are in `web/app.js`.
-- **Documents in inventory** (PDF, Word, Excel, PowerPoint, OpenDocument, text), kept on a craftsim grid as notecard-type items and read by scripts with `osOcr`: a document icon in both viewers, upload from the web viewer's inventory window, and double-click to read: a built-in viewer in the web client, the system's own program in the native viewer. See [web/HANDOVER_TODO.md](web/HANDOVER_TODO.md#documents-in-inventory-pdf-office-opendocument-text-status-2026-11-06).
+- **Admin console** (viewer floater and web bridge) for a craftsim (OpenSim fork) grid: see [doc/admin_console.md](doc/admin_console.md).
+- **Web client:** the browser viewer (with VR for WebXR headsets) and its Python bridge are now developed in a separate, private repository (craftweb). A first visual comparison with this viewer is in [doc/web_vs_desktop_comparison.md](doc/web_vs_desktop_comparison.md).
+- **Documents in inventory** (PDF, Word, Excel, PowerPoint, OpenDocument, text), kept on a craftsim grid as notecard-type items and read by scripts with `osOcr`: a document icon in both viewers, upload from the web viewer's inventory window, and double-click to read: a built-in viewer in the web client, the system's own program in the native viewer.
   Opening the same document twice works even while the first copy is still open in another program (Windows locks it): the
   viewer saves later copies under numbered names. `osOcr` on the grid reads images with PaddleOCR by default; see the craftsim README.
 - **Startup splash** (native viewer, Windows): the first thing on screen is a 760 x 428 window with one of the splash
@@ -38,12 +37,6 @@ This repository contains the official source code for the Firestorm viewer.
   logs `trackURL` / `trackLocation` lines (region, origin, size) to help with map problems on large regions. Code:
   `llinspectremoteobject.cpp` (`showObjectMenu`), `menu_object_name.xml`, the `objectim` handlers in `fschathistory.cpp` and
   `llchathistory.cpp`.
-- **Web client login URL, grid aliases, region autocomplete, top Info bar, quick bar, and shortcuts (v2.6.0):**
-  - The login form remembers the last chosen grid in `localStorage`, supports aliases and quick-pick chips (`craft` → `http://craft-world.org:8002/`, `craftsim` → `http://craft.edu3d.it:9203/`, `osgrid`, `kitely`, `wolf`), and provides live region-name autocompletion from per-grid seeds, browser history, and `GET /known_regions?grid=...`.
-  - Query params `?grid=<alias or URI>&first=&last=&region=&x=&y=&z=` and `start=last|home|custom` pre-fill the login form (password is never read from the URL; `http://` is added automatically).
-  - **Always-visible 2-row top Info bar:** shows region, rounded coordinates, heading, `?` (Controls/shortcuts), `Tut` (`/tut`), `⚙` (Resolution, Detail/LOD, and technical stats), Draw distance slider, and Time of day (`3pm` / `Noon` / `Night`).
-  - **Bottom quick-action bar & C++-style spatial voice:** always-visible buttons for Chat, **Speak** (auto-joins spatial voice muted like the C++ viewer, click to talk with live mic level bar), Nearby Speakers (per-peer mute, 0–200% volume slider, and Solo), Map, TP, People, Rear camera, Fly, Inventory, and Edit.
-  - **Shortcuts:** `Ctrl+C` (when no text is selected) opens Chat and focuses the input; `Ctrl+F` opens **People** (nearby avatars with Send TP / Req & Accept TP / IM / Voice IM / See camera focus); `Ctrl+M` or `M` opens the current-grid **Map** paged at 10 sims with Prev/Next and region autocomplete; `Alt+T` opens the same-sim Teleport prompt (`X Y [Z]` or landmark/avatar); `Ctrl+B` restores the standard SL rear camera view; `Alt+U` sends `/tut`. (Note: `Alt+T` / `Alt+U` avoid browsers' reserved `Ctrl+T` new-tab lock.)
 - **Block mode for the create tool** (native viewer, off by default): with `CraftStormBlockMode` on, a cube from the create tool
   becomes a grid-aligned block of `CraftStormBlockSize` metres, placed in the cell next to the clicked face or on the ground.
   `CraftStormBlockAutoLink` (on by default) links each new block into the build it was placed against, keeping that build's
@@ -53,7 +46,6 @@ This repository contains the official source code for the Firestorm viewer.
 - **Goose** (`goose/`): fast decoders for binary LLSD and the inventory cache. The inventory-cache decoder is wired into
   `LLInventoryModel::loadFromFile`; the LLSD one is not wired into the viewer. Measurements and the reasons are in
   [goose/FINDINGS.md](goose/FINDINGS.md).
-- **Web client map and click menu:** a picture map (Map button, `Ctrl+M`, or `M`) defaults to the current grid, paginates 10 sims per page with Prev/Next, offers region-name autocomplete, serves map tiles via the bridge, and teleports between regions; double-clicking in the world or `Y` teleports to where you point. The click menu of an object has *TP here* (teleport to the clicked point); clicking terrain or water offers only *TP here*.
 - **Windows installer:** needs NSIS 3 (`makensis` on the PATH or in `C:\Program Files (x86)\NSIS`) and the CMake option
   `PACKAGE=ON`; the `llpackage` target runs `viewer_manifest.py`, which copies the files and runs NSIS, and writes
   `newview/Release/*_Setup.exe` (unsigned unless signing is configured). The manifest must list every file the viewer
@@ -61,7 +53,6 @@ This repository contains the official source code for the Firestorm viewer.
   2026-12-16.
 - **3D model import (7.2.6):** the model uploader also reads binary `.fbx` files (via the bundled single-file ufbx library, converted to glTF in memory), next to `.dae`, `.gltf` and `.glb`.
 - **glTF PBR over MCP (craftsim):** `import_gltf_material`, `import_gltf_mesh`, `upload_texture`, `create_gltf_material`, `set_object_material` and `set_object_text` build PBR content from glTF/GLB/FBX files without a viewer. Materials are stored in the LLSD envelope viewers read.
-- **Web PBR:** `web/bridge.py` parses the render-material extra parameter and serves `/material/<id>`; `web/app.js` applies it as a `MeshStandardMaterial` per face. Not yet reconciled with the server's own uncommitted web PBR work.
 - **Tutorials (craftsim server):** `/tut` opens a menu of step-by-step lessons (`/tutcircuit`, `/tutchem`, `/tutturtle`, `/tutwater`, `/tutsurvival`, `/tutopensim`), English and Italian. `/n` skips a step, `/tutstop` cleans up. The chemistry lesson now refuses a wrong block with a hint.
 - **Branches:** this fork's default branch is `main`. The line below about `master` is Firestorm's own convention, kept for reference.
 
@@ -71,7 +62,9 @@ Firestorm is a third party viewer derived from the official [Second Life](https:
 
 ## Download
 
-Pre-built versions of the viewer releases for Windows, Mac and Linux can be downloaded from the [official website](https://www.firestormviewer.org/choose-your-platform/).
+CraftStorm for Windows (installer, unsigned) and Linux (x86_64 archive) can be downloaded from the [latest release](https://github.com/pakkio/craftstorm/releases/latest).
+
+The original Firestorm viewer is on the [Firestorm website](https://www.firestormviewer.org/choose-your-platform/).
 
 ## Build Instructions
 

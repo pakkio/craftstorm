@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<floater name="floater_cs_shortcuts" title="Scorciatoie da tastiera">
+	<text name="everyday_title">Tutti i giorni</text>
+	<text name="everyday_keys">
+Ctrl+I
+Ctrl+O
+Ctrl+T
+Ctrl+H
+Ctrl+Shift+F
+Ctrl+Shift+A
+Ctrl+F
+Ctrl+P
+Ctrl+W
+Ctrl+Q
+	</text>
+	<text name="everyday_actions">
+Inventario
+Outfit
+Conversazioni (IM e gruppi)
+Chat
+Amici
+Avatar vicini
+Cerca
+Preferenze
+Chiudi la finestra attiva
+Esci dal viewer
+	</text>
+	<text name="moving_title">Muoversi</text>
+	<text name="moving_keys">
+Ctrl+M
+Ctrl+Shift+M
+Ctrl+Shift+H
+Alt+H
+Ctrl+R
+Alt+Shift+S
+Ctrl+Alt+S
+	</text>
+	<text name="moving_actions">
+Mappa del mondo
+Minimappa
+Teleport a casa
+Cronologia dei teleport
+Corri sempre
+Siediti o alzati
+Siediti a terra
+	</text>
+	<text name="view_title">Visuale</text>
+	<text name="view_keys">
+Alt+Frecce
+Ctrl+Alt+Shift+Frecce
+Ctrl+0 / 9 / 8
+Shift+Esc
+Ctrl+Shift+S
+Alt+Shift+U
+	</text>
+	<text name="view_actions">
+Ruota e avvicina la camera
+Sposta la camera
+Zoom avanti / normale / indietro
+Azzera l'angolo della camera
+Foto
+Mostra o nascondi l'interfaccia
+	</text>
+	<text name="building_title">Costruire</text>
+	<text name="building_keys">
+Ctrl+B
+Ctrl+3 / Ctrl+4
+Ctrl+L / Ctrl+Shift+L
+Ctrl+D
+Ctrl+Alt+T
+	</text>
+	<text name="building_actions">
+Apri Costruisci
+Modifica / crea
+Unisci / separa
+Duplica
+Evidenzia i trasparenti
+	</text>
+	<text name="trouble_title">Quando qualcosa non va</text>
+	<text name="trouble_keys">
+Ctrl+Alt+R
+Alt+Shift+R
+Alt+Shift+A
+Ctrl+Alt+Shift+M
+Ctrl+Shift+1
+Ctrl+Alt+Shift+K
+	</text>
+	<text name="trouble_actions">
+Ricarica l'avatar (rebake)
+Aggiorna gli oggetti indossati
+Ferma le animazioni
+Attiva o disattiva il muto
+Statistiche (fps, lag)
+Console del simulatore (admin)
+	</text>
+</floater>

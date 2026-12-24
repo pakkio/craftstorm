@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<floater
+ can_resize="false"
+ height="425"
+ layout="topleft"
+ name="floater_cs_shortcuts"
+ save_rect="true"
+ title="Keyboard Shortcuts"
+ width="720">
+  <text follows="left|top" font="SansSerifBold" height="16" layout="topleft" left="12" top="28" width="340" name="everyday_title">Everyday</text>
+  <text follows="left|top" height="174" layout="topleft" left="12" top="48" line_spacing.pixels="3" width="145" name="everyday_keys">
+Ctrl+I
+Ctrl+O
+Ctrl+T
+Ctrl+H
+Ctrl+Shift+F
+Ctrl+Shift+A
+Ctrl+F
+Ctrl+P
+Ctrl+W
+Ctrl+Q
+  </text>
+  <text follows="left|top" height="174" layout="topleft" left="157" top="48" line_spacing.pixels="3" width="195" name="everyday_actions">
+Inventory
+Outfits
+Conversations (IM and groups)
+Chat
+Friends
+Nearby avatars
+Search
+Preferences
+Close active window
+Quit the viewer
+  </text>
+  <text follows="left|top" font="SansSerifBold" height="16" layout="topleft" left="12" top="234" width="340" name="moving_title">Moving</text>
+  <text follows="left|top" height="123" layout="topleft" left="12" top="254" line_spacing.pixels="3" width="145" name="moving_keys">
+Ctrl+M
+Ctrl+Shift+M
+Ctrl+Shift+H
+Alt+H
+Ctrl+R
+Alt+Shift+S
+Ctrl+Alt+S
+  </text>
+  <text follows="left|top" height="123" layout="topleft" left="157" top="254" line_spacing.pixels="3" width="195" name="moving_actions">
+World map
+Minimap
+Teleport home
+Teleport history
+Always run
+Sit or stand
+Sit on the ground
+  </text>
+  <text follows="left|top" font="SansSerifBold" height="16" layout="topleft" left="366" top="28" width="340" name="view_title">View</text>
+  <text follows="left|top" height="106" layout="topleft" left="366" top="48" line_spacing.pixels="3" width="145" name="view_keys">
+Alt+Arrows
+Ctrl+Alt+Shift+Arrows
+Ctrl+0 / 9 / 8
+Shift+Esc
+Ctrl+Shift+S
+Alt+Shift+U
+  </text>
+  <text follows="left|top" height="106" layout="topleft" left="511" top="48" line_spacing.pixels="3" width="195" name="view_actions">
+Orbit and zoom camera
+Pan camera
+Zoom in / default / out
+Reset camera angle
+Snapshot
+Show or hide the interface
+  </text>
+  <text follows="left|top" font="SansSerifBold" height="16" layout="topleft" left="366" top="166" width="340" name="building_title">Building</text>
+  <text follows="left|top" height="89" layout="topleft" left="366" top="186" line_spacing.pixels="3" width="145" name="building_keys">
+Ctrl+B
+Ctrl+3 / Ctrl+4
+Ctrl+L / Ctrl+Shift+L
+Ctrl+D
+Ctrl+Alt+T
+  </text>
+  <text follows="left|top" height="89" layout="topleft" left="511" top="186" line_spacing.pixels="3" width="195" name="building_actions">
+Open Build
+Edit / create
+Link / unlink
+Duplicate
+Highlight transparent
+  </text>
+  <text follows="left|top" font="SansSerifBold" height="16" layout="topleft" left="366" top="287" width="340" name="trouble_title">Troubleshooting</text>
+  <text follows="left|top" height="106" layout="topleft" left="366" top="307" line_spacing.pixels="3" width="145" name="trouble_keys">
+Ctrl+Alt+R
+Alt+Shift+R
+Alt+Shift+A
+Ctrl+Alt+Shift+M
+Ctrl+Shift+1
+Ctrl+Alt+Shift+K
+  </text>
+  <text follows="left|top" height="106" layout="topleft" left="511" top="307" line_spacing.pixels="3" width="195" name="trouble_actions">
+Rebake avatar
+Refresh attachments
+Stop animations
+Mute or unmute sound
+Statistics (fps, lag)
+Simulator console (admin)
+  </text>
+</floater>

@@ -2821,6 +2821,14 @@
              name="script_library_url"
              parameter="WebLaunchExternalTarget,https://wiki.firestormviewer.org" />
         </menu_item_call>
+
+        <menu_item_call
+         label="Keyboard Shortcuts"
+         name="cs_shortcuts">
+            <menu_item_call.on_click
+             function="Floater.Show"
+             parameter="cs_shortcuts" />
+        </menu_item_call>
         
         <menu_item_call
          label="Troubleshooting"
